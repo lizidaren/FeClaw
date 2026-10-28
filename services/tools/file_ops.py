@@ -209,6 +209,12 @@ class FileOpsMixin(AgentToolsServiceBase):
     @tool(description="读取文件。path 用绝对路径（以 / 开头），如 /workspace/soul.md 或 /mnt/group/{group_id}/shared.md。⚠️ 必须使用用户消息中「图片路径:」标注的路径，禁止自己构造路径。", category="file")
     async def file_read(self, path: str) -> str:
         """从 COS 读取文件"""
+        # 图片：绝不按文本解码（否则数百 KB 二进制会污染上下文，并撑爆子 Agent 请求）
+        if (path or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".ico")):
+            return (
+                f"这是图片文件（{path}），其内容已作为图片附件直接提供给你，"
+                f"无需也不应读取为文本。请直接根据图片内容回答。"
+            )
         # 群共享空间：跳过 agent 权限检查（group 内共享）
         if not self._is_group_path(path):
             if not self._check_read(path):
