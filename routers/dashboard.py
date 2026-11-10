@@ -441,7 +441,7 @@ PAGE_HTML = """<!DOCTYPE html>
 </head>
 <body>
     <div class="header">
-        <h1>💬 Group Chat · 海洋资源创新方案讨论</h1>
+        <h1 id="groupTitle">💬 Group Chat</h1>
         <div class="stats">
             <span id="msgCount">0 条</span>
             <span id="statusBadge"><span class="status-dot live"></span>直播中</span>
@@ -474,6 +474,13 @@ PAGE_HTML = """<!DOCTYPE html>
     <script>
         // Q18: group_id 回退为 UUID 字符串；无 query string 时不发请求（不再默认假群 "1"）
         const GROUP_ID = (new URLSearchParams(window.location.search)).get("group_id") || "";
+        // 群名：从接口读取（原先 H1 写死为种子群名，会让人误以为在看别人的群）
+        if (GROUP_ID) {
+          fetch(`/api/groups/${GROUP_ID}`, { credentials: "same-origin" })
+            .then(r => r.ok ? r.json() : null)
+            .then(g => { const el = document.getElementById("groupTitle"); if (el && g && g.name) el.textContent = `💬 Group Chat · ${g.name}`; })
+            .catch(() => {});
+        }
         let lastTimestamp = "";
         let knownIds = new Set();
         let isLoading = false;
