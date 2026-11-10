@@ -222,9 +222,18 @@ class GroupDispatchService:
         exclude: Optional[str] = None,
     ):
         """Dispatch agent replies to all members except sender."""
-        # Guard: round limit
-        if round >= self.MAX_ROUNDS:
-            logger.info(f"[GroupDispatch] group={group_id} reached MAX_ROUNDS={self.MAX_ROUNDS}, stopping")
+        # Guard: round limit（优先用群自己的 max_rounds，避免所有群共享一个 100 的全局上限）
+        _max_rounds = self.MAX_ROUNDS
+        try:
+            _gdb = SessionLocal()
+            _g = _gdb.query(Group).filter(Group.id == group_id).first()
+            if _g is not None and getattr(_g, "max_rounds", None):
+                _max_rounds = int(_g.max_rounds)
+            _gdb.close()
+        except Exception:
+            pass
+        if round >= _max_rounds:
+            logger.info(f"[GroupDispatch] group={group_id} reached max_rounds={_max_rounds}, stopping")
             return
 
         # Guard: 防止指数级级联——同一 group 同一轮只调度一次
@@ -545,6 +554,11 @@ class GroupDispatchService:
         lines.append("需要在下一轮继续推进某个话题，或者需要某位成员回应你的观点时，请使用 @提及。")
         lines.append("")
 
+        lines.append("【发言格式（硬性）】")
+        lines.append("- 只输出你要说的话本身。禁止自我评价、元评论、旁白（例如「（重复，跳过）」「（这一轮没有新内容）」）。")
+        lines.append("- 不要解释你在做什么，不要给对方流程提醒，不要列「下一步可以做什么」的菜单。")
+        lines.append("- 要结束本轮，只输出 NO_REPLY 四个字；不要附带任何解释或告别语。")
+        lines.append("")
         lines.append("【回复规则】")
         lines.append("1. 如果你不需要回复（消息不针对你或无实质内容），请回复：NO_REPLY")
         lines.append("2. 对于@类消息，如果你未被@且消息也与你的专业领域关系不大")
@@ -807,6 +821,11 @@ class GroupDispatchService:
         lines.append("")
         lines.append("【@提及机制】")
         lines.append("在回复中写 @{对方名字}（如 @Designer-林一）可唤醒被@的Agent（即使他处于静默状态）。")
+        lines.append("")
+        lines.append("【发言格式（硬性）】")
+        lines.append("- 只输出你要说的话本身。禁止自我评价、元评论、旁白（例如「（重复，跳过）」「（这一轮没有新内容）」）。")
+        lines.append("- 不要解释你在做什么，不要给对方流程提醒，不要列「下一步可以做什么」的菜单。")
+        lines.append("- 要结束本轮，只输出 NO_REPLY 四个字；不要附带任何解释或告别语。")
         lines.append("")
         lines.append("【回复规则】")
         lines.append("1. 如果你不需要回复（消息不针对你或无实质内容），请回复：NO_REPLY")
