@@ -46,6 +46,10 @@ logger = logging.getLogger(__name__)
 # ── flag ────────────────────────────────────────────────────────────────────
 # 缺省关闭：不写库、不加一次 DB 往返，现有发送路径逐字不变。
 DELIVERY_FLAG_ENV = "FECLAW_REPLY_DELIVERY"
+# R9 commit3：cron occurrence 去重（缺省关闭 = 现有 cron 行为逐字不变）。
+CRON_OCCURRENCE_FLAG_ENV = "FECLAW_CRON_OCCURRENCE_DEDUP"
+# 错过窗口的宽限秒数：超过它的 occurrence 直接丢弃，不补发（明确 misfire 规则）。
+DEFAULT_MISFIRE_GRACE_SECONDS = 300
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -64,10 +68,25 @@ def reply_delivery_enabled(environ: Optional[Dict[str, str]] = None) -> bool:
     优先级：环境变量 ``FECLAW_REPLY_DELIVERY`` 显式值 >
     ``settings.FECLAW_REPLY_DELIVERY``。config 不可用时保守关闭。
     """
+    return _flag_enabled(DELIVERY_FLAG_ENV, "FECLAW_REPLY_DELIVERY", environ)
+
+
+def cron_occurrence_dedup_enabled(environ: Optional[Dict[str, str]] = None) -> bool:
+    """是否启用 cron occurrence 去重（**缺省 False** = 现有 cron 行为不变）。
+
+    优先级：环境变量 ``FECLAW_CRON_OCCURRENCE_DEDUP`` 显式值 >
+    ``settings.FECLAW_CRON_OCCURRENCE_DEDUP``。
+    """
+    return _flag_enabled(CRON_OCCURRENCE_FLAG_ENV, "FECLAW_CRON_OCCURRENCE_DEDUP",
+                         environ)
+
+
+def _flag_enabled(env_name: str, settings_name: str,
+                  environ: Optional[Dict[str, str]] = None) -> bool:
     import os
 
     env = os.environ if environ is None else environ
-    raw = (env.get(DELIVERY_FLAG_ENV) or "").strip().lower()
+    raw = (env.get(env_name) or "").strip().lower()
     if raw in _TRUE:
         return True
     if raw in _FALSE:
@@ -75,7 +94,7 @@ def reply_delivery_enabled(environ: Optional[Dict[str, str]] = None) -> bool:
     try:
         from config import settings
 
-        return bool(getattr(settings, "FECLAW_REPLY_DELIVERY", False))
+        return bool(getattr(settings, settings_name, False))
     except Exception:  # pragma: no cover - config 不可用时保守关闭
         return False
 
@@ -599,17 +618,150 @@ def _safe_mark(method: Callable[..., Any], delivery_id: Optional[str], **kwargs)
             "[ReplyDelivery] 终态写入失败 delivery=%s: %s", delivery_id, exc)
 
 
+# ── cron occurrence 账本（R9 commit3）──────────────────────────────────────
+#
+# 定时任务的一次触发 = 一个 ``(task_id, occurrence_at)``。去重直接复用
+# ``reply_deliveries.idempotency_key``（不新建表）：同一 occurrence 只有一条
+# 投递记录，``delivered`` 才算真的投过，``pending`` 是「已 claim、未确认送达」
+# 的崩溃窗口。
+#
+# **没有接进 scheduler**：``services/scheduler_service.py`` 不在 R9 的写入范围，
+# 且 APScheduler 当前从未 start（cron 根本不会触发）。这里只交账本 API，接通
+# 时机属 R10（恢复 scheduler 时在 job 提交入口调用 ``claim``）。
+
+def _normalize_occurrence(occurrence_at: datetime) -> datetime:
+    """归一化 occurrence：UTC、naive、秒精度（微秒不参与去重键）。"""
+    if not isinstance(occurrence_at, datetime):
+        raise TypeError("occurrence_at 必须是 datetime")
+    if occurrence_at.tzinfo is not None:
+        from datetime import timezone
+
+        occurrence_at = occurrence_at.astimezone(timezone.utc).replace(tzinfo=None)
+    return occurrence_at.replace(microsecond=0)
+
+
+def derive_cron_occurrence_key(task_id: Any, occurrence_at: datetime) -> str:
+    """派生 occurrence 幂等键：``cron:{task_id}:{occurrence_iso}``。
+
+    同一 (task, occurrence) 在任何进程/任何重试里都得到同一 key；不同 task 或
+    不同 occurrence 是不同 key。秒精度：调度器给的微秒抖动不会造成重复触发。
+    """
+    occurrence = _normalize_occurrence(occurrence_at)
+    return "cron:{task}:{iso}".format(
+        task=task_id, iso=occurrence.strftime("%Y-%m-%dT%H:%M:%S"))[:255]
+
+
+def select_fireable_occurrences(occurrences: Iterable[datetime], *,
+                                now: Optional[datetime] = None,
+                                grace_seconds: int = DEFAULT_MISFIRE_GRACE_SECONDS
+                                ) -> List[datetime]:
+    """misfire 规则：只返回**最近一个仍在宽限内**的 occurrence。
+
+    * 未来 occurrence 不触发（``occurrence > now`` 丢弃）；
+    * 过期超过 ``grace_seconds`` 的 occurrence 丢弃（**不批量补发**）；
+    * 多条都在宽限内时只取最近一条（一次恢复只补一条，不制造积压）。
+
+    返回 0 或 1 个元素。
+    """
+    reference = _normalize_occurrence(now or datetime.utcnow())
+    grace = max(0, int(grace_seconds))
+    fresh: List[datetime] = []
+    for value in occurrences or []:
+        occurrence = _normalize_occurrence(value)
+        if occurrence > reference:
+            continue
+        if (reference - occurrence).total_seconds() > grace:
+            continue
+        fresh.append(occurrence)
+    if not fresh:
+        return []
+    return [max(fresh)]
+
+
+class CronOccurrenceLedger:
+    """cron occurrence 去重账本（``reply_deliveries`` 上的派生视图）。
+
+    ``claim`` 的返回语义与 ``ReplyDeliveryStore.enqueue`` 一致：
+    ``created=True`` 表示本次是第一个 claim（应当执行/投递）；``created=False``
+    且 ``should_send=False`` 表示该 occurrence 已经触发过（不得再投一次）；
+    ``should_send=True``（pending/failed）表示上次停在崩溃窗口或明确失败，
+    允许重试。
+
+    flag（``FECLAW_CRON_OCCURRENCE_DEDUP``）关闭时 ``claim`` 返回 ``None``，
+    调用方必须继续走旧的「直接执行」路径 —— 现有 cron 行为逐字不变。
+    """
+
+    def __init__(self, store: Optional[ReplyDeliveryStore] = None,
+                 enabled: Optional[bool] = None,
+                 grace_seconds: int = DEFAULT_MISFIRE_GRACE_SECONDS):
+        self._store = store
+        self._enabled = enabled
+        self.grace_seconds = int(grace_seconds)
+
+    def _is_enabled(self) -> bool:
+        return (cron_occurrence_dedup_enabled()
+                if self._enabled is None else bool(self._enabled))
+
+    def _ledger(self) -> ReplyDeliveryStore:
+        return self._store or ReplyDeliveryStore()
+
+    def claim(self, *, task_id: Any, occurrence_at: datetime,
+              channel: str = "cron", target_ref: Optional[str] = None,
+              payload_digest: Optional[str] = None,
+              payload_meta: Optional[Dict[str, Any]] = None,
+              run_id: Optional[str] = None) -> Optional[DeliveryResult]:
+        """幂等 claim 一个 occurrence；flag 关闭返回 ``None``。"""
+        if not self._is_enabled():
+            return None
+        occurrence = _normalize_occurrence(occurrence_at)
+        key = derive_cron_occurrence_key(task_id, occurrence)
+        # cron 的 payload 是「生成之后才有」的：digest 取 occurrence 身份，
+        # 不假装知道正文；正文永远不进这张表。
+        digest = payload_digest or canonical_payload_digest(
+            "occurrence:{task}:{iso}".format(
+                task=task_id, iso=occurrence.isoformat()), None)
+        meta = dict(payload_meta or {})
+        meta.setdefault("task_id", task_id)
+        meta.setdefault("channel", channel)
+        meta.setdefault("occurrence_at", occurrence.isoformat())
+        return self._ledger().enqueue(
+            channel=channel,
+            target_ref=target_ref or f"task:{task_id}",
+            payload_digest=digest,
+            idempotency_key=key,
+            run_id=run_id,
+            payload_meta=meta,
+        )
+
+    def has_fired(self, task_id: Any, occurrence_at: datetime) -> bool:
+        """该 occurrence 是否已有记录（pending/delivered/failed 都算「已 claim」）。"""
+        key = derive_cron_occurrence_key(task_id, occurrence_at)
+        return self._ledger().find(key) is not None
+
+    def fireable_now(self, occurrences: Iterable[datetime], *,
+                     now: Optional[datetime] = None) -> List[datetime]:
+        """便捷入口：按本账本的宽限规则筛出应当触发的 occurrence。"""
+        return select_fireable_occurrences(
+            occurrences, now=now, grace_seconds=self.grace_seconds)
+
+
 __all__ = [
+    "CRON_OCCURRENCE_FLAG_ENV",
+    "DEFAULT_MISFIRE_GRACE_SECONDS",
     "DELIVERY_FLAG_ENV",
     "DELIVERY_STATES",
     "RETRYABLE_STATES",
     "TERMINAL_STATES",
+    "CronOccurrenceLedger",
     "DeliveryConflict",
     "DeliveryResult",
     "DeliveryStateError",
     "ReplyDeliveryStore",
     "canonical_payload_digest",
+    "cron_occurrence_dedup_enabled",
+    "derive_cron_occurrence_key",
     "derive_delivery_key",
     "dispatch_once",
     "reply_delivery_enabled",
+    "select_fireable_occurrences",
 ]

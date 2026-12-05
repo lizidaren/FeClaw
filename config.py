@@ -341,6 +341,14 @@ class Settings(BaseSettings):
     # **缺省关闭 = 现有发送路径逐字不变**（不写库、不多一次 DB 往返）。
     FECLAW_REPLY_DELIVERY: bool = False
 
+    # ─── cron occurrence 去重（R9 / T09）─────────────────────────────────
+    # 开启后：定时任务按 (task_id, occurrence_at) 幂等 claim（复用
+    # reply_deliveries.idempotency_key），同一 occurrence 只投递一次；错过窗口的
+    # occurrence 不批量补发（只补最近一条宽限内的）。
+    # **缺省关闭 = 现有 cron 行为逐字不变**。注意：APScheduler 当前从未 start，
+    # cron 本来就不会触发；本 flag 只是去重能力的开关，不负责「让 cron 跑起来」。
+    FECLAW_CRON_OCCURRENCE_DEDUP: bool = False
+
     # 日志配置
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
