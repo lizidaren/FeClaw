@@ -6,6 +6,44 @@ from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean
 from models.orm import Base
 
 
+# ── S3：Agent 状态展示值（服务端唯一来源）────────────────────────────
+# 模型枚举是 `pending | initialized | suspended`（见下方 status 列）。
+# 展示文案/色调只在这里映射一次：前端只渲染，不再用 configured_at 等旁证反推
+# 「运行中」（历史 bug：suspended 且 configured_at 非空的 Agent 显示成「运行中」）。
+#
+# status_tone 取值：ok | warn | err | muted（与契约 §3.3/§5.2 一致；
+# 前端只据此选既有样式，不新增 CSS/布局）。
+AGENT_STATUS_LABELS = {
+    "pending": "待初始化",
+    "initialized": "运行中",
+    "suspended": "已暂停",
+}
+
+AGENT_STATUS_TONES = {
+    "pending": "muted",
+    "initialized": "ok",
+    "suspended": "warn",
+}
+
+AGENT_STATUS_UNKNOWN_LABEL = "未知状态"
+AGENT_STATUS_UNKNOWN_TONE = "muted"
+
+
+def _normalize_status(status) -> str:
+    """只接受字符串状态；测试替身（SimpleNamespace/MagicMock）或脏数据一律按未知。"""
+    return status.strip().lower() if isinstance(status, str) else ""
+
+
+def status_label_for(status) -> str:
+    """把模型枚举映射成唯一展示文案（未知值不回落到「运行中」）。"""
+    return AGENT_STATUS_LABELS.get(_normalize_status(status), AGENT_STATUS_UNKNOWN_LABEL)
+
+
+def status_tone_for(status) -> str:
+    """把模型枚举映射成唯一展示色调（未知值不回落到 ok）。"""
+    return AGENT_STATUS_TONES.get(_normalize_status(status), AGENT_STATUS_UNKNOWN_TONE)
+
+
 class AgentProfile(Base):
     """
     Agent 配置表
@@ -40,6 +78,17 @@ class AgentProfile(Base):
     updated_at = Column(DateTime, nullable=True, onupdate=datetime.utcnow)
     initialized_at = Column(DateTime, nullable=True)
     configured_at = Column(DateTime, nullable=True)  # 配置页完成保存时间
-    
+
+    # ── S3 只读派生属性（不加列、不改列语义）────────────────────────
+    # 供 API 序列化直接取用：`agent.status_label` / `agent.status_tone`。
+    # 只依赖 status；configured_at / initialized_at 不参与「是否运行中」的判断。
+    @property
+    def status_label(self) -> str:
+        return status_label_for(self.status)
+
+    @property
+    def status_tone(self) -> str:
+        return status_tone_for(self.status)
+
     def __repr__(self):
         return f"<AgentProfile(hash={self.hash}, user_id={self.user_id}, status={self.status})>"

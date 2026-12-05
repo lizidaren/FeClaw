@@ -1236,6 +1236,10 @@ async def get_agent_by_hash(
         "name": agent.name,
         "description": agent.description,
         "agent_type": agent.agent_type or "classic",
+        # S3：状态展示值由服务端唯一派生（只新增字段；status 语义不变）。
+        "status": agent.status,
+        "status_label": agent.status_label,
+        "status_tone": agent.status_tone,
         "created_at": format_timestamp(agent.created_at) if agent.created_at else None,
         "avatar_url": agent.avatar_url
     })

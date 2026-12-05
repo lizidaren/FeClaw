@@ -566,6 +566,22 @@
         loadSessionUser();
 
 
+        // S3：服务端 status_label/status_tone 缺失时的兼容回退。
+        // 只按 status 三值映射（pending/initialized/suspended），**不再**用
+        // configured_at 推断「运行中」——历史 bug 就是 suspended + configured_at
+        // 非空被显示成「运行中」。
+        function agentStatusFallbackLabel(status) {
+            if (status === 'suspended') return '已暂停';
+            if (status === 'initialized') return '运行中';
+            if (status === 'pending') return '待初始化';
+            return '未知状态';
+        }
+        function agentStatusFallbackTone(status) {
+            if (status === 'suspended') return 'warn';
+            if (status === 'initialized') return 'ok';
+            return 'muted';
+        }
+
         async function loadAgents() {
             const container = document.getElementById('agent-cards');
             try {
@@ -582,8 +598,10 @@
                     const card = document.createElement('div');
                     card.className = 'glass-card hover-lift';
                     const initials = (agent.name || 'AG').substring(0, 2).toUpperCase();
-                    const statusClass = agent.status === 'initialized' && agent.configured_at ? 'glass-badge-green' : '';
-                    const statusText = agent.status === 'pending' ? '待初始化' : (agent.configured_at ? '运行中' : '待配置');
+                    // S3：优先渲染服务端派生值；旧字段缺失时按 status 三值回退。
+                    const statusText = agent.status_label || agentStatusFallbackLabel(agent.status);
+                    const statusTone = agent.status_tone || agentStatusFallbackTone(agent.status);
+                    const statusClass = statusTone === 'ok' ? 'glass-badge-green' : '';
                     card.innerHTML = `
                         <div class="flex justify-between items-start mb-md">
                             <div class="flex items-center gap-md">

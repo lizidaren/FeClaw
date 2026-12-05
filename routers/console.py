@@ -14,6 +14,7 @@ import logging
 import contextvars
 
 from models.database import get_db, User, AgentProfile
+from models.agent_profile import status_label_for, status_tone_for
 from services.agent_jwt_service import agent_jwt_service
 from services.agent_init_service import agent_init_service
 from utils.auth import get_current_user
@@ -49,6 +50,21 @@ def _get_owned_agent(
     return agent
 
 
+def _derived_status_fields(agent: AgentProfile) -> dict:
+    """S3：Agent 状态的展示值由服务端唯一派生。
+
+    只**新增**字段（``status_label`` / ``status_tone``），既有 ``status`` 语义不动；
+    映射规则收敛在 ``models.agent_profile``，绝不用 ``configured_at`` 反推「运行中」。
+    """
+    # 不直接取 `agent.status_label` 属性：单测会用 SimpleNamespace/MagicMock 当
+    # Agent 替身，属性不一定存在；函数式映射对两者都安全，且仍然是唯一来源。
+    raw_status = getattr(agent, "status", None)
+    return {
+        "status_label": status_label_for(raw_status),
+        "status_tone": status_tone_for(raw_status),
+    }
+
+
 # ==========================================
 # Agent 管理
 # ==========================================
@@ -75,6 +91,7 @@ async def list_agents(
                 "name": agent.name,
                 "description": agent.description or "",
                 "status": agent.status,
+                **_derived_status_fields(agent),
                 "is_default": agent.is_default,
                 "created_at": agent.created_at.isoformat() if agent.created_at else None,
                 "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None,
@@ -174,6 +191,7 @@ async def create_agent(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None
         },
         "template": template_info
@@ -202,6 +220,7 @@ async def get_agent_by_hash(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None,
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         }
@@ -272,6 +291,7 @@ async def initialize_agent_by_hash(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         },
         "details": result
@@ -300,6 +320,7 @@ async def get_agent_status_by_hash(
             "hash": agent.hash,
             "name": agent.name,
             "db_status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None,
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         },
@@ -365,6 +386,7 @@ async def get_agent(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None,
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         }
@@ -431,6 +453,7 @@ async def update_agent_settings_by_hash(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "updated_at": agent.updated_at.isoformat() if agent.updated_at else None,
         },
         "updated": ["alias"],
@@ -481,6 +504,7 @@ async def update_agent(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "updated_at": agent.updated_at.isoformat() if agent.updated_at else None
         }
     })
@@ -665,6 +689,7 @@ async def initialize_agent(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         },
         "details": result
@@ -693,6 +718,7 @@ async def get_agent_status(
             "hash": agent.hash,
             "name": agent.name,
             "db_status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None,
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         },

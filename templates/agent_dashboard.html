@@ -139,7 +139,21 @@
         const host = window.location.host;
         // 4–8 位 hex，统一走 Auth.parseAgentHash
         const agentHash = Auth.parseAgentHash(host);
-        
+
+        // S3：服务端 status_label/status_tone 缺失时的兼容回退（只按 status 三值
+        // 映射，不再用 configured_at 推断「运行中」）。
+        function agentStatusFallbackLabel(status) {
+            if (status === 'suspended') return '已暂停';
+            if (status === 'initialized') return '运行中';
+            if (status === 'pending') return '待初始化';
+            return '未知状态';
+        }
+        function agentStatusFallbackTone(status) {
+            if (status === 'suspended') return 'warn';
+            if (status === 'initialized') return 'ok';
+            return 'muted';
+        }
+
         if (agentHash) {
             document.getElementById('agentHash').textContent = agentHash;
             fetch('/api/agent/info?agent_hash=' + agentHash)
@@ -148,8 +162,12 @@
                     document.getElementById('agentName').textContent = data.name;
                     document.getElementById('agentId').textContent = data.hash;
                     document.getElementById('createdAt').textContent = data.created_at;
-                    document.getElementById('agentStatus').textContent = data.status;
-                    document.getElementById('agentStatus').className = 'status-badge ' + data.status;
+                    // S3：优先渲染服务端派生值；class 只复用既有样式类。
+                    const statusLabel = data.status_label || agentStatusFallbackLabel(data.status);
+                    const statusTone = data.status_tone || agentStatusFallbackTone(data.status);
+                    document.getElementById('agentStatus').textContent = statusLabel;
+                    document.getElementById('agentStatus').className =
+                        'status-badge ' + (statusTone === 'ok' ? 'initialized' : 'pending');
                     document.getElementById('channels').textContent = 
                         data.channels.map(c => c.name).join(', ') || '无';
                 })

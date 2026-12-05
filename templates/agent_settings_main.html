@@ -479,13 +479,24 @@
         }
 
         // ===== Profile =====
+        // S3：服务端 status_label/status_tone 缺失时的兼容回退（只按 status 三值
+        // 映射，不再用 configured_at 推断「运行中」）。
+        function agentStatusFallbackLabel(status) {
+            if (status === 'suspended') return '已暂停';
+            if (status === 'initialized') return '运行中';
+            if (status === 'pending') return '待初始化';
+            return '未知状态';
+        }
+
         async function loadProfile() {
             try {
                 const res = await Auth.fetch('/api/agent/info?agent_hash=' + agentHash);
                 if (!res.ok) throw new Error('Failed to load');
                 const data = await res.json();
                 document.getElementById('statHash').textContent = data.hash;
-                document.getElementById('statStatus').textContent = data.status === 'initialized' ? '已初始化' : '待初始化';
+                // S3：只渲染服务端派生文案；缺失时按 status 三值回退。
+                document.getElementById('statStatus').textContent =
+                    data.status_label || agentStatusFallbackLabel(data.status);
                 document.getElementById('statCreated').textContent = data.created_at || '-';
                 document.getElementById('agentName').value = data.name || '';
             } catch (e) {
