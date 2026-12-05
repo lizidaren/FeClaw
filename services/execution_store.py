@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Mapping, Optional
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from models.agent_execution import AgentRun, ToolInvocation
@@ -54,6 +54,11 @@ UNKNOWN = "unknown"
 RUNNING_STATES = frozenset({QUEUED, RUNNING, WAITING_APPROVAL, CANCEL_REQUESTED})
 TERMINAL_OUTCOMES = frozenset({SUCCEEDED, FAILED, CANCELLED, PARTIAL, UNKNOWN})
 ALL_STATE_WORDS = frozenset({ACCEPTED} | RUNNING_STATES | TERMINAL_OUTCOMES)
+
+#: ``cancel_requested`` 允许结清的两个终态（规格 C3：取消请求 ≠ 已停止）。
+#: 只允许 cancelled（确认已停止）与 unknown（无法确认停止）；**不**允许 succeeded /
+#: failed / partial —— 取消请求已写入后不得再宣称成功，也不得用「失败」掩盖取消。
+CANCEL_TERMINAL_OUTCOMES = frozenset({CANCELLED, UNKNOWN})
 
 
 def is_terminal(state: Optional[str]) -> bool:
@@ -153,6 +158,9 @@ class TransitionResult:
 
     ``applied=True`` 表示本次条件 UPDATE 真正命中了 1 行（单写者证据）；
     ``applied=False`` 只出现在幂等场景（重复取消、或已到终态无需再取消）。
+
+    ``fencing_version`` 只在 lease 过期接管（``reclaim_waiting_approval``）时被
+    bump 并在结果里回传；其余转移保持默认 0（不改变既有结果的字段形状）。
     """
     run_id: str
     state: str
@@ -160,6 +168,7 @@ class TransitionResult:
     lease_owner: Optional[str]
     lease_until: Optional[datetime]
     applied: bool = True
+    fencing_version: int = 0
 
 
 # ── 稳定异常（机器可读 reason，R5 路由可映射 409/409/…）────────────────────
@@ -880,10 +889,239 @@ class ExecutionStore:
             session.close()
 
 
+    # ── ⑦ cancel_requested 的显式终态（R8b commit1）──────────────────────────
+    #
+    # 为什么必须单独一个方法、而不放宽 ``finish_run``：
+    # * ``finish_run`` 的前置是 ``state=running + lease_owner=owner``；取消请求写入后
+    #   state 已是 ``cancel_requested`` 且 ``lease_until`` 被清空（不再有「有效
+    #   lease 的持有者」），继续用 finish_run 就得放宽它的 owner/state 条件 —— 那会
+    #   动到 R4/R5c/R8a 的既有断言与单写者语义。
+    # * 取消的终态词汇只有 ``cancelled`` / ``unknown``（规格 C3）：确认已停止 ⇒
+    #   cancelled；无法确认停止 ⇒ unknown（``unknown`` 不自动重放）。绝不宣称
+    #   succeeded / failed / partial。
+    # * 结清仍走**条件 UPDATE**（state + expected_version + 无有效 lease / 同 owner）
+    #   并继续让 version 单调 +1；重复结清（同 outcome）幂等返回，不改 version。
+    # * 取消请求释放了 lease（``lease_until=NULL``），因此**崩溃重启后的新进程**也能
+    #   结清这条 run（这正是 R5c 交接里「停在 cancel_requested」的欠账）；若行上仍有
+    #   一个未过期的 lease，则必须是该 lease 的 owner 才能结清。
+
+    def finish_cancel_run(
+        self,
+        *,
+        run_id: str,
+        outcome: str,
+        owner: str,
+        expected_version: int,
+        error_code: Optional[str] = None,
+        history_persisted: Optional[bool] = None,
+        usage_unknown: bool = False,
+        budget_used: Optional[Mapping[str, Any]] = None,
+    ) -> FinishResult:
+        """``cancel_requested → cancelled | unknown`` 的显式终态写者。
+
+        只有 ``state=cancel_requested`` 且 ``version=expected_version`` 的条件 UPDATE
+        生效一次；同 outcome 的重复结清幂等（``applied=False, idempotent=True``），
+        不同 outcome 抛 :class:`TerminalAlreadySet`。非 ``cancel_requested``
+        （queued / running / 已终态）一律拒绝，绝不把运行中的 run 直接“结清成取消”。
+
+        ``owner`` 是发起结清的 worker/调用方身份：取消请求清空 ``lease_until`` 后
+        没有“有效 lease 持有者”，因此（a）行上无有效 lease ⇒ 任一持有正确
+        ``expected_version`` 的调用方可结清（支持崩溃重启后收尾）；（b）行上仍有
+        未过期 lease ⇒ 必须是该 lease 的 owner。
+        """
+        if outcome not in CANCEL_TERMINAL_OUTCOMES:
+            raise ExecutionStoreError(
+                f"finish_cancel_run 只接受 cancelled/unknown，收到 {outcome!r}"
+                "（取消请求已写入后不得宣称成功/失败）"
+            )
+        owner = _as_text(owner, "owner")
+        now = _utcnow()
+
+        values: dict = {
+            "state": outcome,
+            "outcome": outcome,
+            "error_code": error_code,
+            "usage_unknown": bool(usage_unknown),
+            "finished_at": now,
+            "version": AgentRun.version + 1,
+            # 终态释放 lease 身份（与 finish_run 一致）
+            "lease_owner": None,
+            "lease_until": None,
+        }
+        if history_persisted is not None:
+            values["history_persisted"] = bool(history_persisted)
+        if budget_used is not None:
+            values["budget_used"] = dict(budget_used)
+
+        session = self._session_factory()
+        try:
+            try:
+                res = session.execute(
+                    update(AgentRun)
+                    .where(
+                        AgentRun.run_id == run_id,
+                        AgentRun.state == CANCEL_REQUESTED,
+                        AgentRun.version == expected_version,
+                        # 无有效 lease ⇒ 任何正确版本的调用方都可收尾（崩溃重启场景）；
+                        # 仍有 lease_until 时要求是同一 owner（不抢活着的写者）。
+                        or_(
+                            AgentRun.lease_until.is_(None),
+                            AgentRun.lease_owner == owner,
+                        ),
+                    )
+                    .values(**values)
+                )
+                rowcount = res.rowcount
+            except OperationalError:
+                # SQLite/WAL 写锁竞争：按「未命中」处理，回读当前状态再判定
+                session.rollback()
+                rowcount = 0
+            if rowcount == 1:
+                session.commit()
+                return FinishResult(
+                    run_id=run_id, state=outcome, outcome=outcome,
+                    version=expected_version + 1, applied=True, idempotent=False,
+                )
+            session.rollback()
+            run = session.query(AgentRun).filter(AgentRun.run_id == run_id).one_or_none()
+            if run is None:
+                raise RunNotFound(f"run_id 不存在: {run_id}")
+
+            if is_terminal(run.state):
+                if run.outcome == outcome:
+                    # 终态幂等重放：不重复写、不改 version、不回退
+                    return FinishResult(
+                        run_id=run_id, state=run.state, outcome=run.outcome,
+                        version=run.version, applied=False, idempotent=True,
+                    )
+                raise TerminalAlreadySet(
+                    f"终态已为 {run.outcome}，拒绝用 {outcome} 覆盖取消结清"
+                )
+
+            if run.state != CANCEL_REQUESTED:
+                raise InvalidTransition(
+                    "finish_cancel 被拒：需要 state=cancel_requested（先 "
+                    f"request_cancel_run），当前 state={run.state}"
+                )
+            if run.version != expected_version:
+                raise StaleVersion(
+                    "finish_cancel 被拒："
+                    f"expected_version={expected_version} != 当前 {run.version}"
+                )
+            raise LeaseInvalid(
+                "finish_cancel 被拒：run 上仍有未过期 lease，"
+                f"lease_owner={run.lease_owner!r} != owner={owner!r}"
+            )
+        finally:
+            session.close()
+
+    def reclaim_waiting_approval(
+        self,
+        *,
+        run_id: str,
+        lease_expired_before: datetime,
+        new_owner: str,
+        lease_seconds: float = 60.0,
+    ) -> TransitionResult:
+        """lease 过期后接管 ``waiting_approval`` 的 run（换 owner + bump fencing）。
+
+        语义（R8a 交接第 3 条）：
+
+        * **只在 lease 过期时接管**：``lease_until`` 为空（R8a 进入 waiting 时显式
+          释放 lease）或早于 ``lease_expired_before``（调用方给的 cutoff）才允许；
+          lease 仍有效 ⇒ :class:`LeaseInvalid`，不换 owner、不改 version。
+        * 接管成功：``state → running``、``version + 1``（单调）、``lease_owner =
+          new_owner``、显式续期 ``lease_until = now + lease_seconds``、并 **bump
+          ``fencing_version``** —— 旧 owner 的后续写入因 fencing/owner 不符而失效。
+        * **不放宽 ``resume_waiting_approval`` 的 owner 条件**：本方法不调用也不
+          修改 resume；旧 owner 仍只能用 resume 做同 owner 续期，接管后它的 resume
+          会被拒（LeaseInvalid 或 StaleVersion）。
+        * ``cancel_requested`` 优先：已取消的 run 不得被接管回 running；终态同理。
+        """
+        if not isinstance(lease_expired_before, datetime):
+            raise ExecutionStoreError(
+                "reclaim_waiting_approval 需要 lease_expired_before（datetime cutoff）"
+            )
+        new_owner = _as_text(new_owner, "new_owner")
+        now = _utcnow()
+        lease_until = now + timedelta(seconds=float(lease_seconds))
+
+        session = self._session_factory()
+        try:
+            try:
+                res = session.execute(
+                    update(AgentRun)
+                    .where(
+                        AgentRun.run_id == run_id,
+                        AgentRun.state == WAITING_APPROVAL,
+                        or_(
+                            AgentRun.lease_until.is_(None),
+                            AgentRun.lease_until < lease_expired_before,
+                        ),
+                    )
+                    .values(
+                        state=RUNNING,
+                        version=AgentRun.version + 1,
+                        lease_owner=new_owner,
+                        lease_until=lease_until,
+                        fencing_version=AgentRun.fencing_version + 1,
+                    )
+                )
+                rowcount = res.rowcount
+            except OperationalError:
+                # SQLite/WAL 写锁竞争：按「未命中」处理，回读当前状态再判定
+                session.rollback()
+                rowcount = 0
+            if rowcount == 1:
+                session.commit()
+                run = (
+                    session.query(AgentRun)
+                    .filter(AgentRun.run_id == run_id)
+                    .one_or_none()
+                )
+                if run is None:  # 刚提交的行读不到 = 存储不一致，不返回伪造版本
+                    raise RunNotFound(
+                        f"run_id 在 reclaim 提交后不可读: {run_id}"
+                    )
+                return TransitionResult(
+                    run_id=run_id, state=RUNNING,
+                    version=int(run.version),
+                    lease_owner=new_owner,
+                    lease_until=run.lease_until,
+                    applied=True,
+                    fencing_version=int(run.fencing_version or 0),
+                )
+            session.rollback()
+            run = session.query(AgentRun).filter(AgentRun.run_id == run_id).one_or_none()
+            if run is None:
+                raise RunNotFound(f"run_id 不存在: {run_id}")
+            # 取消优先：已取消的 run 不得被接管回 running
+            if run.state == CANCEL_REQUESTED:
+                raise CancelPrecedesResume(
+                    "接管被拒：run 已是 cancel_requested，取消优先于等待期接管"
+                )
+            if is_terminal(run.state):
+                raise InvalidTransition(
+                    f"接管被拒：run 已是终态 {run.state}，终态不可回到 running"
+                )
+            if run.state != WAITING_APPROVAL:
+                raise InvalidTransition(
+                    "接管被拒：需要 state=waiting_approval，"
+                    f"当前 state={run.state}"
+                )
+            raise LeaseInvalid(
+                "接管被拒：上一个 owner 的 lease 仍有效（未过期），"
+                f"lease_owner={run.lease_owner!r} lease_until={run.lease_until!r}"
+            )
+        finally:
+            session.close()
+
+
 __all__ = [
     "ACCEPTED", "QUEUED", "RUNNING", "WAITING_APPROVAL", "CANCEL_REQUESTED",
     "SUCCEEDED", "FAILED", "CANCELLED", "PARTIAL", "UNKNOWN",
-    "RUNNING_STATES", "TERMINAL_OUTCOMES", "ALL_STATE_WORDS", "is_terminal",
+    "RUNNING_STATES", "TERMINAL_OUTCOMES", "ALL_STATE_WORDS",
+    "CANCEL_TERMINAL_OUTCOMES", "is_terminal",
     "RunView", "AcceptResult", "ClaimResult", "FinishResult", "InvocationRecord",
     "TransitionResult",
     "ExecutionStoreError", "RequestConflict", "RunNotFound", "StaleVersion",

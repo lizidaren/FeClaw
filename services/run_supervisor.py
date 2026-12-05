@@ -60,6 +60,9 @@ _FLAG_FALSE = frozenset({"0", "false", "off", "no", "disable", "disabled"})
 
 TERMINAL_OUTCOMES = frozenset({"succeeded", "failed", "cancelled", "partial", "unknown"})
 
+#: R8b：``cancel_requested`` 只允许结清成这两个终态（规格 C3：取消请求 ≠ 已停止）。
+_CANCEL_CLOSE_OUTCOMES = frozenset({"cancelled", "unknown"})
+
 #: 已结束 run 的会话在进程内保留的上限（供重连/快照读取；超出按 FIFO 淘汰）。
 _MAX_RETAINED_FINISHED = 256
 
@@ -443,6 +446,42 @@ class RunSupervisor:
             )
             return None
 
+    def close_cancelled_run(
+        self,
+        run_id: str,
+        *,
+        outcome: str = "cancelled",
+        error_code: Optional[str] = None,
+    ) -> Any:
+        """调用方在**确认停止**后结清外部写入的 ``cancel_requested``（R8b commit1）。
+
+        适用于本进程没有该 run 的执行 task 的场景（例如 run 在 queued 状态被外部
+        取消），也适用于进程重启后收尾。只对 ``state=cancel_requested`` 的行生效；
+        其它状态返回 None（不伪造终态）。返回 ``ExecutionStore.finish_cancel_run``
+        的结果，失败时记日志并返回 None（不把 run 改成别的状态）。
+        """
+        run_id = str(run_id or "").strip()
+        if not run_id:
+            return None
+        row = self._read_run_row(run_id)
+        if row is None or row["state"] != "cancel_requested":
+            return None
+        close_outcome, close_error = _cancel_close_outcome(outcome, error_code)
+        try:
+            return self._store.finish_cancel_run(
+                run_id=run_id,
+                outcome=close_outcome,
+                error_code=close_error,
+                owner=self._owner,
+                expected_version=int(row["version"]),
+            )
+        except Exception:  # noqa: BLE001 - 结清失败保持原状，不伪造终态
+            logger.warning(
+                "[RunSupervisor] finish_cancel_run failed run=%s outcome=%s",
+                run_id, close_outcome, exc_info=True,
+            )
+            return None
+
     def _owned_version(self, run_id: str) -> Optional[int]:
         """当前仍由本 owner 持有时返回最新 version，否则 None。"""
         row = self._read_run_row(run_id)
@@ -631,29 +670,55 @@ class RunSupervisor:
         finish_version = int(session.version)
         can_finish = True
         row = self._read_run_row(session.run_id)
-        if row is not None and row["state"] == "running" and row["lease_owner"] == session.owner:
+        cancelled_externally = bool(row is not None and row["state"] == "cancel_requested")
+        if cancelled_externally:
+            # R8b：取消请求已（由审批取消 / 用户取消 / 外部调用方）写入。执行结束时
+            # 必须显式结清 —— 否则 run 会永远停在 cancel_requested（R5c 的欠账）。
+            # 结清词汇只有 cancelled / unknown：生成器若报了 succeeded/failed，
+            # 也不得据此宣称成功（取消请求已写入）。
+            outcome, error_code = _cancel_close_outcome(outcome, error_code)
+            session.final_event.update(outcome=outcome, error_code=error_code)
+            finish_version = int(row["version"])
+            session.version = finish_version
+            logger.info(
+                "[RunSupervisor] run=%s 已收到取消请求，按 %s/%s 显式结清",
+                session.run_id, outcome, error_code,
+            )
+        elif row is not None and row["state"] == "running" and row["lease_owner"] == session.owner:
             finish_version = int(row["version"])
             session.version = finish_version
         elif row is not None and row["state"] != "running":
             can_finish = False
             logger.warning(
                 "[RunSupervisor] finish skipped: run=%s 当前 state=%s（非 running，"
-                "终态需由 R8b 的显式方法结清，不在此伪造）",
+                "终态需由显式方法结清，不在此伪造）",
                 session.run_id, row["state"],
             )
         if not can_finish:
             return
         try:
-            session.finish_result = self._store.finish_run(
-                run_id=session.run_id,
-                expected_version=finish_version,
-                owner=session.owner,
-                outcome=outcome,
-                error_code=error_code,
-                history_persisted=history_persisted,
-                usage_unknown=usage_unknown,
-                budget_used=budget_snapshot,
-            )
+            if cancelled_externally:
+                session.finish_result = self._store.finish_cancel_run(
+                    run_id=session.run_id,
+                    outcome=outcome,
+                    error_code=error_code,
+                    owner=session.owner,
+                    expected_version=finish_version,
+                    history_persisted=history_persisted,
+                    usage_unknown=usage_unknown,
+                    budget_used=budget_snapshot,
+                )
+            else:
+                session.finish_result = self._store.finish_run(
+                    run_id=session.run_id,
+                    expected_version=finish_version,
+                    owner=session.owner,
+                    outcome=outcome,
+                    error_code=error_code,
+                    history_persisted=history_persisted,
+                    usage_unknown=usage_unknown,
+                    budget_used=budget_snapshot,
+                )
             logger.info(
                 "[RunSupervisor] finished run=%s outcome=%s error=%s applied=%s",
                 session.run_id, outcome, error_code,
@@ -833,6 +898,15 @@ def _optional_bool(value: Any) -> Optional[bool]:
     if value is None:
         return None
     return bool(value)
+
+
+def _cancel_close_outcome(
+    outcome: str, error_code: Optional[str]
+) -> Tuple[str, Optional[str]]:
+    """把取消请求下的终态收敛到 cancelled / unknown（绝不宣称成功/失败）。"""
+    if outcome in _CANCEL_CLOSE_OUTCOMES:
+        return outcome, error_code
+    return "unknown", error_code or "cancel_requested_before_terminal"
 
 
 __all__ = [
