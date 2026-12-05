@@ -352,6 +352,26 @@ def test_cancel_is_not_reported_as_succeeded(env):
 # ══════════════════════════════════════════════════════════════════════════
 
 
+def _seed_session(env, *, session_id="sess-1", user_id=7, agent_hash="abcd",
+                  messages=None):
+    """写入一条已持久化的会话（重连快照的权威来源）。"""
+    from models.orm import ConversationSession
+
+    payload = json.dumps(messages or [], ensure_ascii=False)
+    with env.SessionFactory() as s:
+        session = ConversationSession(
+            session_id=session_id,
+            user_id=user_id,
+            agent_hash=agent_hash,
+            topic="[web]",
+            messages=payload,
+            message_count=len(messages or []),
+        )
+        s.add(session)
+        s.commit()
+    return session_id
+
+
 class _FakeAgent:
     hash = "abcd"
     agent_mode = "classic"
@@ -592,3 +612,247 @@ def _reset_controller():
     _FakeExecController.executed = 0
     _FakeExecController.completed = 0
     _FakeExecController.instances = []
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# C. commit2：断连恢复（复用 chat 端点 + client_request_id，不新增路由）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def _accept_via_route(env, req, *, session_id="sess-1"):
+    from routers.feclaw_chat import accept_chat_request
+
+    return accept_chat_request(
+        user_id=7,
+        agent_hash="abcd",
+        channel=req.channel,
+        client_request_id=req.client_request_id,
+        request=req,
+        resolve_session=lambda: session_id,
+    )
+
+
+def _route_caller(env, monkeypatch, controller):
+    """返回 ``async call(req, supervisor) -> StreamingResponse``（共享 supervisor）。"""
+    import routers.feclaw_chat as mod
+
+    class _FakeWebService(_make_fake_service_class(controller)):
+        pass
+
+    monkeypatch.setattr(mod, "WebChannelService", _FakeWebService)
+    monkeypatch.setattr(mod, "require_totp_scope", lambda *a, **kw: None)
+
+    async def _call(req, supervisor):
+        from types import SimpleNamespace
+
+        token, app_runtime = _install_runtime_with_supervisor(supervisor)
+        db = env.SessionFactory()
+        try:
+            return await mod.chat_stream(
+                req,
+                SimpleNamespace(headers={}),
+                user_id=7,
+                _csrf=None,
+                db=db,
+                agent_hash=None,
+            )
+        finally:
+            db.close()
+            app_runtime.reset_runtime(token)
+
+    return _call
+
+
+def _read_sse_event(chunk):
+    event = None
+    data = None
+    for line in chunk.splitlines():
+        if line.startswith("event: "):
+            event = line[7:].strip()
+        elif line.startswith("data: "):
+            data = json.loads(line[6:])
+    return event, data
+
+
+def test_reconnect_running_returns_snapshot_then_follows(env, monkeypatch):
+    """断开后重连：拿到 run 状态 + 已持久化消息快照，并继续收到后续事件。"""
+
+    monkeypatch.setenv("FECLAW_RUNNER", "1")
+    _reset_controller()
+    controller = _FakeExecController()
+    _seed_session(env, messages=[
+        {"role": "user", "content": "old-question", "message_id": "m1"},
+        {"role": "assistant", "content": "old-answer", "message_id": "m2"},
+    ])
+
+    async def _scenario():
+        req = _chat_request(client_request_id="req-resume-1")
+        accepted = _accept_via_route(env, req)
+        sup = _supervisor()
+        executed = {"n": 0}
+
+        async def _factory():
+            executed["n"] += 1
+            controller.started.set()
+            yield _sse("accepted", {"run_id": accepted["run_id"]})
+            yield _sse("token", {"content": "new-token"})
+            await controller.gate.wait()
+            # 重连之后才产生的新事件（首版不重放断线前的逐 token 事件）
+            yield _sse("token", {"content": "after-resume"})
+            yield _sse("done", {
+                "run_id": accepted["run_id"],
+                "outcome": "succeeded",
+                "history_persisted": True,
+            })
+
+        assert sup.start(accepted["run_id"], factory=_factory, expected_version=1).started
+        await asyncio.wait_for(controller.started.wait(), timeout=5)
+
+        # 第一个订阅者读到一半就断开（模拟断线）
+        first = sup.subscribe(accepted["run_id"])
+        await first.__anext__()
+        await first.aclose()
+        assert sup.is_running(accepted["run_id"]) is True
+
+        # 重连：复用同一 chat 端点 + 同一 client_request_id，不新增路由
+        call = _route_caller(env, monkeypatch, controller)
+        response = await call(req, sup)
+        iterator = response.body_iterator
+        first_event = await asyncio.wait_for(iterator.__anext__(), timeout=5)
+        event_name, payload = _read_sse_event(first_event)
+        assert event_name == "run_state"
+        assert payload["run_id"] == accepted["run_id"]
+        assert payload["state"] == "running"
+        assert payload["snapshot"]["messages"][0]["content"] == "old-question"
+        assert payload["snapshot"]["message_count"] == 2
+
+        controller.gate.set()
+        rest = [chunk async for chunk in iterator]
+        blob = "".join(rest)
+        assert "event: token" in blob
+        assert "after-resume" in blob
+        assert '"outcome": "succeeded"' in blob
+        assert executed["n"] == 1          # 重连没有第二次执行
+        assert _row(env, accepted["run_id"]).state == "succeeded"
+        await sup.shutdown()
+
+    asyncio.run(_scenario())
+
+
+def test_reconnect_terminal_returns_snapshot_without_rerun(env, monkeypatch):
+    """已终态的 run：重连直接给终态 + 快照，不重新执行。"""
+
+    monkeypatch.setenv("FECLAW_RUNNER", "1")
+    _reset_controller()
+    controller = _FakeExecController()
+    _seed_session(env, messages=[{"role": "user", "content": "q"}])
+
+    async def _scenario():
+        req = _chat_request(client_request_id="req-resume-2")
+        accepted = _accept_via_route(env, req)
+        sup = _supervisor()
+        executed = {"n": 0}
+
+        async def _factory():
+            executed["n"] += 1
+            controller.started.set()
+            yield _sse("done", {"outcome": "failed", "error_code": "provider_unavailable",
+                                "history_persisted": False})
+
+        assert sup.start(accepted["run_id"], factory=_factory, expected_version=1).started
+        await sup.wait(accepted["run_id"], timeout=5)
+        row_before = _row(env, accepted["run_id"])
+
+        call = _route_caller(env, monkeypatch, controller)
+        response = await call(req, sup)
+        chunks = [chunk async for chunk in response.body_iterator]
+        events = [_read_sse_event(c) for c in chunks]
+        assert events[0][0] == "run_state"
+        assert events[0][1]["state"] == "failed"
+        assert events[-1][0] == "done"
+        assert events[-1][1]["outcome"] == "failed"
+        assert events[-1][1]["error_code"] == "provider_unavailable"
+        row_after = _row(env, accepted["run_id"])
+        assert row_after.version == row_before.version      # 没有新 claim/新终态写
+        assert executed["n"] == 1                            # 没有重新执行
+        await sup.shutdown()
+
+    asyncio.run(_scenario())
+
+
+def test_concurrent_reconnect_claims_run_only_once(env, monkeypatch):
+    """并发重连（queued run）：只有一个执行者 claim 成功，另一个只订阅。"""
+
+    monkeypatch.setenv("FECLAW_RUNNER", "1")
+    _reset_controller()
+    controller = _FakeExecController()
+    _seed_session(env, messages=[])
+
+    async def _scenario():
+        req = _chat_request(client_request_id="req-resume-3")
+        accepted = _accept_via_route(env, req)
+        sup = _supervisor()
+        executed = {"n": 0}
+
+        async def _factory():
+            executed["n"] += 1
+            controller.started.set()
+            yield _sse("token", {"content": "x"})
+            await controller.gate.wait()
+            yield _sse("done", {"outcome": "succeeded", "history_persisted": True})
+
+        # 前置：让 run task 用真实 WebChannelService 替身跑，因此先手工把 factory
+        # 记到 supervisor 之外不可行 —— 这里直接测「start 只成功一次」+ 路由并发。
+        # 两个并发 start：只有一个成功。
+        results = [sup.start(accepted["run_id"], factory=_factory, expected_version=1)
+                   for _ in range(2)]
+        assert sum(1 for r in results if r.started) == 1
+        assert sum(1 for r in results if not r.started) == 1
+        await asyncio.wait_for(controller.started.wait(), timeout=5)
+        controller.gate.set()
+        await sup.wait(accepted["run_id"], timeout=5)
+
+        # 再并发重连两次：都命中 dedup，均不执行第二次
+        call = _route_caller(env, monkeypatch, controller)
+        r1, r2 = await asyncio.gather(call(req, sup), call(req, sup))
+        for response in (r1, r2):
+            chunks = [chunk async for chunk in response.body_iterator]
+            assert chunks
+        assert executed["n"] == 1
+        await sup.shutdown()
+
+    asyncio.run(_scenario())
+
+
+def test_running_run_without_local_owner_is_conflict_not_second_executor(env, monkeypatch):
+    """run 已在别处 running：重连明确 409，绝不启动第二个执行者。"""
+
+    monkeypatch.setenv("FECLAW_RUNNER", "1")
+    _reset_controller()
+    controller = _FakeExecController()
+    _seed_session(env, messages=[])
+
+    async def _scenario():
+        from fastapi import HTTPException
+
+        req = _chat_request(client_request_id="req-resume-4")
+        accepted = _accept_via_route(env, req)
+        run_id = accepted["run_id"]
+        with env.SessionFactory() as s:
+            s.execute(
+                text("UPDATE agent_runs SET state='running', version=2, "
+                     "lease_owner='other-worker' WHERE run_id=:r"),
+                {"r": run_id},
+            )
+            s.commit()
+
+        sup = _supervisor()          # 本进程没有该 run 的执行者
+        call = _route_caller(env, monkeypatch, controller)
+        with pytest.raises(HTTPException) as exc:
+            await call(req, sup)
+        assert exc.value.status_code == 409
+        assert sup.running_count == 0     # 没有启动第二个执行者
+        assert controller.executed == 0
+        await sup.shutdown()
+
+    asyncio.run(_scenario())
