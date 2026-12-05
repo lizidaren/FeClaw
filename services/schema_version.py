@@ -532,3 +532,47 @@ def apply_r4_expand(engine: Engine) -> Dict[str, Any]:
             result["columns_added"].append(f"{table}.{column}")
 
     return result
+
+
+# ── R7 approval-record expand（独立于 SCHEMA_STEPS / SCHEMA_VERSION）────────
+#
+# 同 R4 理由：把 create_table 塞进 SCHEMA_STEPS 会改到
+# tests/test_schema_migrations.py 的 kind 断言，且 CLI 用例把
+# "current_version: 1" 写死 → SCHEMA_VERSION 保持 1、SCHEMA_STEPS 一字不改。
+# R7 的审批表走独立 r7_expand_plan/apply_r7_expand 辅助函数，由同一个显式迁移
+# 入口 scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动：
+# --plan 只读、--apply 仅 CREATE 缺失表，绝不 DROP、不回填。
+R7_APPROVAL_TABLES: Tuple[str, ...] = ("approval_records",)
+
+
+def r7_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
+    """R7 expand 只读预览：新表当前状态 + 将执行的 DDL。不写库、不 import models。"""
+    rows: List[Dict[str, Any]] = []
+    for table in R7_APPROVAL_TABLES:
+        present = table_columns(engine, table) is not None
+        rows.append({
+            "name": f"create_table.{table}",
+            "table": table,
+            "column": "",
+            "kind": "create_table",
+            "state": "present" if present else "pending",
+            "ddl": (f"CREATE TABLE {_q(table)} (...)  -- from models.approval_record, "
+                    f"create_all(checkfirst=True)"),
+            "note": "R7 expand-only 审批持久化表；只建缺失表，不动既有表、不存正文",
+        })
+    return rows
+
+
+def apply_r7_expand(engine: Engine) -> Dict[str, Any]:
+    """R7 expand 执行：只创建缺失的 ``approval_records`` 表（幂等、expand-only）。"""
+    result: Dict[str, Any] = {"tables_created": []}
+    missing = [t for t in R7_APPROVAL_TABLES if table_columns(engine, t) is None]
+    if not missing:
+        return result
+
+    from models.orm import Base, load_all_models
+    load_all_models(strict=True)
+    for table in missing:
+        Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+        result["tables_created"].append(table)
+    return result

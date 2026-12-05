@@ -530,6 +530,11 @@ PURE_DATACLASS_MODULES = ("chat", "chat_input")
 # B1 的 strict 语义（必需模块 import 失败即抛）不破；24 个 ORM 类定义一字不改。
 EXECUTION_LEDGER_MODULES = ("agent_execution",)
 
+# R7 / T08：审批持久化（models.approval_record）的独立**严格**注册元组。
+# 与 R4 的 EXECUTION_LEDGER_MODULES 同理：不扩写冻结的 REQUIRED_MODEL_MODULES
+# （6 个必需模块的精确集合断言），但同样以 strict 语义注册，缺模块即抛。
+APPROVAL_RECORD_MODULES = ("approval_record",)
+
 
 def load_all_modules(strict: bool = True) -> None:
     """把所有 model 模块 import 一遍，确保 ``Base.metadata`` 里的 FK 目标表齐全。
@@ -546,7 +551,7 @@ def load_all_modules(strict: bool = True) -> None:
     """
     import importlib
 
-    for name in REQUIRED_MODEL_MODULES + EXECUTION_LEDGER_MODULES:
+    for name in REQUIRED_MODEL_MODULES + EXECUTION_LEDGER_MODULES + APPROVAL_RECORD_MODULES:
         try:
             importlib.import_module(f"models.{name}")
         except Exception as exc:
