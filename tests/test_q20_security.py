@@ -484,7 +484,12 @@ class TestShareSlugEntropy:
         s = _generate_slug()
         # 3 词 + CSPRNG token_urlsafe(16)（≥128 bit）后缀
         assert s.count("-") >= 3
-        assert len(s) >= 40
+        # 修正 flaky（2026-12-06，主 agent）：原断言 len>=40 假定三个单词足够长，
+        # 但词表含 ash/elm/oak/owl 等 3 字母词，3 短词 + 3 连字符 + 22 字符后缀 = 34，
+        # 会周期性假失败（实测出现过 39）。安全属性是「3 词 + CSPRNG 后缀熵」，
+        # 不是总长度；最短合法形状 = 3×3 + 3 + 22 = 34。
+        # 后缀仍是 secrets.token_urlsafe(16) → 22 字符 / ≥128 bit，未放宽。
+        assert len(s) >= 34
 
     def test_share_hash_unique_constraint(self):
         from models.database import ShareMapping
