@@ -201,15 +201,21 @@ def mock_httpx_client():
 
 
 # ── pytest 标记与真实 MySQL fixture（T19a/T20a 的门禁基础）───────────────────
+#
+# 分层约定（R1c）：默认测试 = unit/component（Python 3.12 + SQLite）。
+# mysql / browser / network / sandbox 是需要真实外部服务或特定平台的独立层，
+# 默认层不把它们的结果当作等价证明；缺服务时明确 skip 并报告
+# "UNVERIFIED / 未验证"。CI 各层的证明范围见 .github/workflows/ci.yml 文件头。
 
 _MARKERS = {
     "unit": "纯单元测试，不依赖外部服务",
     "integration": "跨模块/接口集成测试",
     "real_db": "使用真实 SQL（SQLite in-memory），不是 MagicMock 会话",
-    "mysql": "需要真实 MySQL（并发/行锁/迁移语义）；缺 TEST_DATABASE_URL 时 skip",
-    "browser": "需要浏览器（Playwright + 已安装的 Edge）",
+    "mysql": "真实 MySQL 集成（并发/行锁/唯一约束/迁移语义）；仅认 TEST_DATABASE_URL，缺则 skip 并报告未验证",
+    "browser": "需要浏览器（Playwright + 已安装 Edge）；缺 FECLAW_TEST_BASE_URL 时 skip 并报告未验证",
+    "network": "需要出网（默认离线环境不跑）；缺服务时报告未验证",
+    "sandbox": "需要 Linux 沙箱（bwrap/helper/seccomp/netns）；在适合平台单独执行，默认 CI 不证明",
     "slow": "耗时较长，可单独排除",
-    "network": "需要出网（默认不应在离线环境跑）",
 }
 
 
@@ -219,16 +225,59 @@ def pytest_configure(config):
         config.addinivalue_line("markers", f"{name}: {description}")
 
 
-def _mysql_url():
-    """取真实 MySQL 测试库地址；未配置返回空串。
+def pytest_report_header(config):
+    """会话开始即声明分层，并报告 MySQL 层是否已验证；不静默冒充全绿。"""
+    configured = bool((os.environ.get("TEST_DATABASE_URL") or "").strip())
+    mysql_state = (
+        "已配置 TEST_DATABASE_URL（由 mysql-contracts 层连接真 MySQL）"
+        if configured
+        else "UNVERIFIED / 未验证（未设置 TEST_DATABASE_URL）"
+    )
+    return (
+        "FeClaw 分层: 默认=unit/component (Python 3.12 / SQLite); "
+        "MySQL/浏览器/网络/Linux 沙箱为独立层, 不作等价证明 | "
+        f"MySQL 集成层 (-m mysql): {mysql_state}"
+    )
 
-    优先 `TEST_DATABASE_URL`（测试专用库），其次 `DATABASE_URL`（本地开发库）。
-    两者都必须是 mysql/mariadb，避免把 SQLite 当成 MySQL 门禁。
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    """收尾逐项报告外部层验证状态：未提供的服务一律明确标 UNVERIFIED/未验证。"""
+    def _flag(name):
+        return bool((os.environ.get(name) or "").strip())
+
+    layers = [
+        ("MySQL 集成 (-m mysql)", _flag("TEST_DATABASE_URL"), "TEST_DATABASE_URL"),
+        ("真 Redis", os.environ.get("FECLAW_TEST_REDIS", "") == "1", "FECLAW_TEST_REDIS=1"),
+        ("浏览器 (Playwright/Edge)", _flag("FECLAW_TEST_BASE_URL"), "FECLAW_TEST_BASE_URL"),
+    ]
+    terminalreporter.write_line("")
+    terminalreporter.write_line("FeClaw 分层验证状态（默认 SQLite 层不证明以下外部层）：")
+    for label, configured, env in layers:
+        state = "已配置（本层单独执行）" if configured else "UNVERIFIED / 未验证（本轮未提供）"
+        terminalreporter.write_line(f"  - {label}: {state}  [{env}]")
+    terminalreporter.write_line(
+        "  - 网络 / Linux 沙箱: UNVERIFIED / 未验证（依赖出网或 bwrap/seccomp/netns，需在适合平台单独执行）"
+    )
+
+
+# 真实 MySQL 集成的连接来源。只允许测试专用库；绝不回退到开发/生产库
+# DATABASE_URL。tests/test_ci_test_config_contract.py 会以 AST 固化此约束。
+_MYSQL_UNVERIFIED_REASON = (
+    "UNVERIFIED / 未验证：未配置有效的 TEST_DATABASE_URL（mysql/mariadb）指向真实 "
+    "MySQL。并发、行锁、唯一约束与迁移语义本轮未验证，不得混为产品回归或伪造通过；"
+    "请设置 TEST_DATABASE_URL 后单独运行 `pytest -m mysql`。"
+)
+
+
+def _mysql_url():
+    """解析真实 MySQL 测试库地址；未配置或非 mysql/mariadb 返回空串。
+
+    只读取 TEST_DATABASE_URL（测试专用库）。绝不回退到 DATABASE_URL：
+    那会把集成测试连到开发/生产库，或在无 MySQL 环境里把 SQLite 误当门禁。
     """
-    for key in ("TEST_DATABASE_URL", "DATABASE_URL"):
-        value = (os.environ.get(key) or "").strip()
-        if value.startswith(("mysql", "mariadb")):
-            return value
+    value = (os.environ.get("TEST_DATABASE_URL") or "").strip()
+    if value.startswith(("mysql", "mariadb")):
+        return value
     return ""
 
 
@@ -237,11 +286,12 @@ def mysql_engine():
     """真实 MySQL 引擎（session 级）。
 
     用途：T04/T09/T20 的并发、行锁、唯一约束、迁移语义 —— 这些不能拿 SQLite 冒充。
-    缺配置时 **skip 而不是伪造通过**；调用方应在报告里标注 "MySQL 未验证"。
+    缺配置时 **skip 而不是伪造通过**，并在 skip 理由和会话报告中明确标注
+    "UNVERIFIED / 未验证"（见 pytest_report_header / pytest_terminal_summary）。
     """
     url = _mysql_url()
     if not url:
-        pytest.skip("需要 TEST_DATABASE_URL/DATABASE_URL 指向真实 MySQL（mysql/mariadb）")
+        pytest.skip(_MYSQL_UNVERIFIED_REASON)
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker

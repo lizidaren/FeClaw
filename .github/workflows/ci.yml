@@ -1,0 +1,158 @@
+name: CI
+
+# FeClaw 测试分层（R1c / T01）。各 job 只证明自己那一层，绝不互相冒充：
+#
+#   contracts       —— 静态契约：stdlib-only 的 AST/文件检查（语法、注册名、
+#                      配置约束）。不 import 应用、不连服务，不证明运行时行为。
+#   tests           —— 默认门禁：Python 3.12 + SQLite 的 unit/component 层。
+#                      用 -m 明确排除外部层标记；不证明 MySQL/浏览器/网络/沙箱。
+#   mysql-contracts —— 独立真 MySQL 8.4 集成层：并发/行锁/唯一约束/迁移语义，
+#                      只跑 -m mysql，测试连接只认 TEST_DATABASE_URL。
+#
+# 浏览器 / 网络 / Linux 沙箱不在默认 CI 内作等价证明：它们依赖特定平台
+# （系统 Edge/Playwright、出网、bwrap/helper/seccomp/netns），需在适合平台
+# 用各自命令单独执行，并在证据包中明确写 “UNVERIFIED / 未验证”。本文件头与
+# conftest 的 pytest_report_header / pytest_terminal_summary 会逐项报告这些
+# 未验证层，绝不把它们混进 tests job 的绿色结论。
+#
+# 默认 tests job 不靠“全绿但核心用例全 skip”制造放行：外部层用例要么被 -m
+# 排除后由专门 job 执行（mysql），要么按显式 env/skipif 诚实 skip 并用 -ra
+# 打印理由；被排除的是带外部层标记的少数用例，不是大量 unit/component 用例。
+# MySQL job 的 pytest 直接运行、不带状态捕获包装：pytest 5 号退出码（未收集到
+# -m mysql 用例）会让该步失败，绝不放行。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: Static contract gate (config/AST only; proves no runtime behavior)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # stdlib-only：不安装依赖、不 import 应用、不连任何数据库/服务。
+      - name: Static contract gate
+        run: python scripts/check_contracts.py
+
+  tests:
+    name: Unit + component (Python 3.12 / SQLite) — default layer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Install runtime and dev dependencies
+        # 唯一锁定来源：requirements.lock（含 test 分组）。
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock
+
+      # 空 SQLite 文件没有任何表：ChatService/VFS/AgentConfig 查询会直接
+      # no such table。先走 init_db 建表（与“新部署”路径一致），再跑测试。
+      - name: Initialize SQLite schema
+        env:
+          SETUP_COMPLETE: "true"
+          JWT_SECRET: ci-only-test-secret-not-for-production
+          DATABASE_URL: sqlite:///./ci-test.db
+        run: python -c "from models.database import init_db; init_db()"
+
+      - name: Pytest (unit + component, SQLite; -ra reports skip reasons)
+        # 默认层只跑 unit/component：
+        #   * -m "not mysql and not browser and not network and not sandbox"
+        #     把外部层用例交给各自的专门执行路径，不作等价证明；
+        #   * -ra 显示所有 skip 理由：外部服务缺失时是“未验证”而非“通过”；
+        #   * 直接运行，任何非零退出码（含 5 号无收集用例）都会让本步失败。
+        # 这些外部层用例并非被忽略：mysql 由下面的 mysql-contracts job 跑，
+        # browser/network/sandbox 在适合平台单独执行；默认层仍运行全部
+        # unit/component 用例，不删减、不 xfail、不永久 ignore。
+        env:
+          SETUP_COMPLETE: "true"
+          JWT_SECRET: ci-only-test-secret-not-for-production
+          DATABASE_URL: sqlite:///./ci-test.db
+        run: python -m pytest tests -q -ra -m "not mysql and not browser and not network and not sandbox"
+
+  mysql-contracts:
+    name: MySQL 8.4 integration (-m mysql; separate layer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: feclaw_ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      SETUP_COMPLETE: "true"
+      JWT_SECRET: ci-only-test-secret-not-for-production
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: "3306"
+      MYSQL_USER: root
+      MYSQL_PASSWORD: root
+      MYSQL_DATABASE: feclaw_ci
+      # DATABASE_URL 仅供应用启动路径（init_db / 迁移 / import models.database）
+      # 使用，不是测试连接来源。
+      DATABASE_URL: mysql+pymysql://root:root@127.0.0.1:3306/feclaw_ci
+      # 测试连接唯一来源：tests/conftest.py::mysql_engine / _mysql_url 只认
+      # TEST_DATABASE_URL，绝不回退到 DATABASE_URL（由静态契约测试固化）。
+      TEST_DATABASE_URL: mysql+pymysql://root:root@127.0.0.1:3306/feclaw_ci
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Install runtime and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock
+
+      # 空库先 create_all（新部署路径），再执行显式 expand 迁移。
+      - name: Initialize schema (fresh database)
+        run: python -c "from models.database import init_db; init_db()"
+
+      - name: Apply schema migration (MySQL)
+        run: python scripts/migrate_learning_runtime.py --apply
+
+      - name: Pytest (mysql marker) — empty collection (exit 5) must FAIL
+        # 旧草稿用状态捕获包装把 5 号退出码改写成成功放行，造成
+        # “MySQL 无用例也绿”。这里必须失败：
+        #   * 直接运行 pytest，不捕获/改写退出码；5 号（未收集到 -m mysql
+        #     用例）会让本步红灯；
+        #   * 仅 -m mysql，不把 SQLite 的绿色当成 MySQL 等价证明；
+        #   * 若收集到用例但缺服务，conftest 会 skip 并在报告标 UNVERIFIED。
+        # 静态契约测试 tests/test_ci_test_config_contract.py 禁止任何
+        # 状态捕获、零退出码改写或步骤级容错放行重新出现。
+        run: python -m pytest tests -m mysql -ra -q
