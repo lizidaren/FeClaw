@@ -195,6 +195,7 @@ def accept_chat_request(
     client_request_id: str,
     request: "ChatRequest",
     resolve_session,
+    budget_limit: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """接受事务：幂等预订先于任何下载 / OCR / VFS / 模型 / 积分。
 
@@ -244,6 +245,7 @@ def accept_chat_request(
             client_request_id=client_request_id,
             request_payload=payload,
             session_id=session_id,
+            budget_limit=budget_limit,
         )
     except RequestConflict as exc:
         raise HTTPException(
@@ -307,6 +309,35 @@ def _get_run_supervisor():
     from services.run_supervisor import get_supervisor
 
     return get_supervisor()
+
+
+def _budget_limit_summary() -> Optional[Dict[str, Any]]:
+    """接受事务里持久化的预算摘要（只存上限，不存花费/正文）。"""
+    if not getattr(settings, "RUN_BUDGET_ENABLED", True):
+        return None
+    return {
+        "max_tool_calls": getattr(settings, "RUN_BUDGET_MAX_TOOL_CALLS", None),
+        "max_input_tokens": getattr(settings, "RUN_BUDGET_MAX_INPUT_TOKENS", None),
+        "max_output_tokens": getattr(settings, "RUN_BUDGET_MAX_OUTPUT_TOKENS", None),
+        "max_child_runs": getattr(settings, "RUN_BUDGET_MAX_CHILD_RUNS", None),
+        "max_seconds": getattr(settings, "RUN_BUDGET_MAX_SECONDS", None),
+        "max_cost_cny": getattr(settings, "RUN_BUDGET_MAX_COST_CNY", None),
+    }
+
+
+def _new_run_ledger(run_id: str):
+    """Runner 的 RunBudgetLedger（与 ChatService._begin_run_budget 同一口径）。"""
+    try:
+        from services.chat_service import build_run_budget_ledger
+
+        return build_run_budget_ledger(run_id, label="chat")
+    except Exception:  # noqa: BLE001 - 预算构造失败不阻断执行（账本为 None 即旧行为）
+        import logging
+
+        logging.getLogger(__name__).error(
+            "[Runner] build_run_budget_ledger failed run=%s", run_id, exc_info=True,
+        )
+        return None
 
 
 def _build_runner_factory(
@@ -503,6 +534,7 @@ def _runner_reconnect_response(
 
     # 进程重启留下的 queued run：没有执行者，可以安全 claim 一次（仍由 DB 单写者裁决）。
     if state == "queued" and supervisor is not None:
+        budget_ledger = _new_run_ledger(run_id)
         factory = _build_runner_factory(
             user_id=user_id,
             agent_hash=target_hash,
@@ -514,17 +546,24 @@ def _runner_reconnect_response(
             file_name=request.file_name,
             message_store_flag=message_store_flag,
             accepted=accepted_run,
+            budget_ledger=budget_ledger,
         )
         started = supervisor.start(
             run_id,
             factory=factory,
             expected_version=int(accepted_run.get("version") or 1),
+            ledger=budget_ledger,
         )
         if started.started:
             return StreamingResponse(
                 subscribe_run_events(run_id), media_type="text/event-stream",
                 headers=_SSE_HEADERS,
             )
+        if budget_ledger is not None:
+            try:
+                budget_ledger.close(outcome="unknown", error_code="claim_conflict")
+            except Exception:  # noqa: BLE001
+                pass
 
     if supervisor is not None and supervisor.has_run(run_id):
         return StreamingResponse(
@@ -721,6 +760,9 @@ async def chat_stream(
     # R5b/T06：接受幂等预订必须**先于**下载 / OCR / VFS / 模型，且同 ID 异 payload
     # 必须在返回 StreamingResponse 之前以 409 结束（不能变成 200 后的流错误）。
     accepted_run: Optional[Dict[str, Any]] = None
+    # R5c：runner 开启时把本次 RunBudget 上限摘要写进接受事务（只存上限，不存花费）。
+    # flag 关闭时不传，旧路径写入的 run 行逐字不变。
+    budget_limit = _budget_limit_summary() if _runner_enabled() else None
     if request.client_request_id:
         if not _CLIENT_REQUEST_ID_RE.match(request.client_request_id):
             raise HTTPException(
@@ -741,6 +783,7 @@ async def chat_stream(
                 client_request_id=request.client_request_id,
                 request=request,
                 resolve_session=_resolve_session_id,
+                budget_limit=budget_limit,
             )
         except SessionNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Session not found") from exc
@@ -801,6 +844,9 @@ async def chat_stream(
                 status_code=503,
                 detail="本次请求已接受但执行器未就绪；请稍后用同一 client_request_id 重试",
             )
+        # R5c commit3：本次 run 的预算账本由 supervisor 持有；ChatService 复用
+        # 同一本账（模型/工具/child/后台任务花费都归到本次 run）。
+        budget_ledger = _new_run_ledger(accepted_run["run_id"])
         factory = _build_runner_factory(
             user_id=user_id,
             agent_hash=target_hash,
@@ -812,12 +858,20 @@ async def chat_stream(
             file_name=request.file_name,
             message_store_flag=req.headers.get("x-feclaw-message-store"),
             accepted=accepted_run,
+            budget_ledger=budget_ledger,
         )
         started = supervisor.start(
             accepted_run["run_id"], factory=factory, expected_version=1,
+            ledger=budget_ledger,
         )
         if not started.started:
             # 已有执行者（并发/重放）：明确冲突，绝不双跑。
+            if budget_ledger is not None:
+                try:
+                    budget_ledger.close(
+                        outcome="unknown", error_code="claim_conflict")
+                except Exception:  # noqa: BLE001
+                    pass
             raise HTTPException(
                 status_code=409,
                 detail=(

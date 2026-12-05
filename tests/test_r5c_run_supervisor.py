@@ -383,6 +383,7 @@ class _FakeExecController:
     executed = 0
     completed = 0
     instances = []
+    last_kwargs = None
 
     def __init__(self):
         self.started = asyncio.Event()
@@ -399,6 +400,7 @@ class _FakeExecController:
 
     def chat_stream(self, user_input, **kwargs):
         controller = self
+        type(controller).last_kwargs = dict(kwargs)
 
         async def _gen():
             type(controller).executed += 1
@@ -583,7 +585,10 @@ def test_duplicate_request_does_not_execute_second_time(env, monkeypatch):
 def test_runner_flag_off_keeps_old_generator_path(env, monkeypatch):
     """flag 关闭时旧路径不变：不 claim run，执行仍由 SSE 生成器驱动。"""
 
+    from config import settings as _settings
+
     monkeypatch.delenv("FECLAW_RUNNER", raising=False)
+    monkeypatch.setattr(_settings, "FECLAW_RUNNER", False)
     _reset_controller()
     controller = _FakeExecController()
 
@@ -612,6 +617,7 @@ def _reset_controller():
     _FakeExecController.executed = 0
     _FakeExecController.completed = 0
     _FakeExecController.instances = []
+    _FakeExecController.last_kwargs = None
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -853,6 +859,317 @@ def test_running_run_without_local_owner_is_conflict_not_second_executor(env, mo
         assert exc.value.status_code == 409
         assert sup.running_count == 0     # 没有启动第二个执行者
         assert controller.executed == 0
+        await sup.shutdown()
+
+    asyncio.run(_scenario())
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# D. commit3：预算 / 审批 / ToolInvocation 接线
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def _ledger(**budget_kwargs):
+    from services.execution_policy import RunBudget, RunBudgetLedger
+
+    return RunBudgetLedger(budget=RunBudget(**budget_kwargs), run_id=None)
+
+
+def _budget_row(env, run_id):
+    with env.SessionFactory() as s:
+        return s.execute(
+            text("SELECT outcome, budget_used, usage_unknown FROM agent_runs "
+                 "WHERE run_id = :r"),
+            {"r": run_id},
+        ).fetchone()
+
+
+def _json_column(value):
+    if isinstance(value, str):
+        return json.loads(value)
+    return value
+
+
+def test_supervisor_binds_claim_owner_and_version_to_ledger(env):
+    """claim 后的 owner/version 绑到账本，供审批门禁使用（R8a 交接）。"""
+
+    async def _scenario():
+        accepted = _accept_run(env)
+        ledger = _ledger()
+        sup = _supervisor()
+        gate = asyncio.Event()
+
+        async def _factory():
+            await gate.wait()
+            yield _sse("done", {"outcome": "succeeded", "history_persisted": True})
+
+        try:
+            assert sup.start(accepted.run_id, factory=_factory, expected_version=1,
+                             ledger=ledger).started
+            assert ledger.run_id == accepted.run_id
+            assert ledger.run_owner == sup.owner_id
+            assert ledger.run_expected_version == 2       # claim 后 version
+            assert ledger.run_version_provider() == 2     # running + 本 owner
+            assert ledger.persist_invocations is True     # Runner 才开 dispatch 账
+        finally:
+            gate.set()
+            await sup.shutdown()
+
+    asyncio.run(_scenario())
+
+
+def test_finish_run_persists_budget_snapshot_and_partial_outcome(env):
+    """预算耗尽 → 终态 partial，且 finish_run 记录预算快照（不是只写在内存）。"""
+
+    async def _scenario():
+        accepted = _accept_run(env)
+        ledger = _ledger(max_tool_calls=1)
+        sup = _supervisor()
+
+        async def _factory():
+            ledger.consume_tool_call()
+            yield _sse("done", {
+                "outcome": "partial",
+                "error_code": "tool_calls_exhausted",
+                "history_persisted": False,
+                "budget": ledger.snapshot(),
+            })
+
+        try:
+            assert sup.start(accepted.run_id, factory=_factory, expected_version=1,
+                             ledger=ledger).started
+            final = await sup.wait(accepted.run_id, timeout=5)
+            assert final["outcome"] == "partial"
+            assert ledger.closed is True
+            row = _budget_row(env, accepted.run_id)
+            assert row.outcome == "partial"
+            budget_used = _json_column(row.budget_used)
+            assert budget_used is not None
+            assert budget_used["spent"]["tool_calls"] == 1
+            assert budget_used["run_id"] == accepted.run_id
+        finally:
+            await sup.shutdown()
+
+    asyncio.run(_scenario())
+
+
+def test_ledger_is_closed_before_finish_run(env):
+    """顺序契约：先 ledger.close(outcome,error) 再 finish_run（R6 交接）。"""
+
+    async def _scenario():
+        accepted = _accept_run(env)
+        ledger = _ledger()
+        sup = _supervisor()
+        seen = {}
+        original = sup._store.finish_run
+
+        def _spy(**kwargs):
+            seen["ledger_closed"] = ledger.closed
+            seen["outcome"] = ledger.outcome
+            seen["budget_used"] = kwargs.get("budget_used")
+            return original(**kwargs)
+
+        sup._store.finish_run = _spy
+
+        async def _factory():
+            yield _sse("done", {"outcome": "succeeded", "history_persisted": True})
+
+        try:
+            assert sup.start(accepted.run_id, factory=_factory, expected_version=1,
+                             ledger=ledger).started
+            await sup.wait(accepted.run_id, timeout=5)
+            assert seen["ledger_closed"] is True
+            assert seen["outcome"] == "succeeded"
+            assert seen["budget_used"] is not None
+        finally:
+            await sup.shutdown()
+
+    asyncio.run(_scenario())
+
+
+def test_cancel_without_effect_is_cancelled(env):
+    """无副作用时取消 → cancelled（不是 succeeded）。"""
+
+    async def _scenario():
+        accepted = _accept_run(env)
+        ledger = _ledger()
+        sup = _supervisor()
+
+        async def _factory():
+            await asyncio.Event().wait()
+            yield ""  # pragma: no cover
+
+        assert sup.start(accepted.run_id, factory=_factory, expected_version=1,
+                         ledger=ledger).started
+        await asyncio.sleep(0)
+        assert await sup.cancel(accepted.run_id, reason="user_cancel") is True
+        final = await sup.wait(accepted.run_id, timeout=5)
+        assert final["outcome"] == "cancelled"
+        assert final["error_code"] == "cancel_requested"
+        row = _row(env, accepted.run_id)
+        assert row.state == "cancelled"
+        assert ledger.cancel_reason == "user_cancel"
+        await sup.shutdown()
+
+    asyncio.run(_scenario())
+
+
+def test_cancel_after_effect_is_unknown(env):
+    """已有工具副作用后取消 → unknown（取消 ≠ 已停止，不假装 cancelled）。"""
+
+    async def _scenario():
+        accepted = _accept_run(env)
+        ledger = _ledger()
+        ledger.consume_tool_call()
+        sup = _supervisor()
+
+        async def _factory():
+            await asyncio.Event().wait()
+            yield ""  # pragma: no cover
+
+        assert sup.start(accepted.run_id, factory=_factory, expected_version=1,
+                         ledger=ledger).started
+        await asyncio.sleep(0)
+        assert await sup.cancel(accepted.run_id, reason="user_cancel") is True
+        final = await sup.wait(accepted.run_id, timeout=5)
+        assert final["outcome"] == "unknown"
+        assert final["error_code"] == "cancelled_after_effect"
+        assert _row(env, accepted.run_id).outcome == "unknown"
+        await sup.shutdown()
+
+    asyncio.run(_scenario())
+
+
+def test_executor_approval_gate_receives_claim_version_and_owner(env, monkeypatch):
+    """AgentExecutor 把账本上的 run owner/当前 version 传给审批门禁。"""
+    import services.agent_executor as executor_mod
+    import services.approval_service as approval_mod
+
+    captured = {}
+
+    class _StubService:
+        async def guard_tool_dispatch(self, **kwargs):
+            captured.update(kwargs)
+            return approval_mod.DispatchDecision(True, "granted")
+
+    monkeypatch.setattr(approval_mod, "approval_gate_enabled", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        approval_mod.ApprovalService, "instance",
+        classmethod(lambda cls: _StubService()),
+    )
+
+    ledger = _ledger()
+    ledger.run_id = "run-approval"
+    ledger.run_owner = "worker-a"
+    ledger.run_expected_version = 2
+    ledger.run_version_provider = lambda: 4
+
+    executor = executor_mod.AgentExecutor.__new__(executor_mod.AgentExecutor)
+    executor.agent_hash = "abcd"
+    decision = asyncio.run(executor._approval_gate(
+        "write_file", {"path": "/mnt/group/1/.share/x.md"}, "call-1", ledger,
+    ))
+    assert decision.allowed is True
+    assert captured["run_expected_version"] == 4     # 用当前 version，不用 claim 时旧值
+    assert captured["run_owner"] == "worker-a"
+    assert captured["run_id"] == "run-approval"
+    assert ledger.run_expected_version == 4          # 门禁后回写最新 version
+
+
+def test_tool_invocation_written_before_dispatch(env):
+    """Runner 路径在 dispatch 前写 ToolInvocation，logical_call_id 复用来源 id。"""
+
+    async def _scenario():
+        import services.agent_executor as executor_mod
+
+        accepted = _accept_run(env)
+        ledger = _ledger()
+        ledger.run_id = accepted.run_id
+        ledger.persist_invocations = True
+
+        executor = executor_mod.AgentExecutor.__new__(executor_mod.AgentExecutor)
+        executor.agent_hash = "abcd"
+        error = await executor._record_tool_dispatch(
+            tool_name="web_search", arguments={"q": "x"},
+            call_id="provider-call-1", ledger=ledger,
+        )
+        assert error is None
+        with env.SessionFactory() as s:
+            rows = s.execute(text(
+                "SELECT logical_call_id, tool_name, status, arguments_hash "
+                "FROM tool_invocations WHERE run_id = :r"
+            ), {"r": accepted.run_id}).fetchall()
+        assert len(rows) == 1
+        assert rows[0].logical_call_id == "provider-call-1"
+        assert rows[0].tool_name == "web_search"
+        assert rows[0].status == "dispatched"
+        assert rows[0].arguments_hash
+
+        # 同一 (run, call_id, attempt) 重复登记：幂等，不重复写也不阻断
+        again = await executor._record_tool_dispatch(
+            tool_name="web_search", arguments={"q": "x"},
+            call_id="provider-call-1", ledger=ledger,
+        )
+        assert again is None
+        with env.SessionFactory() as s:
+            count = s.execute(text(
+                "SELECT COUNT(*) FROM tool_invocations WHERE run_id = :r"
+            ), {"r": accepted.run_id}).scalar()
+        assert count == 1
+
+        # 旧路径（无 run_id）不写账，也不阻断
+        legacy = _ledger()
+        assert await executor._record_tool_dispatch(
+            tool_name="web_search", arguments={}, call_id="c2", ledger=legacy,
+        ) is None
+
+        # 有 run_id 但未显式开启（非 Runner 路径）也不写账，保持旧行为
+        unmarked = _ledger()
+        unmarked.run_id = accepted.run_id
+        assert await executor._record_tool_dispatch(
+            tool_name="web_search", arguments={}, call_id="c3", ledger=unmarked,
+        ) is None
+        with env.SessionFactory() as s:
+            count = s.execute(text(
+                "SELECT COUNT(*) FROM tool_invocations WHERE run_id = :r"
+            ), {"r": accepted.run_id}).scalar()
+        assert count == 1
+
+    asyncio.run(_scenario())
+
+
+def test_router_persists_budget_limit_and_injects_ledger(env, monkeypatch):
+    """路由：accept 写入预算上限摘要，runner 拿到带 run_id 的 RunBudgetLedger。"""
+
+    monkeypatch.setenv("FECLAW_RUNNER", "1")
+    _reset_controller()
+    controller = _FakeExecController()
+
+    async def _scenario():
+        response, sup = await _drive_route_sync(
+            env, _chat_request(client_request_id="req-budget-1"), monkeypatch, controller,
+        )()
+        await asyncio.wait_for(controller.started.wait(), timeout=5)
+        run_id = next(iter(sup.run_ids))
+
+        ledger = _FakeExecController.last_kwargs.get("budget_ledger")
+        assert ledger is not None
+        assert ledger.run_id == run_id
+        assert ledger.run_owner == sup.owner_id
+        with env.SessionFactory() as s:
+            limit = s.execute(text(
+                "SELECT budget_limit FROM agent_runs WHERE run_id = :r"
+            ), {"r": run_id}).scalar()
+        limit = _json_column(limit)
+        assert limit is not None
+        assert "max_tool_calls" in limit
+        assert "max_seconds" in limit
+
+        controller.gate.set()
+        await sup.wait(run_id, timeout=5)
+        row = _budget_row(env, run_id)
+        assert _json_column(row.budget_used) is not None   # 终态写回预算快照
+        await response.body_iterator.aclose()
         await sup.shutdown()
 
     asyncio.run(_scenario())

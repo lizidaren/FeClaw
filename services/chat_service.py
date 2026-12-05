@@ -63,6 +63,44 @@ logger = logging.getLogger(__name__)
 _TERMINAL_OUTCOMES = {"failed", "partial", "cancelled", "unknown"}
 
 
+def build_run_budget_ledger(
+    run_id: Optional[str] = None,
+    *,
+    deadline: Optional[float] = None,
+    label: str = "chat",
+) -> Optional[RunBudgetLedger]:
+    """按 config 构造一次 run 的 ``RunBudgetLedger``（唯一口径）。
+
+    R5c 的 Runner 与 ``ChatService._begin_run_budget`` 共用本函数，避免两套
+    预算配置解析漂移；``RUN_BUDGET_ENABLED=false`` 时返回 None（旧行为，
+    不假装预算已生效）。Runner 传入的账本由 supervisor 持有并负责
+    ``ledger.close`` → ``finish_run``（顺序见 RunSupervisor._finalize）。
+    """
+    if not getattr(settings, "RUN_BUDGET_ENABLED", True):
+        return None
+    budget = RunBudget(
+        max_tool_calls=getattr(settings, "RUN_BUDGET_MAX_TOOL_CALLS", None),
+        max_input_tokens=getattr(settings, "RUN_BUDGET_MAX_INPUT_TOKENS", None),
+        max_output_tokens=getattr(settings, "RUN_BUDGET_MAX_OUTPUT_TOKENS", None),
+        max_child_runs=getattr(settings, "RUN_BUDGET_MAX_CHILD_RUNS", None),
+        max_seconds=getattr(settings, "RUN_BUDGET_MAX_SECONDS", None),
+        max_cost_cny=getattr(settings, "RUN_BUDGET_MAX_COST_CNY", None),
+    )
+    ledger = RunBudgetLedger(
+        budget=budget,
+        run_id=run_id,
+        deadline=deadline,
+        output_reserve_tokens=getattr(
+            settings, "RUN_BUDGET_OUTPUT_RESERVE_TOKENS", 1024),
+        label=label,
+    )
+    ledger.set_pricing(
+        cny_per_1k_input=getattr(settings, "LLM_PRICE_CNY_PER_1K_INPUT", None),
+        cny_per_1k_output=getattr(settings, "LLM_PRICE_CNY_PER_1K_OUTPUT", None),
+    )
+    return ledger
+
+
 @dataclass
 class PersistenceOutcome:
     """T05：_save_conversation 的明确持久化结果，不再吞异常返回 None。
@@ -383,32 +421,18 @@ class ChatService:
         existing = getattr(self, "_run_budget_ledger", None)
         if existing is not None and not existing.closed:
             return existing
-        if not getattr(settings, "RUN_BUDGET_ENABLED", True):
-            return None
-        budget = RunBudget(
-            max_tool_calls=getattr(settings, "RUN_BUDGET_MAX_TOOL_CALLS", None),
-            max_input_tokens=getattr(settings, "RUN_BUDGET_MAX_INPUT_TOKENS", None),
-            max_output_tokens=getattr(settings, "RUN_BUDGET_MAX_OUTPUT_TOKENS", None),
-            max_child_runs=getattr(settings, "RUN_BUDGET_MAX_CHILD_RUNS", None),
-            max_seconds=getattr(settings, "RUN_BUDGET_MAX_SECONDS", None),
-            max_cost_cny=getattr(settings, "RUN_BUDGET_MAX_COST_CNY", None),
-        )
-        ledger = RunBudgetLedger(
-            budget=budget,
-            run_id=getattr(self, "run_id", None),
+        # R5c：与 Runner 共用同一构造口径，避免两套预算解析漂移。
+        ledger = build_run_budget_ledger(
+            getattr(self, "run_id", None),
             deadline=getattr(self, "_run_deadline", None),
-            output_reserve_tokens=getattr(
-                settings, "RUN_BUDGET_OUTPUT_RESERVE_TOKENS", 1024),
             label="chat",
         )
-        ledger.set_pricing(
-            cny_per_1k_input=getattr(settings, "LLM_PRICE_CNY_PER_1K_INPUT", None),
-            cny_per_1k_output=getattr(settings, "LLM_PRICE_CNY_PER_1K_OUTPUT", None),
-        )
+        if ledger is None:
+            return None
         self._run_budget_ledger = ledger
         logger.debug(
             "[ChatService] run budget started hash=%s budget=%s deadline=%s",
-            self.agent_hash, budget, ledger.deadline,
+            self.agent_hash, ledger.budget, ledger.deadline,
         )
         return ledger
 

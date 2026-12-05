@@ -9,6 +9,7 @@ import logging
 import asyncio
 import contextlib
 import contextvars
+import uuid
 from dataclasses import dataclass
 from enum import Enum
 from typing import List, Dict, Optional, Any, AsyncGenerator
@@ -285,15 +286,46 @@ class AgentExecutor:
             return None
         if not approval_gate_enabled():
             return None
+        # R5c commit3：把 claim 后的 run owner / 当前 version 交给门禁；R8a 只有在
+        # 二者齐备且显式注入 ExecutionStore 时才真正写 waiting_approval。
+        run_owner = getattr(ledger, "run_owner", None) if ledger is not None else None
+        provider = (
+            getattr(ledger, "run_version_provider", None)
+            if ledger is not None else None
+        )
+        run_expected_version = (
+            getattr(ledger, "run_expected_version", None)
+            if ledger is not None else None
+        )
+        if callable(provider):
+            try:
+                current = provider()
+                if current is not None:
+                    run_expected_version = int(current)
+            except Exception:  # noqa: BLE001 - 回读失败沿用账本上的版本
+                logger.debug(
+                    "[AgentExecutor] run version provider failed", exc_info=True,
+                )
         try:
-            return await ApprovalService.instance().guard_tool_dispatch(
+            decision = await ApprovalService.instance().guard_tool_dispatch(
                 tool_name=tool_name,
                 arguments=arguments,
                 agent_hash=self.agent_hash,
                 run_id=getattr(ledger, "run_id", None),
                 logical_call_id=call_id or None,
                 ledger=ledger,
+                run_expected_version=run_expected_version,
+                run_owner=run_owner,
             )
+            # 审批等待/恢复会让 run version 前进；更新账本供下一次 dispatch 使用。
+            if callable(provider):
+                try:
+                    current = provider()
+                    if current is not None:
+                        ledger.run_expected_version = int(current)
+                except Exception:  # noqa: BLE001
+                    pass
+            return decision
         except Exception as exc:  # fail closed：门禁自身出错不得放行副作用
             logger.error(
                 "[AgentExecutor] approval gate error (fail closed) hash=%s "
@@ -303,6 +335,50 @@ class AgentExecutor:
                 False, "gate_error",
                 "审批门禁执行失败，本次操作未执行。",
             )
+
+    async def _record_tool_dispatch(self, *, tool_name: str, arguments, call_id: str,
+                                    ledger):
+        """R5c / T05：Runner 路径在**真正 dispatch 前**写 ToolInvocation。
+
+        * 返回 ``None`` = 可以 dispatch；返回错误文本 = 写入失败，本次不执行
+          （fail closed：没有副作用账本的调用不放行）。
+        * 旧路径（``ledger.run_id`` 为空）逐字不变，不写第二份账。
+        * ``logical_call_id`` 复用 R3b 已贯通的 provider/executor 来源 id；同一
+          ``(run, call_id, attempt)`` 已存在时视为幂等重放，不重复写也不阻断。
+        """
+        # 只有 Runner 显式打开的账本才写 dispatch 副作用账：其它路径即使带 run_id
+        # 也保持旧行为（不新增 DB 写），避免把非 Runner 路径变成隐式写者。
+        run_id = getattr(ledger, "run_id", None) if ledger is not None else None
+        if not run_id or not bool(getattr(ledger, "persist_invocations", False)):
+            return None
+        try:
+            from models import database as _database
+            from services.approval_service import payload_digest
+            from services.execution_store import DuplicateInvocation, ExecutionStore
+
+            store = ExecutionStore(lambda: _database.SessionLocal())
+            try:
+                store.record_invocation(
+                    run_id=run_id,
+                    logical_call_id=call_id or f"tool:{uuid.uuid4().hex}",
+                    attempt=1,
+                    tool_name=tool_name,
+                    arguments_hash=(
+                        payload_digest(arguments)
+                        if isinstance(arguments, dict) else None
+                    ),
+                    status="dispatched",
+                )
+            except DuplicateInvocation:
+                return None
+        except Exception as exc:  # noqa: BLE001 - 记账失败不得静默放行副作用
+            logger.error(
+                "[AgentExecutor] ToolInvocation write failed, dispatch blocked "
+                "hash=%s tool=%s run=%s: %s",
+                self.agent_hash, tool_name, run_id, exc,
+            )
+            return "Error: 无法登记本次工具调用的副作用账本，本次操作未执行。"
+        return None
 
     @staticmethod
     def _denial_message(decision: AuthorizationDecision) -> str:
@@ -1005,6 +1081,31 @@ class AgentExecutor:
                             detail=str(_be),
                         )
                         return
+
+                # R5c / T05：真正 dispatch 前写 ToolInvocation（Runner 路径）。
+                # 审批门禁（若开启）已先写过 approval_pending；同一调用重复登记按
+                # 幂等处理。写入失败 => fail closed，不产生未记账的副作用。
+                _record_error = await self._record_tool_dispatch(
+                    tool_name=func_name,
+                    arguments=args,
+                    call_id=tc.get("id", "") or "",
+                    ledger=_ledger,
+                )
+                if _record_error:
+                    _record_msg = await self.tools._truncate_tool_result(
+                        result=_record_error,
+                        tool_name=func_name,
+                        tool_args={},
+                        call_id=tc.get("id", ""),
+                    )
+                    working_messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": func_name,
+                        "content": _record_msg,
+                    })
+                    continue
+
                 # 创建工具级进度队列（用于 web_search 等支持流式的工具）
                 _tool_progress_queue = asyncio.Queue()
 

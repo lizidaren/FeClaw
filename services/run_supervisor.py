@@ -362,6 +362,10 @@ class RunSupervisor:
             ledger=ledger,
             version=int(getattr(claim, "version", expected_version)),
         )
+        # R5c commit3：把 claim 后的 owner/version 绑到本次运行的账本上，供
+        # AgentExecutor 的审批门禁（R8a）作为 run_expected_version/run_owner 使用。
+        self._bind_ledger(session)
+        self._configure_approval_store()
         self._sessions[run_id] = session
         session.task = self._spawn_task(self._drive(session, factory))
         logger.info(
@@ -369,6 +373,84 @@ class RunSupervisor:
             run_id, self._owner, session.version,
         )
         return StartResult(run_id, True, None, getattr(claim, "state", "running"))
+
+    # ── R5c commit3：预算 / 审批接线 ────────────────────────────────────
+
+    def _bind_ledger(self, session: _RunSession) -> None:
+        ledger = session.ledger
+        if ledger is None:
+            return
+        try:
+            if not getattr(ledger, "run_id", None):
+                ledger.run_id = session.run_id
+            ledger.run_owner = session.owner
+            ledger.run_expected_version = int(session.version)
+            # 显式开启「dispatch 前写 ToolInvocation」：只有 Runner 拥有的账本才写，
+            # 其它路径（含既有测试/旧路径）不新增 DB 写者。
+            ledger.persist_invocations = True
+            # 审批等待会让 version 前进（enter +1 / resume +1）：门禁每次 dispatch
+            # 前通过 provider 取**当前** owned version，避免用过期版本 CAS 失败。
+            ledger.run_version_provider = lambda: self._owned_version(session.run_id)
+        except Exception:  # noqa: BLE001 - 账本形状异常不应阻断执行
+            logger.warning(
+                "[RunSupervisor] bind ledger failed run=%s", session.run_id,
+                exc_info=True,
+            )
+
+    def _configure_approval_store(self) -> None:
+        """审批门禁开启时，把本 supervisor 的 ExecutionStore 交给 ApprovalService。
+
+        R8a 的 waiting_approval 只在 ApprovalService **显式注入** store 时启用；
+        未开启门禁时不触碰进程级单例（旧路径逐字不变）。
+        """
+        try:
+            from services.approval_service import ApprovalService, approval_gate_enabled
+
+            if not approval_gate_enabled():
+                return
+            service = ApprovalService.instance()
+            if getattr(service, "_execution_store", None) is None:
+                service._execution_store = self._store
+                logger.info(
+                    "[RunSupervisor] ApprovalService 已注入 ExecutionStore"
+                    "（waiting_approval 由本 runner 的 claim 驱动）"
+                )
+        except Exception:  # noqa: BLE001 - 审批未启用/不可用时保持旧路径
+            logger.debug(
+                "[RunSupervisor] configure approval store skipped", exc_info=True,
+            )
+
+    def _read_run_row(self, run_id: str) -> Optional[Dict[str, Any]]:
+        """只读回读 run 的当前 version/state/owner（终态 CAS 需要最新 version）。"""
+        try:
+            from models.agent_execution import AgentRun
+
+            db = self._session_factory()
+            try:
+                row = db.query(AgentRun).filter(AgentRun.run_id == run_id).first()
+                if row is None:
+                    return None
+                return {
+                    "version": int(row.version or 0),
+                    "state": row.state,
+                    "lease_owner": row.lease_owner,
+                }
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001 - 回读失败时退回本进程记录的版本
+            logger.warning(
+                "[RunSupervisor] read run row failed run=%s", run_id, exc_info=True,
+            )
+            return None
+
+    def _owned_version(self, run_id: str) -> Optional[int]:
+        """当前仍由本 owner 持有时返回最新 version，否则 None。"""
+        row = self._read_run_row(run_id)
+        if row is None or row["state"] != "running":
+            return None
+        if row["lease_owner"] != self._owner:
+            return None
+        return row["version"]
 
     def _spawn_task(self, coro) -> asyncio.Task:
         if self._spawn is not None:
@@ -544,10 +626,27 @@ class RunSupervisor:
             "error_code": error_code,
             "history_persisted": history_persisted,
         }
+        # 终态 CAS 用**当前** owned version（审批等待/恢复会让 version 前进，
+        # claim 时的版本可能已过期）；仍由 DB 条件 UPDATE 做单写者裁决。
+        finish_version = int(session.version)
+        can_finish = True
+        row = self._read_run_row(session.run_id)
+        if row is not None and row["state"] == "running" and row["lease_owner"] == session.owner:
+            finish_version = int(row["version"])
+            session.version = finish_version
+        elif row is not None and row["state"] != "running":
+            can_finish = False
+            logger.warning(
+                "[RunSupervisor] finish skipped: run=%s 当前 state=%s（非 running，"
+                "终态需由 R8b 的显式方法结清，不在此伪造）",
+                session.run_id, row["state"],
+            )
+        if not can_finish:
+            return
         try:
             session.finish_result = self._store.finish_run(
                 run_id=session.run_id,
-                expected_version=int(session.version),
+                expected_version=finish_version,
                 owner=session.owner,
                 outcome=outcome,
                 error_code=error_code,
