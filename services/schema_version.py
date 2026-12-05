@@ -439,12 +439,21 @@ def apply(engine: Engine, steps: Optional[Sequence[Step]] = None,
 # 迁移入口 scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动；--plan 只读、
 # --apply 仅增加目标结构（create table / add column），绝不 DROP、不改旧列、不回填。
 #
-# R4_LEDGER_TABLES 是 R4 commit1 的两张执行账本表；R4_SESSION_COLUMNS 是 A.8 的
-# ConversationSession expand 结构（commit2 填入 revision 可空列）。message_id 放在
-# conversation_sessions.messages JSON 里，是逻辑约定、**不产生任何 DDL**（不改表结构），
-# 故不在此清单中伪造一条列步骤；旧数据不伪造、不批量改写。
+# R4_LEDGER_TABLES 是 R4 commit1 的两张执行账本表。
+#
+# A.8 / commit2：ConversationSession 的 expand 结构。
+#   * ``revision``：给 conversation_sessions 加**可空**列（默认 0）用于后续 CAS。
+#     只做 ALTER TABLE ADD COLUMN（expand-only），旧数据不伪造、不批量改写；
+#     刻意**不**写进 models/orm.py 的 24 个 ORM 类（那些类一字不改、Base.metadata
+#     现有 24 表逐表不变）——列由显式迁移补，ORM 映射顺延到 R5。
+#   * ``message_id``：放进 conversation_sessions.messages 的 JSON 里，是逻辑约定，
+#     **不产生任何 DDL**（不改表结构）。它作为「无 DDL」信息行纳入显式迁移的
+#     expand 计划（见 r4_expand_plan），不伪造列步骤。
 R4_LEDGER_TABLES: Tuple[str, ...] = ("agent_runs", "tool_invocations")
-R4_SESSION_COLUMNS: Tuple[Tuple[str, str, str], ...] = ()
+R4_SESSION_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
+    ("conversation_sessions", "revision", "INT NULL DEFAULT 0"),
+)
+R4_SESSION_JSON_FIELDS: Tuple[str, ...] = ("message_id",)
 
 
 def r4_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
@@ -480,7 +489,18 @@ def r4_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
             "kind": "add_column",
             "state": state,
             "ddl": f"ALTER TABLE {_q(table)} ADD COLUMN {_q(column)} {type_sql}",
-            "note": "R4/A.8 可空列；旧数据不伪造、不批量改写；message_id 在 messages JSON 内，无 DDL",
+            "note": "R4/A.8 可空列；旧数据不伪造、不批量改写",
+        })
+    # message_id 等 JSON 字段：进显式迁移的 expand 计划，但**无 DDL、不改表结构**。
+    for field in R4_SESSION_JSON_FIELDS:
+        rows.append({
+            "name": f"json_field.conversation_sessions.messages.{field}",
+            "table": "conversation_sessions",
+            "column": field,
+            "kind": "json_convention",
+            "state": "present",          # 逻辑约定，无需任何结构变更
+            "ddl": "",                   # 明确：在 messages JSON 内，不改表结构
+            "note": "message_id 存于 messages JSON；无 DDL、不改表结构、不回填",
         })
     return rows
 

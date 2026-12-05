@@ -530,3 +530,65 @@ def test_unknown_terminal_not_replayed_and_not_reverted(env):
                                outcome="unknown")
     assert rep.idempotent and not rep.applied
     assert _row(env, r.run_id)["version"] == 3
+
+
+# ── commit2 / A.8：ConversationSession revision（可空列）+ message_id（JSON 约定）──
+
+def test_r4_commit2_conversation_session_revision_expand(tmp_path):
+    """A.8：revision 可空列由显式 --apply 加入；message_id 在 messages JSON 内，
+    不改表结构（不会出现 message_id 列）；--plan 只读；旧行不伪造、不批量改写。"""
+    from services import schema_version as sv
+    from models.orm import ConversationSession
+
+    db_file = tmp_path / "r4_c2.sqlite"
+    url = f"sqlite:///{db_file}"
+
+    # commit2 的 expand 清单：revision 是可空列（DEFAULT 0）；message_id 是 JSON 约定
+    assert ("conversation_sessions", "revision") in [
+        (t, c) for (t, c, _type) in sv.R4_SESSION_COLUMNS
+    ]
+    assert "message_id" in sv.R4_SESSION_JSON_FIELDS
+    revision_ddl = next(
+        r["ddl"] for r in sv.r4_expand_plan(create_engine(url))
+        if r["column"] == "revision"
+    )
+    assert "DEFAULT 0" in revision_ddl and "ADD COLUMN" in revision_ddl
+
+    # 全新库：init_db 用 create_all 建出**不含** revision 的 conversation_sessions，
+    # 结构由显式迁移补（ORM 映射顺延 R5，24 个 ORM 类一字不改）。
+    from models.database import create_database
+    fresh = create_database(url, echo=False)
+    fresh.init_db()
+    e0 = create_engine(url)
+    cols0 = [c["name"] for c in inspect(e0).get_columns("conversation_sessions")]
+    assert "revision" not in cols0 and "message_id" not in cols0
+    # 放一条旧行，验证 --apply 后不被改写/删除
+    Session0 = sessionmaker(bind=e0)
+    with Session0() as s:
+        s.add(ConversationSession(session_id="legacy-1", user_id=1,
+                                  agent_hash="abcd", messages="[]"))
+        s.commit()
+    e0.dispose()
+
+    # --plan 只读：不写库、不加列
+    plan = _run_cli("--plan", db_file=db_file)
+    assert plan.returncode == 0, plan.stdout + plan.stderr
+    assert "revision" in plan.stdout
+    e1 = create_engine(url)
+    cols1 = [c["name"] for c in inspect(e1).get_columns("conversation_sessions")]
+    assert "revision" not in cols1            # --plan 没写库
+    e1.dispose()
+
+    # --apply 仅加目标结构
+    applied = _run_cli("--apply", db_file=db_file)
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    e2 = create_engine(url)
+    cols2 = [c["name"] for c in inspect(e2).get_columns("conversation_sessions")]
+    assert "revision" in cols2                 # 可空列已加入
+    assert "message_id" not in cols2           # message_id 仍在 JSON，未改表结构
+    assert set(cols0) <= set(cols2)            # 旧列不变（expand-only）
+    Session2 = sessionmaker(bind=e2)
+    with Session2() as s:
+        rows = s.query(ConversationSession).all()
+        assert len(rows) == 1 and rows[0].messages == "[]"   # 旧行没被伪造/改写/删除
+    e2.dispose()
