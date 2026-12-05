@@ -19,6 +19,7 @@ from models.database import SessionLocal, AgentProfile
 from models.group import Group, GroupMember, GroupMessage
 from config import settings
 from services.message_compactor import estimate_tokens
+from app_runtime import get_client_notifier
 # V2 IM Agent dispatch
 try:
     from services.interrupt_controller import InterruptController, Interrupt, InterruptType, Priority
@@ -1131,7 +1132,13 @@ class GroupDispatchService:
     ):
         """Push a new group message to connected WS clients."""
         try:
-            from routers.client_ws import manager
+            # R11b：经通知端口推送；端口未注册时安全降级（不推送、不抛异常）。
+            notifier = get_client_notifier()
+            if notifier is None:
+                logger.warning(
+                    f"[GroupDispatch] WS 通知端口未注册，跳过群消息推送 group={group_id}"
+                )
+                return
             payload = {
                 "type": "group_message",
                 "group_id": group_id,
@@ -1141,7 +1148,7 @@ class GroupDispatchService:
                 "content": content,
                 "timestamp": int(time.time()),
             }
-            await manager.send(payload)
+            await notifier.send(payload)
         except Exception as e:
             logger.debug(f"[GroupDispatch] WS push skipped: {e}")
 

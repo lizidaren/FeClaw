@@ -36,7 +36,7 @@ import inspect
 import os
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tuple
 
 # B4 新增的 importlib / inspect / Enum 均为标准库，顶层零副作用；本模块仍不在
 # 顶层 import config / models.database / 任何业务单例模块（与 B2 约束一致）。
@@ -52,6 +52,12 @@ __all__ = [
     "set_runtime",
     "reset_runtime",
     "copy_context",
+    # ── R11b：客户端通知端口（services 不再反向 import routers）──
+    "ClientNotifier",
+    "register_client_notifier",
+    "get_client_notifier",
+    "reset_client_notifier",
+    "install_default_client_notifier",
     "create_default_runtime",
     "create_test_runtime",
     "default_lock_db_path",
@@ -207,6 +213,92 @@ def copy_context():
     到与发起方相同的 Runtime。``asyncio.to_thread`` 已内置此复制，无需处理。
     """
     return contextvars.copy_context()
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# R11b — 客户端通知端口（拆掉 services → routers 反向依赖的注入接缝）
+#
+# 方向：**传输层**（routers/client_ws.py）在模块导入 / 应用组装时把实现注册进
+# 本端口；业务层（services/）只调用 ``get_client_notifier()``，不再 import
+# routers。未注册 ⇒ 返回 None，调用方**不推送、记 warning、绝不抛异常**
+# （等价旧路径「没有可用客户端连接」）。
+#
+# 设计取舍：
+#   * 端口是**进程级**注册，不放进 ``Runtime.singletons``：真实 ``WSRoom`` 本身
+#     就是进程级单例（B4 已登记 ``WS_ROOM``），且后台任务（coprocessor / IRQ /
+#     lifespan / 无 context 的线程）解析到的 Runtime 可能不是 app 的 runtime
+#     （ContextVar 只在 HTTP/WS scope 内 set）。按 runtime 注册会让这些后台推送
+#     静默丢失 —— 那是业务语义变化，超出「不改业务语义」的边界。
+#   * 传输层适配器在**调用时**解析模块级 ``manager``，因此既有
+#     ``monkeypatch.setattr(routers.client_ws, "manager", fake)`` 语义不变。
+#   * 本模块顶层仍只 import 标准库：注册/恢复实现用惰性 import，``import
+#     app_runtime`` 依旧零业务副作用。
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class ClientNotifier(Protocol):
+    """服务层可依赖的最小客户端推送协议（仅类型描述，不做运行期 isinstance）。"""
+
+    async def send(self, message: Dict[str, Any]) -> bool:
+        """按 message 内的 user/session/agent 路由推送（无路由信息则拒发）。"""
+        ...
+
+    async def send_to(self, user_id: int, session_id: str, message: Dict[str, Any]) -> bool:
+        """只向指定用户的指定会话推送。"""
+        ...
+
+    async def send_to_client(
+        self,
+        message: Dict[str, Any],
+        *,
+        user_id: Optional[int] = None,
+        session_id: Optional[str] = None,
+        agent_hash: Optional[str] = None,
+    ) -> bool:
+        """传输层统一推送入口（与 routers.client_ws.send_to_client 同签名）。"""
+        ...
+
+    @property
+    def is_connected(self) -> bool:
+        """是否至少有一个客户端连接。"""
+        ...
+
+
+_client_notifier: Optional[ClientNotifier] = None
+
+
+def register_client_notifier(notifier: Optional[ClientNotifier]) -> None:
+    """注册（或清除）客户端通知端口实现。由传输层在应用组装时调用。"""
+    global _client_notifier
+    _client_notifier = notifier
+
+
+def get_client_notifier() -> Optional[ClientNotifier]:
+    """返回已注册的端口；**未注册返回 None**，调用方必须安全降级。"""
+    return _client_notifier
+
+
+def reset_client_notifier() -> None:
+    """清除注册（测试「未注册降级」路径用；生产不在启动路径调用）。"""
+    global _client_notifier
+    _client_notifier = None
+
+
+def install_default_client_notifier() -> Optional[ClientNotifier]:
+    """惰性把传输层的默认适配器注册回来（测试 / 迟到装配用）。
+
+    传输层不可用（未安装 / import 失败）时返回 None 并保持未注册 —— 与
+    ``get_client_notifier()`` 的降级语义一致，绝不在这里抛异常。
+    """
+    try:
+        module = importlib.import_module("routers.client_ws")
+        factory = getattr(module, "default_client_notifier", None)
+        notifier = factory() if callable(factory) else None
+        if notifier is not None:
+            register_client_notifier(notifier)
+        return notifier
+    except Exception:  # noqa: BLE001 —— 传输层不可用时保持未注册（安全降级）
+        return None
 
 
 def _get_default_runtime() -> Runtime:

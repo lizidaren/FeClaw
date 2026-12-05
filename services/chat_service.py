@@ -38,6 +38,7 @@ from services.point_service import PointService
 from services.message_compactor import estimate_tokens
 from services.workspace_service import get_agent_workspace_root
 from services.active_tracker import track_start, track_end
+from app_runtime import get_client_notifier
 # T07 / R6：一次任务一本 RunBudget 账本，覆盖预处理/路由/模型重试/主循环/工具/
 # child/后台记忆与画像/统计。没有账本时保持旧行为（绝不假装预算已生效）。
 from services.execution_policy import (
@@ -1991,21 +1992,28 @@ class ChatService:
                 if response:
                     try:
                         import asyncio as _aio
-                        from routers.client_ws import manager as _ws_manager
-                        push_payload = {
-                            "type": "group_message",
-                            "group_id": self.group_id,
-                            "sender_type": "agent",
-                            "sender_hash": self.agent_hash,
-                            "content": response,
-                            "timestamp": int(__import__('time').time()),
-                        }
-                        # 在事件循环中调度
-                        try:
-                            loop = _aio.get_event_loop()
-                            loop.create_task(_ws_manager.send(push_payload))
-                        except Exception:
-                            pass
+                        # R11b：只依赖通知端口；端口未注册时安全降级（不推送）。
+                        notifier = get_client_notifier()
+                        if notifier is None:
+                            logger.warning(
+                                "[ChatService] WS 通知端口未注册，跳过群消息推送 "
+                                f"group={self.group_id}"
+                            )
+                        else:
+                            push_payload = {
+                                "type": "group_message",
+                                "group_id": self.group_id,
+                                "sender_type": "agent",
+                                "sender_hash": self.agent_hash,
+                                "content": response,
+                                "timestamp": int(__import__('time').time()),
+                            }
+                            # 在事件循环中调度
+                            try:
+                                loop = _aio.get_event_loop()
+                                loop.create_task(notifier.send(push_payload))
+                            except Exception:
+                                pass
                     except Exception:
                         pass
             return True

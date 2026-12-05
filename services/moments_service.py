@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from models.database import SessionLocal, AgentProfile
 from models.group import GroupMoments
+from app_runtime import get_client_notifier
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +130,13 @@ class MomentsService:
     async def push_moments_event(self, group_id: str, moment: GroupMoments):
         """Push a moments_event to connected Desktop WS clients."""
         try:
-            from routers.client_ws import manager
+            # R11b：经通知端口推送；端口未注册时安全降级（不推送、不抛异常）。
+            notifier = get_client_notifier()
+            if notifier is None:
+                logger.warning(
+                    f"[Moments] WS 通知端口未注册，跳过推送 group={group_id}"
+                )
+                return
 
             # Resolve agent_name from agent_hash
             agent_name = ""
@@ -158,7 +165,7 @@ class MomentsService:
                     "created_at": int(moment.created_at.timestamp()),
                 },
             }
-            await manager.send(payload)
+            await notifier.send(payload)
             logger.debug(f"[Moments] Pushed WS event for moment id={moment.id}")
         except Exception as e:
             logger.debug(f"[Moments] WS push skipped: {e}")

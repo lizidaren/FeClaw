@@ -31,6 +31,7 @@ from services.tool_registry import tool
 from services.tools.base import AgentToolsServiceBase
 from models.agent_buffer import AgentBuffer
 from models.database import SessionLocal
+from app_runtime import get_client_notifier
 
 logger = logging.getLogger(__name__)
 
@@ -842,13 +843,17 @@ async def _push_direct_response(
                 return False
 
         # web / desktop：通过 WS 推送
-        try:
-            from routers.client_ws import manager as _ws_manager
-        except Exception as e:
-            logger.warning(f"[PushResponse] 加载 WS manager 失败: {e}")
+        # R11b：经 app_runtime 通知端口推送，不再 import routers.client_ws；
+        # 端口未注册 = 没有可用传输层，按既有「WS 未连接」语义返回 False。
+        notifier = get_client_notifier()
+        if notifier is None:
+            logger.warning(
+                f"[PushResponse] WS 通知端口未注册 agent={agent_hash} "
+                f"channel={channel}, 响应仅保存到 ChatHistory"
+            )
             return False
 
-        if not _ws_manager.is_connected:
+        if not notifier.is_connected:
             logger.warning(
                 f"[PushResponse] WS 未连接 agent={agent_hash} channel={channel}, "
                 f"响应仅保存到 ChatHistory（用户可下次进入会话时查看）"
@@ -883,14 +888,14 @@ async def _push_direct_response(
 
             async def _send_desktop_events() -> bool:
                 """真实 WS 推送：协议逐字不变（chat_reply + chat_event done）。"""
-                await _ws_manager.send({
+                await notifier.send({
                     "type": "chat_reply",
                     "id": msg_id or "",
                     "text": content,
                     "agent": agent_hash,
                     "timestamp": ts,
                 })
-                await _ws_manager.send({
+                await notifier.send({
                     "type": "chat_event",
                     "id": msg_id or "",
                     "kind": "done",
@@ -935,7 +940,7 @@ async def _push_direct_response(
             return bool(delivery.get("sent"))
         else:
             # web: direct_message_reply 事件
-            await _ws_manager.send({
+            await notifier.send({
                 "type": "direct_message_reply",
                 "agent_hash": agent_hash,
                 "user_id": user_id,
@@ -953,7 +958,7 @@ async def _push_direct_response(
                     _ws = WorkSessionManager.instance().get(agent_hash)
                 except Exception:
                     _ws = None
-                await _ws_manager.send({
+                await notifier.send({
                     "type": "confirm",
                     "event": "confirm",
                     "channel": channel,

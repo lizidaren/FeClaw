@@ -17,6 +17,8 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from app_runtime import get_client_notifier
+
 logger = logging.getLogger("desktop_relay")
 
 
@@ -117,6 +119,34 @@ class DesktopRelay:
     def __init__(self):
         self.pending: dict[str, asyncio.Future] = {}
 
+    @staticmethod
+    async def _send_ws(
+        message: dict,
+        *,
+        user_id: Optional[int] = None,
+        agent_hash: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> bool:
+        """经 ``app_runtime`` 通知端口推送；端口未注册时降级为「未发送」。
+
+        R11b：本模块不再 import ``routers.client_ws``。降级语义与旧路径
+        「Desktop 未连接」完全一致（返回 False → 调用方按既有 fail-closed
+        分支清理 pending 并返回 "Desktop not connected"），绝不抛异常。
+        """
+        notifier = get_client_notifier()
+        if notifier is None:
+            logger.warning(
+                "[DesktopRelay] WS 通知端口未注册，跳过 %s 推送",
+                message.get("type"),
+            )
+            return False
+        return await notifier.send_to_client(
+            message,
+            user_id=user_id,
+            session_id=session_id,
+            agent_hash=agent_hash,
+        )
+
     async def request_consent(
         self,
         command: str,
@@ -143,7 +173,6 @@ class DesktopRelay:
         self.pending[request_id] = future
 
         # 构造发送给 Desktop 的消息
-        from routers.client_ws import send_to_client
         msg = {
             "type": "command_exec_request",
             "id": request_id,
@@ -155,7 +184,7 @@ class DesktopRelay:
             }
         }
 
-        sent = await send_to_client(
+        sent = await self._send_ws(
             msg, user_id=user_id, session_id=session_id, agent_hash=agent_hash
         )
         if not sent:
@@ -182,9 +211,8 @@ class DesktopRelay:
         request_id = str(uuid.uuid4())
         future = asyncio.get_event_loop().create_future()
         self.pending[request_id] = future
-        from routers.client_ws import send_to_client
         msg = {"type": "file_read_request", "id": request_id, "payload": {"path": path}}
-        sent = await send_to_client(msg, user_id=user_id, session_id=session_id, agent_hash=agent_hash)
+        sent = await self._send_ws(msg, user_id=user_id, session_id=session_id, agent_hash=agent_hash)
         if not sent:
             self.pending.pop(request_id, None)
             return {"status": "error", "error": "Desktop not connected"}
@@ -203,13 +231,12 @@ class DesktopRelay:
         request_id = str(uuid.uuid4())
         future = asyncio.get_event_loop().create_future()
         self.pending[request_id] = future
-        from routers.client_ws import send_to_client
         msg = {
             "type": "file_write_request",
             "id": request_id,
             "payload": {"path": path, "content": content},
         }
-        sent = await send_to_client(msg, user_id=user_id, session_id=session_id, agent_hash=agent_hash)
+        sent = await self._send_ws(msg, user_id=user_id, session_id=session_id, agent_hash=agent_hash)
         if not sent:
             self.pending.pop(request_id, None)
             return {"status": "error", "error": "Desktop not connected"}
@@ -227,13 +254,12 @@ class DesktopRelay:
         request_id = str(uuid.uuid4())
         future = asyncio.get_event_loop().create_future()
         self.pending[request_id] = future
-        from routers.client_ws import send_to_client
         msg = {
             "type": "file_delete_request",
             "id": request_id,
             "payload": {"path": path},
         }
-        sent = await send_to_client(msg, user_id=user_id, session_id=session_id, agent_hash=agent_hash)
+        sent = await self._send_ws(msg, user_id=user_id, session_id=session_id, agent_hash=agent_hash)
         if not sent:
             self.pending.pop(request_id, None)
             return {"status": "error", "error": "Desktop not connected"}
@@ -260,8 +286,11 @@ class DesktopRelay:
             future.set_result(payload)
 
     def is_desktop_connected(self) -> bool:
-        from routers.client_ws import manager
-        return manager.is_connected
+        notifier = get_client_notifier()
+        if notifier is None:
+            logger.debug("[DesktopRelay] WS 通知端口未注册，is_desktop_connected=False")
+            return False
+        return bool(notifier.is_connected)
 
 
 relay = DesktopRelay()

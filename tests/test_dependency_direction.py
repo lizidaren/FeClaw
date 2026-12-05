@@ -204,6 +204,38 @@ def test_repository_report_is_self_consistent():
     assert default_payload["violations"] == payload["violations"]
 
 
+def test_services_layer_has_no_router_dependency_after_r11b_c1():
+    """R11b c1：``services → routers`` 的 10 条反向依赖必须全部消失。
+
+    与上一个用例的分工：上一个只证明「计数 = 清单长度」，不把当前债伪装成 0；
+    本用例证明通知端口落地后 services 层不再持有任何 routers 反向 import。
+    回退任一端口化改动（例如把 ``get_client_notifier()`` 换回
+    ``from routers.client_ws import manager``）都会以具体 ``path:line`` 失败。
+    """
+    completed, payload = _run_json(REPO_ROOT, "--strict")
+
+    services_findings = [
+        finding
+        for finding in payload["findings"]
+        if finding["path"].startswith("services/")
+    ]
+    assert services_findings == [], [
+        f"{finding['path']}:{finding['line']} -> {finding['target']}"
+        for finding in services_findings
+    ]
+    # 端口化覆盖的 6 个文件逐个断言，避免「总数对但漏了某个文件」。
+    for relative in (
+        "services/chat_service.py",
+        "services/desktop_relay.py",
+        "services/group_service.py",
+        "services/interrupt_controller.py",
+        "services/moments_service.py",
+        "services/tools/reply_buffer_tools.py",
+    ):
+        assert relative not in payload["by_file"], relative
+    assert completed.returncode == (1 if payload["violations"] else 0)
+
+
 def test_every_rule_is_reported_on_the_positive_sample(tmp_path):
     root = _make_positive_sample(tmp_path)
 

@@ -27,6 +27,8 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 
+from app_runtime import get_client_notifier
+
 logger = logging.getLogger(__name__)
 
 
@@ -875,12 +877,15 @@ class InterruptController:
             full = ""
             # Gen 2 IM Agent 灰度字流：web 渠道时把 LLM 中间 token + tool_call_arg 实时推 WS（draft）。
             # Classic Agent / group / wechat / desktop 渠道不受影响（仅 web 走 draft 通道）。
-            _ws_manager = None
+            notifier = None
             if channel in ("web", "mobile"):
-                try:
-                    from routers.client_ws import manager as _ws_manager  # noqa: F401
-                except Exception:
-                    _ws_manager = None
+                # R11b：经通知端口推送；端口未注册时与旧 try/except 同语义
+                # —— 只是跳过 draft 推送，不阻塞本轮 IRQ。
+                notifier = get_client_notifier()
+                if notifier is None:
+                    logger.warning(
+                        "[WorkLoop] WS 通知端口未注册，draft 推送已跳过"
+                    )
 
             async def _push_draft(
                 draft_user_id: Optional[int],
@@ -889,13 +894,13 @@ class InterruptController:
             ) -> None:
                 """只把 draft 推给触发本轮 IRQ 的用户和会话。"""
                 if (
-                    not _ws_manager
+                    not notifier
                     or draft_user_id is None
                     or not draft_session_id
                 ):
                     return
                 try:
-                    await _ws_manager.send_to(
+                    await notifier.send_to(
                         draft_user_id,
                         draft_session_id,
                         payload,
