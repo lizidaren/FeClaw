@@ -230,7 +230,18 @@ async def initialize_agent_by_hash(
         })
 
     # 获取可选的自定义配置
-    body = await request.json() if request.headers.get("content-length") else {}
+    # 修复（2026-12-06，实机发现）：POST 无 body 时是 `Content-Length: 0`，
+    # 字符串 "0" 为真值，原先会去 `await request.json()` 解析空 body 并抛
+    # JSONDecodeError → 500。改为「长度非空且非 0 才尝试解析，解析失败按空字典」。
+    _cl = (request.headers.get("content-length") or "").strip()
+    body: dict = {}
+    if _cl and _cl != "0":
+        try:
+            _parsed = await request.json()
+            if isinstance(_parsed, dict):
+                body = _parsed
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            body = {}
     persona = body.get("persona", None)
     tools_config = body.get("tools", None)
     agent_config = body.get("config", None)
@@ -380,7 +391,18 @@ async def update_agent_settings_by_hash(
     """
     agent = _get_owned_agent(db, agent_hash=agent_hash, user_id=user.id)
 
-    body = await request.json() if request.headers.get("content-length") else {}
+    # 修复（2026-12-06，实机发现）：POST 无 body 时是 `Content-Length: 0`，
+    # 字符串 "0" 为真值，原先会去 `await request.json()` 解析空 body 并抛
+    # JSONDecodeError → 500。改为「长度非空且非 0 才尝试解析，解析失败按空字典」。
+    _cl = (request.headers.get("content-length") or "").strip()
+    body: dict = {}
+    if _cl and _cl != "0":
+        try:
+            _parsed = await request.json()
+            if isinstance(_parsed, dict):
+                body = _parsed
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            body = {}
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="body 必须是 JSON object")
 
@@ -603,7 +625,18 @@ async def initialize_agent(
         })
 
     # 获取可选的自定义配置
-    body = await request.json() if request.headers.get("content-length") else {}
+    # 修复（2026-12-06，实机发现）：POST 无 body 时是 `Content-Length: 0`，
+    # 字符串 "0" 为真值，原先会去 `await request.json()` 解析空 body 并抛
+    # JSONDecodeError → 500。改为「长度非空且非 0 才尝试解析，解析失败按空字典」。
+    _cl = (request.headers.get("content-length") or "").strip()
+    body: dict = {}
+    if _cl and _cl != "0":
+        try:
+            _parsed = await request.json()
+            if isinstance(_parsed, dict):
+                body = _parsed
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            body = {}
     persona = body.get("persona", None)
     tools_config = body.get("tools", None)
     agent_config = body.get("config", None)
