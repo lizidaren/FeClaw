@@ -10,6 +10,7 @@ import asyncio
 import logging
 import time
 import traceback
+import contextvars
 from typing import Optional, List, Dict
 
 from services.chat_service import ChatService
@@ -160,7 +161,13 @@ def _summarize_messages(messages: List[Dict]) -> str:
             except Exception as e:
                 error_holder[0] = e
 
-        t = threading.Thread(target=call_llm, daemon=True)
+        # B3: call_llm 内 llm_service.chat → _record_stat → SessionLocal()
+        # 写 LLMStat；裸 Thread 不复制 contextvars，需显式带调用方 context。
+        t = threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(call_llm,),
+            daemon=True,
+        )
         t.start()
         t.join(timeout=10)
 

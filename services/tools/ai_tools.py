@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import logging
 import traceback
+import contextvars
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from concurrent.futures import ThreadPoolExecutor
@@ -565,7 +566,11 @@ class AIToolsMixin(AgentToolsServiceBase):
         for attempt in range(max_retries + 1):
             try:
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(_run_subagent_in_thread)
+                    # B3: 子线程内 asyncio.run(_run()) → AgentExecutor →
+                    # SessionLocal()；submit 不复制 contextvars，需显式带调用方 context。
+                    future = executor.submit(
+                        contextvars.copy_context().run, _run_subagent_in_thread
+                    )
                     result_content = future.result(timeout=actual_timeout + 10).strip()
 
                     elapsed_time = time.time() - start_time

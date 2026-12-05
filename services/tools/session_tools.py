@@ -9,6 +9,7 @@ import json
 import asyncio
 import time
 import logging
+import contextvars
 from datetime import datetime
 from typing import Any, Optional
 from concurrent.futures import ThreadPoolExecutor
@@ -75,7 +76,11 @@ class SessionToolsMixin(AgentToolsServiceBase):
 
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(_run_async_in_thread)
+                # B3: asyncio.run 子线程内 LLM → _record_stat → SessionLocal()
+                # 写 LLMStat；submit 不复制 contextvars，显式带调用方 context。
+                future = executor.submit(
+                    contextvars.copy_context().run, _run_async_in_thread
+                )
                 return future.result(timeout=60)
         except Exception as e:
             return f"Error generating summary: {e}"
@@ -934,7 +939,10 @@ JSON："""
 
             try:
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(_run_async_in_thread)
+                    # B3: 同上——submit 前在调用方捕获 context。
+                    future = executor.submit(
+                        contextvars.copy_context().run, _run_async_in_thread
+                    )
                     return future.result(timeout=30)
             except Exception as e:
                 return json.dumps({"intent": "error", "confidence": 0, "related_session_id": None, "reason": str(e)})

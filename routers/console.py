@@ -11,6 +11,7 @@ from datetime import datetime
 import asyncio
 import json
 import logging
+import contextvars
 
 from models.database import get_db, User, AgentProfile
 from services.agent_jwt_service import agent_jwt_service
@@ -234,9 +235,13 @@ async def initialize_agent_by_hash(
     template_id = body.get("template_id", None)
 
     # 初始化 Agent（放到线程池执行，避免阻塞 uvicorn event loop）
+    # B3: 裸 run_in_executor 不复制 contextvars；用 copy_context().run 把调用方
+    # context（含 Runtime ContextVar）带进线程，initialize_agent 内的
+    # SessionLocal() 写 AgentConfig 才会命中正确 runtime（等价 asyncio.to_thread）。
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(
         None,
+        contextvars.copy_context().run,
         agent_init_service.initialize_agent,
         db,
         agent,
@@ -603,9 +608,11 @@ async def initialize_agent(
     template_id = body.get("template_id", None)
 
     # 初始化 Agent（放到线程池执行，避免阻塞 uvicorn event loop）
+    # B3: 同上——把调用方 context 带进线程池，避免回落默认生产 runtime。
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(
         None,
+        contextvars.copy_context().run,
         agent_init_service.initialize_agent,
         db,
         agent,

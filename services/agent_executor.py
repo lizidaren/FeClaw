@@ -7,6 +7,7 @@ import json
 import time
 import logging
 import asyncio
+import contextvars
 from dataclasses import dataclass
 from enum import Enum
 from typing import List, Dict, Optional, Any, AsyncGenerator
@@ -997,7 +998,10 @@ class AgentExecutor:
             if inspect.iscoroutinefunction(method):
                 result = await method(**valid_args)
             else:
-                result = await loop.run_in_executor(None, lambda: method(**valid_args))
+                # B3: 在【调用方】捕获 context，带进线程池。同步 builtin 工具
+                # 普遍 SessionLocal()，裸 run_in_executor 会回落默认 runtime。
+                _ctx = contextvars.copy_context()
+                result = await loop.run_in_executor(None, lambda: _ctx.run(method, **valid_args))
 
             # 处理返回的 coroutine（如 spawn_subagent 的 ThreadPoolExecutor 封装）
             if inspect.iscoroutine(result):

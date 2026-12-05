@@ -16,6 +16,7 @@ import signal
 import logging
 import threading
 import subprocess
+import contextvars
 from typing import Dict, List, Set
 
 from config import settings
@@ -886,8 +887,12 @@ class SandboxManager:
             # Q21/M14：任务**自然结束**（进程退出）时释放并发槽 + 注销 token。
             # 原实现只在 stop_background 里释放 —— 任务自然结束后槽位永久泄漏，
             # 5 个槽位被耗尽即平台级 DoS。reaper 只在任务仍被追踪时动手。
+            # B3: _reap_background → _release_background_slot → concurrency.py
+            # DELETE SandboxToken（SessionLocal 写），需携带调用方 context。
             threading.Thread(
-                target=self._reap_background, args=(task_id, process), daemon=True
+                target=contextvars.copy_context().run,
+                args=(self._reap_background, task_id, process),
+                daemon=True,
             ).start()
 
             self._background_tasks[task_id] = task

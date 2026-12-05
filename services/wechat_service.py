@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import time
+import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import threading
@@ -720,7 +721,14 @@ class WeChatService:
                     logger.debug("[WeChat] sdk_loop calling client.start() for user {}".format(user_id))
                     # Run bot.start() in a separate daemon thread with its own event loop
                     # This prevents blocking the main event loop
-                    bot_thread = threading.Thread(target=run_bot, daemon=True)
+                    # B3: run_bot 线程内 SDK adapter 读写主库；sdk_loop 本身已在
+                    # copy_context().run 中（见下方 run_in_executor），此处再包一层
+                    # 让其继承同一份调用方 context。
+                    bot_thread = threading.Thread(
+                        target=contextvars.copy_context().run,
+                        args=(run_bot,),
+                        daemon=True,
+                    )
                     bot_thread.start()
 
                     # Wait for thread with timeout so we can check _polling_running
@@ -760,7 +768,9 @@ class WeChatService:
             # Ensure _polling_running is False when loop exits (in case of other exit paths)
             self._polling_running[user_id] = False
 
-        task = loop.run_in_executor(executor, sdk_loop)
+        # B3: run_in_executor(自定义 executor) 不复制 contextvars；把调用方
+        # context 带进 sdk_loop，其内部再派生的 run_bot 线程才能继承。
+        task = loop.run_in_executor(executor, contextvars.copy_context().run, sdk_loop)
         self._polling_tasks[user_id] = task
         logger.info("[WeChat] Started SDK polling loop for user {} in executor".format(user_id))
 
@@ -872,6 +882,9 @@ class WeChatService:
 
         # Schedule the async handler in the main event loop (not the SDK's loop)
         # 带上 agent 上下文（轮询会话的 user_id + bot id），路由才不会命中旧绑定（§AH）
+        # B3 登记（不改语义）：run_coroutine_threadsafe 从 SDK 线程回主循环所建
+        # Task 的 context 取自主循环回调线程当时的上下文，静态无法判定是否继承
+        # 请求 runtime；此为 B3 之后的实测项，不在本次改语义范围内。
         future = asyncio.run_coroutine_threadsafe(
             self._handle_message(msg_dict, user_id=user_id, ilink_bot_id=session_bot_id),
             main_loop

@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import time
+import contextvars
 import uuid as _uuid
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Set, Tuple
@@ -933,8 +934,12 @@ class GroupDispatchService:
             if inspect.iscoroutinefunction(method):
                 result = await asyncio.wait_for(method(**valid_args), timeout=timeout)
             else:
+                # B3 预留（V1 死簇：_execute_group_tool，R11c 删除则消失，
+                # 不删则必修；恢复时激活）：在调用方捕获 context 带进线程池，
+                # 不改变现有行为。
+                _ctx = contextvars.copy_context()
                 result = await asyncio.wait_for(
-                    loop.run_in_executor(None, lambda: method(**valid_args)),
+                    loop.run_in_executor(None, lambda: _ctx.run(method, **valid_args)),
                     timeout=timeout,
                 )
                 # 少数同步包装器返回 coroutine（ThreadPoolExecutor 封装），只 await，

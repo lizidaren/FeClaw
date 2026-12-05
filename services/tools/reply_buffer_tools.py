@@ -20,6 +20,7 @@ Agent V2: 缓冲-刷新模式发送消息。
 """
 import json
 import logging
+import contextvars
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -364,8 +365,11 @@ def _trigger_re_dispatch(agent_hash: str, group_id: str, content: str) -> None:
     except RuntimeError:
         # 无运行中的事件循环（极少数同步上下文）——降级为新线程跑
         import threading
+        # B3: 子线程 asyncio.run 不继承 contextvars；把调用方 context 带进
+        # 线程体，_do_re_dispatch 内的 SessionLocal()/IRQ 派发才命中正确 runtime。
         threading.Thread(
-            target=lambda: asyncio.run(_do_re_dispatch(agent_hash, group_id, content)),
+            target=contextvars.copy_context().run,
+            args=(lambda: asyncio.run(_do_re_dispatch(agent_hash, group_id, content)),),
             daemon=True,
         ).start()
 

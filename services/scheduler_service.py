@@ -19,6 +19,23 @@ from models.database import SessionLocal, ScheduledTask
 logger = logging.getLogger(__name__)
 
 
+# ── B3 登记 / 预留（当前死路径，恢复时激活，本次不改任何行为）────────────────
+# 档案 §4 第 11 点：APScheduler 当前完全没在跑（set_scheduler 无调用点、
+# AsyncIOScheduler 从未实例化/start），以下 5 处 asyncio.new_event_loop() 回调
+# 均为死路径：_do_pregenerate(:149/142)、_do_send(:191/178)、
+# _do_task_and_send_to_session(:261/220)、_do_task_and_push(:288)、
+# _do_task_and_write_to_file(:314)。
+#
+# 这些函数运行在 APScheduler 工作线程中，线程本身不继承调用方 contextvars；
+# 且 :142/:178/:220 直接 db=SessionLocal()。注意：把 copy_context().run 包在
+# 这些函数【内部】并不能捕到调用方 context（工作线程当前上下文已是空的），
+# 真正的接缝在「恢复 scheduler 时的 job 提交入口」——B3 接回 APScheduler 时
+# 必须在提交处 `contextvars.copy_context().run(_execute_scheduled_task, ...)`，
+# 使工作线程的 run_until_complete 所建 Task 继承请求 runtime。此处按档案要求
+# 仅登记，不改语义、不声称已验证活跃流量。
+# ─────────────────────────────────────────────────────────────────────────
+
+
 # 全局调度器引用（由 main.py 注入）
 _scheduler = None
 
