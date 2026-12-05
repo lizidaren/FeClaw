@@ -288,7 +288,7 @@ def test_flush_desktop_single_delivery_row_with_shared_key(env, monkeypatch):
     monkeypatch.setenv(DELIVERY_FLAG_ENV, "1")
     tools = _make_tools(monkeypatch)
     content = "桌面 flush 回复"
-    rbt._save_buffer(AGENT, content, [])
+    rbt.merge_draft(AGENT, content=content)
     version = env.buffer_version()
 
     out = asyncio.run(tools.reply_buffer_flush(
@@ -327,7 +327,7 @@ def test_flush_desktop_target_falls_back_to_session_without_user_id(
 
     monkeypatch.setenv(DELIVERY_FLAG_ENV, "1")
     tools = _make_tools(monkeypatch)
-    rbt._save_buffer(AGENT, "没有 user_id 的桌面回复", [])
+    rbt.merge_draft(AGENT, content="没有 user_id 的桌面回复")
 
     out = asyncio.run(tools.reply_buffer_flush(
         channel="desktop", session_id=SESSION))
@@ -364,7 +364,7 @@ def test_flag_off_keeps_legacy_desktop_paths_without_db_writes(
     assert env.count() == 0, "flag 关闭时不得写 reply_deliveries"
 
     tools = _make_tools(monkeypatch)
-    rbt._save_buffer(AGENT, "flag 关闭的桌面 flush", [])
+    rbt.merge_draft(AGENT, content="flag 关闭的桌面 flush")
     out = asyncio.run(tools.reply_buffer_flush(
         channel="desktop", user_id=7, session_id=SESSION))
     assert "推送" in out, out
@@ -391,7 +391,7 @@ def test_ledger_unavailable_still_pushes_desktop(env, monkeypatch):
     assert env.events() == ["chat_reply", "chat_event"]
 
     tools = _make_tools(monkeypatch)
-    rbt._save_buffer(AGENT, "账本坏了 flush 也要推", [])
+    rbt.merge_draft(AGENT, content="账本坏了 flush 也要推")
     out = asyncio.run(tools.reply_buffer_flush(
         channel="desktop", user_id=7, session_id=SESSION))
     assert "推送" in out, out

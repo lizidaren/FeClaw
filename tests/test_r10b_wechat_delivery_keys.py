@@ -292,7 +292,7 @@ def test_flush_wechat_single_delivery_row_and_stable_key(env, monkeypatch):
 
     tools = _Tools()
     content = "微信 flush 回复"
-    rbt._save_buffer(AGENT, content, [])
+    rbt.merge_draft(AGENT, content=content)
     version = _buffer_row(env, AGENT).version
 
     out = asyncio.run(tools.reply_buffer_flush(
@@ -397,7 +397,7 @@ def test_flag_off_keeps_legacy_wechat_paths_without_db_writes(
             self.agent_hash = AGENT
 
     tools = _Tools()
-    rbt._save_buffer(AGENT, "flag 关闭的 flush", [])
+    rbt.merge_draft(AGENT, content="flag 关闭的 flush")
     out = asyncio.run(tools.reply_buffer_flush(
         channel="wechat", to_user_id=WX_FLUSH))
     assert "推送" in out, out
@@ -428,7 +428,7 @@ def test_ledger_unavailable_still_sends_directly(env, monkeypatch):
             self.agent_hash = AGENT
 
     tools = _Tools()
-    rbt._save_buffer(AGENT, "账本坏了 flush 也要发", [])
+    rbt.merge_draft(AGENT, content="账本坏了 flush 也要发")
     out = asyncio.run(tools.reply_buffer_flush(
         channel="wechat", to_user_id=WX_FLUSH))
     assert "推送" in out, out

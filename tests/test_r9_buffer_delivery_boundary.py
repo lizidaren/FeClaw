@@ -145,7 +145,7 @@ def test_draft_edits_after_delivery_create_new_draft_not_new_payload(env, monkey
     monkeypatch.setattr(rbt, "_send_to_group", _fake_group)
     monkeypatch.setattr(rbt, "_trigger_re_dispatch", lambda *a, **k: None)
 
-    rbt._save_buffer("ag000001", "第一版草稿", [])
+    rbt.merge_draft("ag000001", content="第一版草稿")
     first = env.store.enqueue(
         channel="group", target_ref="group:g1",
         payload_digest=_digest("第一版草稿"),
@@ -154,7 +154,7 @@ def test_draft_edits_after_delivery_create_new_draft_not_new_payload(env, monkey
     env.store.mark_delivered(first.delivery_id)
 
     # 投递后继续编辑草稿（可变草稿 -> 新 draft / 新投递）
-    rbt._save_buffer("ag000001", "投递之后又改的草稿", [])
+    rbt.merge_draft("ag000001", content="投递之后又改的草稿")
     row = env.buffer_row("ag000001")
     assert row["content"] == "投递之后又改的草稿"
     assert row["version"] == 2, "草稿每次 write 都 bump version"

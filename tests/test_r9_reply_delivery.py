@@ -457,7 +457,7 @@ def test_flush_marks_group_delivery_and_does_not_resend_after_success(
     tools, calls, dispatched = _make_flush_tools(
         monkeypatch, env, sender=lambda: "msg-r9-1")
 
-    rbt._save_buffer(tools.agent_hash, "群里的回复", [])
+    rbt.merge_draft(tools.agent_hash, content="群里的回复")
     first = asyncio.run(tools.reply_buffer_flush(channel="group", group_id="g-r9"))
     assert first.startswith("✅ 消息已发送到 群 #g-r9"), first
     assert len(calls) == 1
@@ -501,7 +501,7 @@ def test_flush_keeps_buffer_and_allows_retry_after_transport_error(
         return "msg-r9-2"
 
     tools, calls, _ = _make_flush_tools(monkeypatch, env, sender=_sender)
-    rbt._save_buffer(tools.agent_hash, "会失败的群回复", [])
+    rbt.merge_draft(tools.agent_hash, content="会失败的群回复")
 
     failed = asyncio.run(tools.reply_buffer_flush(channel="group", group_id="g-r9"))
     assert failed.startswith("Error: 发送失败"), failed
@@ -527,7 +527,7 @@ def test_flush_flag_off_writes_no_delivery(env, monkeypatch):
     monkeypatch.setenv(DELIVERY_FLAG_ENV, "0")
     tools, calls, _ = _make_flush_tools(
         monkeypatch, env, sender=lambda: "msg-r9-3")
-    rbt._save_buffer(tools.agent_hash, "flag 关闭的群回复", [])
+    rbt.merge_draft(tools.agent_hash, content="flag 关闭的群回复")
     out = asyncio.run(tools.reply_buffer_flush(channel="group", group_id="g-r9"))
     assert out.startswith("✅ 消息已发送到 群 #g-r9"), out
     assert len(calls) == 1

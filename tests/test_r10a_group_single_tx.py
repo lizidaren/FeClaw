@@ -112,7 +112,7 @@ def env(tmp_path, monkeypatch):
 
 
 def _seed_buffer(rbt, agent_hash: str, content: str = "群里要说的话") -> int:
-    row = rbt._save_buffer(agent_hash, content, [])
+    row = rbt.merge_draft(agent_hash, content=content)
     return int(row.version)
 
 
