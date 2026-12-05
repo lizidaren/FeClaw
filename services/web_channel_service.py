@@ -217,6 +217,7 @@ class WebChannelService:
         file_path: Optional[str] = None,
         file_name: Optional[str] = None,
         channel: Optional[str] = None,
+        accepted: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """
         流式聊天 - 调用统一的 ChatService
@@ -236,6 +237,18 @@ class WebChannelService:
         if not effective_channel:
             raise ValueError("channel required")
         self.channel = effective_channel
+
+        # R5b/T06：接受事务已在路由返回响应前 commit；这里只把 accepted/run_id
+        # 作为**新增事件**透传给 SSE（旧客户端忽略未知事件不崩）。
+        _run_id = (accepted or {}).get("run_id")
+        if accepted:
+            _accepted_payload = {
+                "run_id": _run_id,
+                "session_id": accepted.get("session_id"),
+                "state": accepted.get("state"),
+                "client_request_id": accepted.get("client_request_id"),
+            }
+            yield f"event: accepted\ndata: {json.dumps(_accepted_payload, ensure_ascii=False)}\n\n"
 
         # 获取或创建会话；已有 session 必须同时匹配 user / agent / channel。
         session = self.get_or_create_session(session_id, channel=effective_channel)
@@ -814,6 +827,9 @@ class WebChannelService:
         _error_code = (known_failure or {}).get("error_code") or dm.get("error_code")
         if _error_code is not None:
             done_payload["error_code"] = _error_code
+        if _run_id:
+            # R5b：终止 DONE 追加 run_id（新增字段，旧客户端忽略不崩）。
+            done_payload["run_id"] = _run_id
         if known_failure is not None:
             done_payload["retryable"] = known_failure.get("retryable", True)
         elif "retryable" in dm:

@@ -10,6 +10,8 @@ DELETE /api/chat/sessions/{session_id} - 删除会话
 import json
 import asyncio
 import logging
+import hashlib
+import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -46,6 +48,9 @@ router = APIRouter(tags=["FeClaw Chat"])
 # - 所有 classic / IM 路径都要求显式 `channel`，`wechat` 由 routers/wechat.py 接管，与 SSE 路由隔离
 ALLOWED_STREAM_CHANNELS = {"web", "mobile"}
 
+# R5b/T06：client_request_id 是**客户端可重试的稳定意图 ID**（最长 64，无空白）。
+_CLIENT_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
 
 class ChatRequest(BaseModel):
     """聊天请求"""
@@ -60,6 +65,8 @@ class ChatRequest(BaseModel):
     group_id: Optional[str] = None  # 群聊 ID（P0-2 fix：非空时走群聊逻辑）
     channel: str = Field(..., min_length=1)  # 白名单 {web, mobile}
     agent_hash: str = Field(..., min_length=1)  # body 优先于同名 query 参数
+    # R5b/T06：可选幂等键。缺省=None **完整保留旧客户端行为**（无自动重试去重保障）。
+    client_request_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class SessionResponse(BaseModel):
@@ -136,6 +143,142 @@ def _parse_session_messages(session) -> List[Dict[str, Any]]:
         return parsed if isinstance(parsed, list) else []
     except (TypeError, json.JSONDecodeError):
         return []
+
+
+# ── R5b/T06：接受幂等预订（必须先于下载 / OCR / VFS / 模型）───────────────
+
+def _execution_store():
+    """按 §A.7 规则用**模块级 ``SessionLocal`` 的当前绑定**构造 ExecutionStore。
+
+    绝不直接取 ``runtime.db.session_factory``：这样 ``tests/conftest.py::real_db``
+    对模块级名字的 patch 仍然生效（否则会出现两库分裂），无 runtime 时回落默认适配。
+    """
+    from models import database as _database
+    from services.execution_store import ExecutionStore
+
+    return ExecutionStore(lambda: _database.SessionLocal())
+
+
+def request_fingerprint_payload(request: "ChatRequest") -> Dict[str, Any]:
+    """请求的**稳定规范描述符**（交给 ExecutionStore 做 sha256 指纹）。
+
+    刻意**不含** ``session_id``：C4 明确要求「重试检索身份键不包含客户端尚未获知的
+    session_id」，否则首次建会话后重试就永远命不中。原图 data URL 只算 hash，不落原串。
+    """
+    def _digest(value: Optional[str]) -> Optional[str]:
+        if not value:
+            return None
+        return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+
+    return {
+        "v": 1,
+        "agent_hash": request.agent_hash,
+        "channel": request.channel,
+        "group_id": request.group_id,
+        "content": request.content,
+        "image_sha256": _digest(request.image_url),
+        "file_path": request.file_path,
+        "file_name": request.file_name,
+    }
+
+
+def _sse(event: str, payload: Dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def accept_chat_request(
+    *,
+    user_id: int,
+    agent_hash: str,
+    channel: str,
+    client_request_id: str,
+    request: "ChatRequest",
+    resolve_session,
+) -> Dict[str, Any]:
+    """接受事务：幂等预订先于任何下载 / OCR / VFS / 模型 / 积分。
+
+    * 同 ID 同 payload → 返回已有 run（``deduplicated=True``），**不建会话、不下载、
+      不调模型**。
+    * 同 ID 异 payload → :class:`HTTPException` 409，**在返回 StreamingResponse 之前**。
+    * 新建 → 先解析/创建会话并把它绑定到 run，然后原子保留 run（唯一键）。
+
+    ``resolve_session`` 是「找/建会话」的注入点（返回 session_id）；它只做 DB 写入，
+    不含任何外部副作用。本函数**不**调用 ChatService / 模型 / 下载。
+    """
+    from services.execution_store import RequestConflict
+    from services.execution_store import _fingerprint as _payload_fingerprint
+
+    payload = request_fingerprint_payload(request)
+    store = _execution_store()
+
+    # ① 只读预检：同 ID 已有 run 时绝不产生任何会话/下载/模型副作用。
+    existing = store.get_by_request(
+        user_id=user_id, agent_hash=agent_hash, channel=channel,
+        client_request_id=client_request_id,
+    )
+    if existing is not None:
+        if existing.request_hash != _payload_fingerprint(payload):
+            raise HTTPException(
+                status_code=409,
+                detail="client_request_id 已用于不同 payload 的请求（同 ID 异 payload）",
+            )
+        return {
+            "run_id": existing.run_id,
+            "state": existing.state,
+            "session_id": existing.session_id,
+            "outcome": existing.outcome,
+            "history_persisted": existing.history_persisted,
+            "client_request_id": client_request_id,
+            "deduplicated": True,
+        }
+
+    # ② 新建：先「找/建会话并绑定 run」，再原子保留 run（唯一键）→ commit。
+    session_id = resolve_session()
+    try:
+        accepted = store.accept_run(
+            user_id=user_id, agent_hash=agent_hash, channel=channel,
+            client_request_id=client_request_id,
+            request_payload=payload,
+            session_id=session_id,
+        )
+    except RequestConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="client_request_id 已用于不同 payload 的请求（同 ID 异 payload）",
+        ) from exc
+
+    return {
+        "run_id": accepted.run_id,
+        "state": accepted.state,
+        "session_id": session_id,
+        "outcome": None,
+        "history_persisted": None,
+        "client_request_id": client_request_id,
+        # 并发下别人先建好：本次按幂等命中处理，不再执行第二次。
+        "deduplicated": not accepted.created,
+    }
+
+
+def idempotent_hit_stream(run: Dict[str, Any]):
+    """幂等命中的 SSE：只报告已有 run 状态，**不执行第二次模型/下载**。"""
+    async def _gen():
+        yield _sse("accepted", {
+            "run_id": run.get("run_id"),
+            "session_id": run.get("session_id"),
+            "state": run.get("state"),
+            "deduplicated": True,
+        })
+        yield _sse("done", {
+            "run_id": run.get("run_id"),
+            "session_id": run.get("session_id"),
+            "state": run.get("state"),
+            "outcome": run.get("outcome") or run.get("state"),
+            "history_persisted": run.get("history_persisted"),
+            "deduplicated": True,
+            "usage": {},
+        })
+
+    return _gen()
 
 
 def serialize_session(session, agent=None) -> SessionResponse:
@@ -305,8 +448,48 @@ async def chat_stream(
 
     logger.info(f"[chat_stream] user_id={user_id}, content={request.content[:50]}..., image_url={request.image_url[:50] if request.image_url else None}...")
 
+    # R5b/T06：接受幂等预订必须**先于**下载 / OCR / VFS / 模型，且同 ID 异 payload
+    # 必须在返回 StreamingResponse 之前以 409 结束（不能变成 200 后的流错误）。
+    accepted_run: Optional[Dict[str, Any]] = None
+    if request.client_request_id:
+        if not _CLIENT_REQUEST_ID_RE.match(request.client_request_id):
+            raise HTTPException(
+                status_code=422,
+                detail="client_request_id 格式非法（1-64 位字母/数字/._:-）",
+            )
+
+        def _resolve_session_id() -> str:
+            return chat_service.get_or_create_session(
+                request.session_id, channel=request.channel,
+            ).session_id
+
+        try:
+            accepted_run = accept_chat_request(
+                user_id=user_id,
+                agent_hash=target_hash,
+                channel=request.channel,
+                client_request_id=request.client_request_id,
+                request=request,
+                resolve_session=_resolve_session_id,
+            )
+        except SessionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Session not found") from exc
+
+        if accepted_run["deduplicated"]:
+            # 幂等命中：不建会话、不下载、不调模型，只报告已有 run 状态。
+            return StreamingResponse(
+                idempotent_hit_stream(accepted_run),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
     # 在 StreamingResponse 启动前校验 session 绑定，让 mismatch 返回明确 404，
-    # 而不是先返回 200 再在生成器内部失败。
+    # 而不是先返回 200 再在生成器内部失败。（旧客户端无 client_request_id：保留此
+    # 校验并保持原行为，**明确无自动重试去重保障**。）
     if request.session_id:
         try:
             chat_service.get_or_create_session(
@@ -316,14 +499,22 @@ async def chat_stream(
         except SessionNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Session not found") from exc
 
+    # 接受事务已解析/创建并绑定了会话：流里必须复用**同一个** session_id，
+    # 否则 run 绑定 A 会话而消息写进 B 会话（首次请求 session_id=None 时必现）。
+    effective_session_id = (
+        accepted_run["session_id"] if accepted_run and accepted_run.get("session_id")
+        else request.session_id
+    )
+
     return StreamingResponse(
         chat_service.chat_stream(
             request.content,
-            session_id=request.session_id,
+            session_id=effective_session_id,
             image_url=request.image_url,
             file_path=request.file_path,
             file_name=request.file_name,
             channel=request.channel,
+            accepted=accepted_run,
         ),
         media_type="text/event-stream",
         headers={
