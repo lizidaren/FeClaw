@@ -21,6 +21,7 @@ import json
 import logging
 import time
 import warnings
+from dataclasses import dataclass
 from typing import AsyncGenerator, Optional, List, Dict, Any, Callable, Awaitable
 from datetime import datetime
 from contextlib import contextmanager
@@ -38,6 +39,59 @@ from services.active_tracker import track_start, track_end
 from models.database import SessionLocal, AgentProfile, ChatHistory
 
 logger = logging.getLogger(__name__)
+
+
+# === T05：运行终态与持久化真相（先于幂等）=============================
+# 结果集合（与方案 §5.4 对齐）：失败类 outcome 不允许被 DONE 改成成功。
+_TERMINAL_OUTCOMES = {"failed", "partial", "cancelled", "unknown"}
+
+
+@dataclass
+class PersistenceOutcome:
+    """T05：_save_conversation 的明确持久化结果，不再吞异常返回 None。
+
+    history_persisted 表示本渠道要求的权威消息/必要投影已落库；与 AI 回复
+    本身的 outcome 相互独立（回复成功但持久化失败是合法组合）。
+    """
+    history_persisted: bool
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+
+
+def _terminal_outcome_from_step(step) -> Optional[Dict[str, Any]]:
+    """识别 executor 产出的显式终态 Step，返回统一 outcome dict 或 None（正常步骤）。
+
+    兼容三种来源（旧字段/类型不删，新信息只追加）：
+    - step_type == "terminal"：新增终态（超时/轮次/预算耗尽）
+    - step_type == "error"：模型/状态错误（保留旧类型，显式化 metadata）
+    - step_type == "final" 且 metadata 带 terminal 标记：连续失败熔断
+      （保留旧 final，兼容存量客户端与测试）
+    """
+    md = step.metadata or {}
+    if step.step_type == "terminal":
+        return {
+            "outcome": md.get("outcome") or "failed",
+            "error_code": md.get("error_code") or "executor_terminal",
+            "retryable": bool(md.get("retryable", True)),
+            "terminal": True,
+        }
+    if step.step_type == "error":
+        return {
+            "outcome": md.get("outcome") or "failed",
+            "error_code": md.get("error_code") or "executor_error",
+            "retryable": bool(md.get("retryable", True)),
+            "terminal": True,
+        }
+    if (step.step_type == "final" and md.get("terminal")
+            and md.get("outcome") in _TERMINAL_OUTCOMES):
+        return {
+            "outcome": md["outcome"],
+            "error_code": md.get("error_code") or "executor_failure",
+            "retryable": bool(md.get("retryable", True)),
+            "terminal": True,
+        }
+    return None
+
 
 # VFS 文件内容缓存 { path: (content, expiry_timestamp) }
 # 避免每次对话都从 COS 重新读取静态文件
@@ -269,7 +323,10 @@ class ChatService:
                     )
                     yield ChatEvent(
                         type=ChatEventType.DONE,
-                        content=result
+                        content=result,
+                        metadata={"channel": self.channel,
+                                  "outcome": "succeeded",
+                                  "history_persisted": False}
                     )
                     return
 
@@ -287,7 +344,8 @@ class ChatService:
                 yield ChatEvent(
                     type=ChatEventType.DONE,
                     content=AGENT_PENDING_PROMPT,
-                    metadata={"channel": self.channel, "agent_status": "pending"}
+                    metadata={"channel": self.channel, "agent_status": "pending",
+                              "outcome": "succeeded", "history_persisted": False}
                 )
                 return
 
@@ -295,7 +353,9 @@ class ChatService:
             if not PointService.try_deduct(self.user_id):
                 yield ChatEvent(
                     type=ChatEventType.ERROR,
-                    error_message="今日对话次数已达上限"
+                    error_message="今日对话次数已达上限",
+                    metadata={"outcome": "failed", "error_code": "quota_exceeded",
+                              "retryable": False, "terminal": True}
                 )
                 return
 
@@ -328,20 +388,46 @@ class ChatService:
             # 结构化事件列表（用于 ChatHistory 持久化，区分纯文本 vs 工具调用 vs 工具结果）
             # 每项: {"role": "assistant"|"tool", "content": str, "tool_call_id"?, "tool_name"?, "tool_args"?}
             structured_events: List[Dict[str, Any]] = []
+            # T05：记录本流已知终态（首个 failed/partial/cancelled/unknown 生效）。
+            terminal_outcome: Optional[Dict[str, Any]] = None
             async for event in self._stream_ai_response(messages, structured_events):
                 if event.type == ChatEventType.TEXT:
                     full_response += event.content
+                _evt_meta = event.metadata or {}
+                if (event.type == ChatEventType.ERROR
+                        and _evt_meta.get("terminal")
+                        and _evt_meta.get("outcome") in _TERMINAL_OUTCOMES
+                        and terminal_outcome is None):
+                    terminal_outcome = {
+                        "outcome": _evt_meta["outcome"],
+                        "error_code": _evt_meta.get("error_code"),
+                        "retryable": bool(_evt_meta.get("retryable", True)),
+                    }
                 yield event
             logger.warning(f"[TIMING] AI response: {time.time()-_t_ai:.1f}s, response_len={len(full_response)}")
 
             # ⑧ 保存对话历史
             _t_save = time.time()
-            self._save_conversation(
-                actual.text, full_response,
-                structured_events=structured_events,
-                meta=actual.meta if actual.meta else None,
-                attachments=actual.attachments if actual.attachments else None,
-            )
+            _failed = terminal_outcome is not None
+            if _failed:
+                # T05：已知失败/部分完成不走正常保存，避免把失败结果写成一次成功对话。
+                # 前端此前已收到的部分 token 仍保留在 full_response 里（不删除气泡）。
+                history_persisted = False
+                _save_error_code = terminal_outcome.get("error_code")
+            else:
+                persistence = self._save_conversation(
+                    actual.text, full_response,
+                    structured_events=structured_events,
+                    meta=actual.meta if actual.meta else None,
+                    attachments=actual.attachments if actual.attachments else None,
+                )
+                if isinstance(persistence, PersistenceOutcome):
+                    history_persisted = bool(persistence.history_persisted)
+                    _save_error_code = persistence.error_code
+                else:
+                    # 兼容旧返回/测试桩：未给出明确结果时按旧行为视为已保存成功。
+                    history_persisted = True
+                    _save_error_code = None
             logger.warning(f"[TIMING] save_conversation: {time.time()-_t_save:.1f}s")
 
             # ⑨ 会话记忆后台提取（非阻塞）
@@ -349,18 +435,32 @@ class ChatService:
             is_im_agent = (
                 self.channel == "group" and not self.group_id
             )
-            if not is_im_agent and settings.SESSION_MEMORY_ENABLED:
+            # T05：失败流不安排无归属的后台任务；正常流行为不变。
+            if not _failed and not is_im_agent and settings.SESSION_MEMORY_ENABLED:
                 asyncio.create_task(self._maybe_extract_session_memory())
 
             # ⑩ 用户画像后台提取（非阻塞）
-            if getattr(settings, 'USER_PROFILE_ENABLED', True):
+            if not _failed and getattr(settings, 'USER_PROFILE_ENABLED', True):
                 asyncio.create_task(self._maybe_extract_user_profile())
 
             # ⑪ 发送完成事件
+            # T05：每次流最多一个终止 DONE；metadata 带 outcome 与 history_persisted，
+            #    且绝不把已知错误改成成功。
+            _done_meta = {
+                "channel": self.channel,
+                "outcome": terminal_outcome["outcome"] if _failed else "succeeded",
+                "history_persisted": history_persisted,
+            }
+            if _failed:
+                _done_meta["error_code"] = terminal_outcome.get("error_code")
+                _done_meta["retryable"] = terminal_outcome.get("retryable", True)
+                _done_meta["terminal"] = True
+            elif not history_persisted:
+                _done_meta["history_write_error"] = _save_error_code or "history_write_failed"
             yield ChatEvent(
                 type=ChatEventType.DONE,
                 content=full_response,
-                metadata={"channel": self.channel}
+                metadata=_done_meta
             )
 
         except Exception as e:
@@ -368,7 +468,9 @@ class ChatService:
             logger.error(f"[ChatService] chat error: {e}", exc_info=True)
             yield ChatEvent(
                 type=ChatEventType.ERROR,
-                error_message=str(e)
+                error_message=str(e),
+                metadata={"outcome": "failed", "error_code": "chat_exception",
+                          "retryable": True, "terminal": True}
             )
         finally:
             track_end(_req_id)
@@ -1229,9 +1331,19 @@ class ChatService:
                         tool_result=step.tool_result,
                         content=step.content or ""
                     )
-                elif step.step_type == "final":
-                    # 最终响应（可能是工具超限时的提示）
-                    if step.content and step.content.strip():
+                elif step.step_type in ("error", "terminal", "final"):
+                    # T05：真正处理 error / terminal step 并向上传递；
+                    # 也不再把「带失败终态的 final」当成正常文本。
+                    _term = _terminal_outcome_from_step(step)
+                    if _term is not None:
+                        yield ChatEvent(
+                            type=ChatEventType.ERROR,
+                            error_message=step.content or "",
+                            metadata=_term,
+                        )
+                    elif (step.step_type == "final"
+                          and step.content and step.content.strip()):
+                        # 正常成功 final（如 SmartRouter direct_reply）：保持旧行为
                         response_text += step.content
                         _pending_text_buf.append(step.content)
                         yield ChatEvent(
@@ -1274,13 +1386,15 @@ class ChatService:
             logger.error(f"[ChatService] AI response error: {e}", exc_info=True)
             yield ChatEvent(
                 type=ChatEventType.ERROR,
-                error_message=str(e)
+                error_message=str(e),
+                metadata={"outcome": "failed", "error_code": "stream_exception",
+                          "retryable": True, "terminal": True}
             )
     
     def _save_conversation(self, user_input: str, response: str,
                            structured_events: Optional[List[Dict[str, Any]]] = None,
                            meta: Optional[Dict] = None,
-                           attachments: Optional[List] = None):
+                           attachments: Optional[List] = None) -> PersistenceOutcome:
         """保存对话记录到内存和数据库（V2：群聊模式双写到 GroupMessage + ChatHistory）
 
         Args:
@@ -1291,6 +1405,11 @@ class ChatService:
                 - {"role": "assistant", "content": "", "tool_name", "tool_args", "tool_call_id"} — 工具调用
                 - {"role": "tool", "content": "...", "tool_call_id", "tool_name"} — 工具结果
                 若为空，回退到旧逻辑（单条 assistant + 混入工具标记的文本）。
+
+        Returns:
+            T05：返回 PersistenceOutcome(history_persisted, error_code, error_message)。
+            DB 异常不再被吞成 None；调用方据此在 DONE.metadata 里给出真实
+            history_persisted=false。正常路径的写入行数/顺序完全不变。
         """
 
         # 保存到内存：把 user 消息和 structured_events 全部按顺序追加
@@ -1339,11 +1458,15 @@ class ChatService:
 
         # V2 群聊模式：双写 GroupMessage + ChatHistory
         if self.is_group_mode:
-            self._save_conversation_group_mode(
+            _group_ok = self._save_conversation_group_mode(
                 user_input, response, structured_events,
                 meta, attachments, _attachments_json
             )
-            return
+            return PersistenceOutcome(
+                history_persisted=bool(_group_ok),
+                error_code=None if _group_ok else "history_write_failed",
+                error_message=None if _group_ok else "群聊模式双写失败",
+            )
 
         # 单聊模式：保存到数据库（ChatHistory 表）
         try:
@@ -1395,8 +1518,15 @@ class ChatService:
                     f"agent_hash={self.agent_hash}, "
                     f"structured_events={len(structured_events) if structured_events else 0}"
                 )
+            return PersistenceOutcome(history_persisted=True)
         except Exception as e:
+            # T05：不再吞异常返回 None；返回明确未持久化结果。
             logger.warning(f"[ChatService] Failed to save conversation to database: {e}")
+            return PersistenceOutcome(
+                history_persisted=False,
+                error_code="history_write_failed",
+                error_message=str(e),
+            )
 
     def _save_conversation_group_mode(
         self,
@@ -1406,12 +1536,16 @@ class ChatService:
         meta: Optional[Dict] = None,
         attachments: Optional[List] = None,
         _attachments_json: Optional[List] = None,
-    ):
+    ) -> bool:
         """V2 群聊模式双写：GroupMessage（群可见）+ ChatHistory（个人历史）
 
         注意：
         - 工具调用结果只写 ChatHistory（个人历史），不写 GroupMessage
         - Agent 的回复写 GroupMessage 让所有群成员可见
+
+        Returns:
+            T05：返回 True 仅当双写 commit 成功；异常时返回 False，
+            由 _save_conversation 转成 history_persisted=false。
         """
         import uuid as _uuid
         try:
@@ -1529,8 +1663,10 @@ class ChatService:
                             pass
                     except Exception:
                         pass
+            return True
         except Exception as e:
             logger.warning(f"[ChatService] Group-mode save failed: {e}", exc_info=True)
+            return False
 
     async def _maybe_extract_session_memory(self):
         """后置钩子：会话记忆提取（非阻塞，后台执行）"""

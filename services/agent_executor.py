@@ -7,8 +7,9 @@ import json
 import time
 import logging
 import asyncio
+from dataclasses import dataclass
 from enum import Enum
-from typing import List, Dict, Optional, AsyncGenerator
+from typing import List, Dict, Optional, Any, AsyncGenerator
 
 from config import settings
 from models.database import SessionLocal, AgentProfile
@@ -32,6 +33,117 @@ logger = logging.getLogger(__name__)
 
 # P1.1: 上下文压缩阈值从 config.py 读取（原硬编码 110000）
 CONTEXT_LIMIT = settings.CONTEXT_LIMIT_TOKENS
+
+
+# === T05：运行终态与预算（先于幂等）===================================
+# 移到模块级以便在目标契约测试中注入；默认值与基线完全一致，正常路径行为不变。
+MAX_TOOL_ROUNDS = 25
+TOOL_LOOP_TIMEOUT = 120  # 整体工具循环超时（秒）
+# 累计工具调用防御性上限。远高于任何正常轮次（25 轮 × 常规并行工具数），
+# 正常输入不会触发，只在异常循环时给出真实终态；整体超时通常也会先行触发。
+# 注意：这是 T05 的「终态守护」，不是 T07 的完整 RunBudget（token/成本/时间
+# reserve-before-call / settle-after-call），后者仍留给独立切片。
+TOOL_CALL_BUDGET = 1000
+
+
+@dataclass
+class ToolOutcome:
+    """T05：工具执行的内部结果类型，保留旧字符串工具返回的适配。
+
+    字段：status/value/error_code/retryable/effect_state/log_ref。
+    status ∈ {"ok", "failed", "unknown"}。
+    终态判定走此结构化结果，不再仅靠 `result.startswith("Error:")`。
+    """
+    status: str
+    value: Any
+    error_code: Optional[str] = None
+    retryable: bool = False
+    effect_state: str = "none"  # "none" | "applied" | "unknown"
+    log_ref: Optional[str] = None
+
+    @classmethod
+    def from_legacy(cls, value, *, error_code=None, retryable=None,
+                    effect_state="none", log_ref=None) -> "ToolOutcome":
+        """把旧返回值（字符串/异常/字典/已是 ToolOutcome）统一适配为 ToolOutcome。
+
+        显式结构化结果优先使用，不靠字符串前缀重新判定；旧 "Error:" 字符串
+        仍兼容为 failed，但只是众多判定入口之一，不是「全部状态」的唯一来源。
+        """
+        if isinstance(value, ToolOutcome):
+            return value
+        status = "ok"
+        code = error_code
+        if isinstance(value, BaseException):
+            status = "failed"
+            code = code or "tool_exception"
+            value = str(value)
+        elif isinstance(value, dict):
+            _s = str(value.get("status", "")).lower()
+            if _s in ("failed", "error", "partial"):
+                status = "failed"
+                code = code or str(value.get("error_code") or "tool_error")
+            elif _s == "unknown":
+                status = "unknown"
+                code = code or str(value.get("error_code") or "tool_unknown")
+            value = value.get("value", value)
+        elif isinstance(value, str):
+            head = value[:80].lstrip()
+            if head.startswith("Error:") or head.startswith("Error："):
+                status = "failed"
+                low = value.lower()
+                if "超时" in low or "timeout" in low:
+                    code = code or "tool_timeout"
+                elif ("禁用" in value or "被拒绝" in value
+                      or "无法确认执行身份" in value or "denied" in low):
+                    code = code or "tool_denied"
+                else:
+                    code = code or "tool_error"
+        if retryable is None:
+            retryable = status == "failed" and code != "tool_denied"
+        return cls(status=status, value=value, error_code=code,
+                   retryable=bool(retryable), effect_state=effect_state,
+                   log_ref=log_ref)
+
+    def as_metadata(self) -> Dict:
+        return {
+            "outcome_status": self.status,
+            "error_code": self.error_code,
+            "retryable": self.retryable,
+            "effect_state": self.effect_state,
+            "log_ref": self.log_ref,
+        }
+
+
+def _make_terminal_step(outcome: str, error_code: str, content: str,
+                        *, retryable: bool = True) -> Step:
+    """非成功终止统一用新 step_type="terminal"，metadata 携带显式终态。"""
+    return Step(
+        step_type="terminal",
+        content=content,
+        metadata={
+            "outcome": outcome,
+            "error_code": error_code,
+            "retryable": retryable,
+            "terminal": True,
+            "effect_state": "none",
+        },
+    )
+
+
+def _make_error_step(content: str, *, error_code: str,
+                     retryable: bool = True) -> Step:
+    """模型/状态错误保留旧 step_type="error"，但显式化终态 metadata。"""
+    return Step(
+        step_type="error",
+        content=content,
+        metadata={
+            "outcome": "failed",
+            "error_code": error_code,
+            "retryable": retryable,
+            "terminal": True,
+        },
+    )
+
 
 # === Subagent 权限体系 ===
 
@@ -250,8 +362,6 @@ class AgentExecutor:
         _t0 = time.time()
         logger.warning(f"[TIMING] chat_with_tools start, agent={self.agent_hash}, model={model or settings.MAIN_TEXT_MODEL}")
 
-        MAX_TOOL_ROUNDS = 25
-        TOOL_LOOP_TIMEOUT = 120  # 整体工具循环超时（秒）
         actual_model = model or settings.MAIN_TEXT_MODEL
         from services.model_registry import resolve as _exec_resolve
         actual_provider = provider or _exec_resolve(actual_model)["provider"]
@@ -273,10 +383,16 @@ class AgentExecutor:
 
         # 0. 检查 Agent 状态
         if self.agent_profile.status == "pending":
-            yield Step(step_type="error", content=f"Agent #{self.agent_hash} 尚未初始化，请先通过控制台初始化")
+            yield _make_error_step(
+                f"Agent #{self.agent_hash} 尚未初始化，请先通过控制台初始化",
+                error_code="agent_pending", retryable=False,
+            )
             return
         if self.agent_profile.status == "suspended":
-            yield Step(step_type="error", content=f"Agent #{self.agent_hash} 已被暂停")
+            yield _make_error_step(
+                f"Agent #{self.agent_hash} 已被暂停",
+                error_code="agent_suspended", retryable=False,
+            )
             return
 
         # 1. 检查是否需要压缩（跳过内部调用，防止递归）
@@ -521,11 +637,15 @@ class AgentExecutor:
                 logger.info("[AgentExecutor] Switched to deepseek-reasoner for thinking")
 
         _loop_start = time.time()
+        _total_tool_calls = 0
         yield Step(step_type="pipeline", content="💬 准备生成回答...")
         for round_num in range(MAX_TOOL_ROUNDS):
             # 整体超时检查
             if time.time() - _loop_start > TOOL_LOOP_TIMEOUT:
-                yield Step(step_type="final", content="抱歉，工具执行超时，请简化请求后重试。")
+                yield _make_terminal_step(
+                    "partial", "tool_loop_timeout",
+                    "抱歉，工具执行超时，请简化请求后重试。",
+                )
                 return
 
             # 如果是第二轮及以后（即工具执行后），先输出分隔空行
@@ -568,13 +688,25 @@ class AgentExecutor:
                         full_content = event.get("content", full_content)
             except Exception as e:
                 logger.error(f"[AgentExecutor] LLM API 调用失败: {e}", exc_info=True)
-                yield Step(step_type="error", content=f"LLM API 调用失败: {e}")
+                yield _make_error_step(
+                    f"LLM API 调用失败: {e}", error_code="llm_error", retryable=True
+                )
                 return
 
             logger.info(f"[PERF] LLM call round {round_num}: {time.time()-_llm_start:.1f}s, tool_calls={len(tool_calls) if tool_calls else 0}")
 
             if not tool_calls:
                 # 没有工具调用，流式输出已完成，返回
+                return
+
+            # T05 预算终态：累计工具调用达到防御性上限 → 明确 partial，不再普通 final。
+            # 放在真正 dispatch 工具之前，避免预算耗尽后仍产生副作用。
+            _total_tool_calls += len(tool_calls)
+            if _total_tool_calls > TOOL_CALL_BUDGET:
+                yield _make_terminal_step(
+                    "partial", "tool_call_budget_exhausted",
+                    "抱歉，工具调用预算已耗尽，请简化请求后重试。",
+                )
                 return
 
             # 有工具调用，执行工具
@@ -685,6 +817,11 @@ class AgentExecutor:
                     if not tool_task.done():
                         tool_task.cancel()
 
+                # T05：把旧字符串工具结果适配为内部 ToolOutcome，用于终态判定与事件显式化。
+                _tool_outcome = ToolOutcome.from_legacy(
+                    tool_result, log_ref=tc.get("id", "") or None
+                )
+
                 # 发送工具结果步骤（简洁提示）：若 ToolResult 有 summary 则优先用于展示
                 if tool_result is None:
                     result_preview = "Error: 工具执行结果为空"
@@ -698,6 +835,7 @@ class AgentExecutor:
                     tool_name=func_name,
                     tool_result=tool_result,
                     tool_call_id=tc.get("id", ""),
+                    metadata=_tool_outcome.as_metadata(),
                 )
 
                 # 将工具结果添加为消息
@@ -718,13 +856,24 @@ class AgentExecutor:
                 })
 
                 # 熔断器：连续错误检测（按工具分别计数，切换工具时重置，上限 5 次）
-                if isinstance(tool_result, str) and tool_result.startswith("Error:"):
+                # T05：用结构化 ToolOutcome.status 判定，不再仅靠 startswith("Error:")。
+                if _tool_outcome.status == "failed":
                     if func_name != last_tool_name:
                         # 切换工具了，重置连续错误
                         consecutive_errors = 0
                     consecutive_errors += 1
                     if consecutive_errors >= 5:
-                        yield Step(step_type="final", content=f"工具 {func_name} 连续失败 5 次，已停止执行")
+                        # 保留旧 step_type="final" 以兼容存量客户端/测试，但显式标注 failed 终态。
+                        yield Step(
+                            step_type="final",
+                            content=f"工具 {func_name} 连续失败 5 次，已停止执行",
+                            metadata={
+                                "outcome": "failed",
+                                "error_code": "tool_consecutive_failures",
+                                "retryable": True,
+                                "terminal": True,
+                            },
+                        )
                         return
                 else:
                     consecutive_errors = 0
@@ -761,8 +910,11 @@ class AgentExecutor:
             except Exception as _inject_e:
                 logger.warning(f"[AgentExecutor] TOCTOU 注入失败: {_inject_e}")
 
-        # 超过最大轮次，返回提示
-        yield Step(step_type="final", content="抱歉，工具调用次数过多，请简化请求。")
+        # 超过最大轮次（预算耗尽）→ 明确 partial 终态，不再普通 final
+        yield _make_terminal_step(
+            "partial", "max_tool_rounds",
+            "抱歉，工具调用次数过多，请简化请求。",
+        )
 
     async def execute_tool(
         self,
