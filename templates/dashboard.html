@@ -355,11 +355,8 @@
                 renderTemplateGrid(_cachedTemplates);
                 return;
             }
-            const token = localStorage.getItem('feclaw_jwt');
             try {
-                const resp = await fetch('/api/console/templates', {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
+                const resp = await fetch('/api/console/templates');
                 if (!resp.ok) throw new Error('模板列表请求失败');
                 const data = await resp.json();
                 _cachedTemplates = data.templates || [];
@@ -455,14 +452,11 @@
             submitBtn.textContent = '创建中...';
             errorEl.style.display = 'none';
 
-            const token = localStorage.getItem('feclaw_jwt');
-            if (!token) { errorEl.textContent = '请先登录'; errorEl.style.display = 'block'; submitBtn.disabled = false; submitBtn.textContent = '创建'; return; }
-
             try {
                 // Step 1: Create agent (带 template_id)
                 const createResp = await fetch('/api/console/agents', {
                     method: 'POST',
-                    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ name: name, template_id: _selectedTemplateId })
                 });
                 const createData = await createResp.json();
@@ -501,11 +495,10 @@
         }
 
         async function doInitializeAgent(agent, templateId) {
-            const token = localStorage.getItem('feclaw_jwt');
             const initBody = templateId ? JSON.stringify({ template_id: templateId }) : '{}';
             const initResp = await fetch(`/api/console/agents/${agent.id}/initialize`, {
                 method: 'POST',
-                headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json' },
                 body: initBody
             });
             const initData = await initResp.json();
@@ -530,13 +523,10 @@
         }
 
         async function loadDashboard() {
-            const token = localStorage.getItem('feclaw_jwt');
             const convEl = document.getElementById('stat-conversations');
             const convHintEl = document.getElementById('stat-conversations-hint');
             try {
-                const resp = await fetch('/api/console/status', {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
+                const resp = await fetch('/api/console/status');
                 if (!resp.ok) throw new Error('HTTP ' + resp.status);
                 const data = await resp.json();
                 // Q5：模板只保留「总对话」卡片；tokens/agents/storage 卡片已移除，
@@ -554,45 +544,32 @@
         }
         loadDashboard();
 
-        // 从 JWT 加载用户名
-        (function() {
-            var token = localStorage.getItem("feclaw_jwt");
-            if (token) {
-                try {
-                    var payload = JSON.parse(atob(token.split(".")[1]));
-                    var name = payload.username || payload.name || payload.sub || "用户";
-                    var el = document.getElementById("welcome-username");
-                    if (el) el.textContent = name;
-                    var avatar = document.getElementById("avatar-initials");
-                    if (avatar) avatar.textContent = name.charAt(0).toUpperCase();
-                } catch(e) {}
+        // 用户名/头像首字母：唯一来源是服务端会话（GET /api/oauth/me，cookie 自动携带）。
+        // 不再解 localStorage 里的 JWT —— T18a 起前端不持有令牌，解码只会永远拿到 null
+        // 而把占位符「用户」当成真实值。探测失败就保持占位符，不显示猜测值。
+        async function loadSessionUser() {
+            if (typeof Auth === 'undefined' || typeof Auth.checkSession !== 'function') return;
+            try {
+                const session = await Auth.checkSession();
+                const payload = session && session.loggedIn ? session.user : null;
+                const u = payload && payload.user ? payload.user : null;
+                const name = u && (u.username || u.display_name);
+                if (!name) return;
+                const el = document.getElementById('welcome-username');
+                if (el) el.textContent = name;
+                const avatar = document.getElementById('avatar-initials');
+                if (avatar) avatar.textContent = name.charAt(0).toUpperCase();
+            } catch (e) {
+                console.error('会话探测失败:', e);
             }
-        })();
-
-
-        // 从 JWT 加载用户名
-        (function() {
-            var token = localStorage.getItem("feclaw_jwt");
-            if (token) {
-                try {
-                    var payload = JSON.parse(atob(token.split(".")[1]));
-                    var name = payload.username || payload.name || payload.sub || "用户";
-                    var el = document.getElementById("welcome-username");
-                    if (el) el.textContent = name;
-                    var avatar = document.getElementById("avatar-initials");
-                    if (avatar) avatar.textContent = name.charAt(0).toUpperCase();
-                } catch(e) {}
-            }
-        })();
+        }
+        loadSessionUser();
 
 
         async function loadAgents() {
-            const token = localStorage.getItem('feclaw_jwt');
             const container = document.getElementById('agent-cards');
             try {
-                const resp = await fetch('/api/console/agents', {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
+                const resp = await fetch('/api/console/agents');
                 const data = await resp.json();
                 const agents = data.agents || [];
                 // Remove loading text, keep create-new card

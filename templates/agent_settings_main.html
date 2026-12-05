@@ -439,7 +439,6 @@
     </div>
 
     <script>
-        let jwt = localStorage.getItem('feclaw_jwt');
         let agentHash = null;
         let wechatPollTimer = null;
         let wechatDialogOpen = false;
@@ -449,19 +448,10 @@
         const host = window.location.host;
         agentHash = Auth.parseAgentHash(host);
         document.getElementById('agentHash').textContent = 'Agent: ' + agentHash;
-        // 显示登录方式
-        if (jwt) {
-            try {
-                var payload = JSON.parse(atob(jwt.split('.')[1]));
-                var authMethod = payload.auth_method || '未知';
-                var label = {'platform': 'Platform', 'totp': 'TOTP', 'local': '本地账号'}[authMethod] || authMethod;
-                document.getElementById('authMethodLabel').textContent = '当前登录: ' + label;
-            } catch(e) {}
-        }
-
-        if (!jwt) {
-            window.location.href = '/login';
-        }
+        // S1：登录判据只有服务端 cookie 会话（页头 <head> 里 checkAuthBeforeRender 已探测，
+        // 401 统一由 Auth.fetch 处理）。本地不再持有 JWT ⇒ 也不能再解码 auth_method；
+        // 显示「当前登录方式」需要服务端返回（/api/oauth/me 暂无该字段，留给 S3），
+        // 这里宁可留空也不显示一个由死键推导出来的假值。
 
         // ===== Section switching =====
         function switchSection(name) {
@@ -537,7 +527,9 @@
         async function loadConfig() {
             try {
                 const res = await Auth.fetch('/api/settings');
-                if (!res.ok) { if (res.status === 401) logout(); return; }
+                // 401 由 Auth.fetch 统一处理（清本地状态 + 跳登录并抛错），
+                // 这里不再自己写第二套 401 分支；其它错误走下面的 catch 显示原因。
+                if (!res.ok) throw new Error('HTTP ' + res.status);
                 const data = await res.json();
                 document.getElementById('heartbeat_interval').value = data.global['heartbeat.interval'] || 900;
                 document.getElementById('session_auto_load').checked = data.global['session.auto_load'] !== false;
@@ -773,10 +765,10 @@
             const btn = document.getElementById('genShareBtn');
             btn.disabled = true; btn.textContent = '生成中...';
             try {
-                const fetcher = window._originalFetch || fetch;
-                const res = await fetcher('/api/totp/generate', {
+                // 只靠 cookie 会话（Auth.fetch 负责同源凭据 + 401）；不再手拼 Bearer
+                const res = await fetch('/api/totp/generate', {
                     method: 'POST',
-                    headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ agent_hash: agentHash, code: '' })
                 });
                 const data = await res.json();
@@ -853,34 +845,16 @@
 
         // ===== Logout =====
         function logout() {
-            var authMethod = 'local';
-            try {
-                var payload = JSON.parse(atob(jwt.split('.')[1]));
-                authMethod = payload.auth_method || 'local';
-            } catch(e) {}
-
+            // S1：登录方式（platform / totp / local）来自服务端 JWT payload，
+            // 浏览器已不持有 JWT（T18a 后只在 HttpOnly cookie 里）⇒ 前端无法可靠解码。
+            // 这里退回**确定的**「退出」行为；按登录方式定制文案需要服务端字段（留给 S3）。
             // 统一使用自定义弹窗
             var msgEl = document.getElementById('logoutDialogMsg');
             var extraEl = document.getElementById('logoutDialogExtra');
-
-            if (authMethod === 'totp') {
-                msgEl.textContent = '退出后需要用新的 TOTP 权限码才能再次登录。确定退出吗？';
-                extraEl.style.display = '';
-                document.getElementById('logoutPlatformBtn').style.display = 'none';
-                document.getElementById('logoutFeclawBtn').textContent = '退出';
-            } else if (authMethod === 'platform') {
-                msgEl.textContent = '此操作会退出 FeClaw。请选择：';
-                extraEl.style.display = '';
-                // Platform 用户：显示「同时退出 Platform」和「仅退出 FeClaw」
-                document.getElementById('logoutPlatformBtn').style.display = '';
-                document.getElementById('logoutFeclawBtn').textContent = '仅退出 FeClaw';
-            } else {
-                msgEl.textContent = '此操作会退出整个 FeClaw 平台。确定退出吗？';
-                extraEl.style.display = '';
-                // 本地用户只显示「退出」
-                document.getElementById('logoutPlatformBtn').style.display = 'none';
-                document.getElementById('logoutFeclawBtn').textContent = '退出';
-            }
+            msgEl.textContent = '此操作会退出整个 FeClaw 平台。确定退出吗？';
+            extraEl.style.display = '';
+            document.getElementById('logoutPlatformBtn').style.display = 'none';
+            document.getElementById('logoutFeclawBtn').textContent = '退出';
             document.getElementById('logoutDialog').style.display = 'flex';
         }
 

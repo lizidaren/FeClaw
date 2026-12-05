@@ -410,9 +410,8 @@
         // 顶层脚本抛错会让整块 <script> 中止执行 —— 立刻把砖换成可读提示
         window.addEventListener('error', function () { __showListFallback('页面脚本执行出错，请刷新重试'); });
 
-        let jwt = localStorage.getItem('feclaw_jwt');
         let currentPath = '';
-        let dirtyFile = false;        // 编辑器内容是否已修改
+        let dirtyFile = false;        // 编辑器内容是否已修改（只在「相对服务端已保存版本」有意义）
         let lsTimer = null;             // localStorage 自动保存定时器
         const LS_PREFIX = 'fclw_';      // localStorage key 前缀
         let editingFile = null;
@@ -453,25 +452,17 @@
         const agentHash = hashFromHost || (pathMatch ? pathMatch[1] : null);
         document.getElementById('agentHash').textContent = 'Agent: ' + agentHash;
 
-        if (!jwt) {
-            window.location.href = '/login';
-        } else {
-            // 检测存储后端（COS / 本地）并相应初始化
-            initBackend();
-        }
+        // 登录判据只有一个：服务端 cookie 会话（上面 checkAuthBeforeRender 已探测，
+        // 401 由 Auth.fetch 统一处理）。不再读 localStorage.feclaw_jwt ——
+        // T18a 起该键没有写入方，拿它做门禁会把 cookie-only 用户误踢回 /login。
+        // 检测存储后端（COS / 本地）并相应初始化
+        initBackend();
 
         // --- 存储后端初始化 ---
 
         async function initBackend() {
             try {
-                const res = await fetch('/api/file/sts-credential', {
-                    headers: { 'Authorization': 'Bearer ' + jwt }
-                });
-
-                if (res.status === 401) {
-                    logout();
-                    return;
-                }
+                const res = await fetch('/api/file/sts-credential');
 
                 let data = null;
                 try { data = await res.json(); } catch (e) { /* 可能无 body */ }
@@ -565,7 +556,6 @@
             if (typeof Auth !== 'undefined') {
                 Auth.clearAuth().then(function() { window.location.href = '/login'; });
             } else {
-                localStorage.removeItem('feclaw_jwt');
                 window.location.href = '/login';
             }
         }
@@ -578,7 +568,6 @@
             try {
                 const hashParam = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
                 const res = await fetch('/api/files?path=' + encodeURIComponent(path) + hashParam, {
-                    headers: { 'Authorization': 'Bearer ' + jwt },
                     signal: controller.signal
                 });
                 clearTimeout(timeoutId);
@@ -592,9 +581,7 @@
         }
 
         async function fetchVFSFile(path) {
-            const res = await fetch('/api/file?path=' + encodeURIComponent(path), {
-                headers: { 'Authorization': 'Bearer ' + jwt }
-            });
+            const res = await fetch('/api/file?path=' + encodeURIComponent(path));
             if (!res.ok) throw new Error('HTTP ' + res.status);
             return await res.json();
         }
@@ -604,7 +591,6 @@
             const res = await fetch('/api/file?path=' + encodeURIComponent(path) + hp, {
                 method: 'PUT',
                 headers: {
-                    'Authorization': 'Bearer ' + jwt,
                     'Content-Type': 'application/json'
                 },
                 body: JSON.stringify({ content })
@@ -633,7 +619,7 @@
             // COS 模式
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ path: path, operation: 'download' })
             });
             if (!res.ok) throw new Error('获取签名 URL 失败');
@@ -649,7 +635,7 @@
             }
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ path: path, operation: 'download', expires: expires || 300 })
             });
             if (!res.ok) throw new Error('获取下载链接失败');
@@ -663,7 +649,7 @@
             if (STORAGE_BACKEND === 'local') {
                 const res = await fetch('/api/file?path=' + encodeURIComponent(path) + hp, {
                     method: 'PUT',
-                    headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ content })
                 });
                 if (!res.ok) {
@@ -676,7 +662,7 @@
             // COS 模式：原有签名 URL PUT 流程
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ path: path, operation: 'upload' })
             });
             if (!res.ok) throw new Error('获取签名 URL 失败');
@@ -698,7 +684,6 @@
                 const uploadHashP = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
                 const res = await fetch('/api/file/upload?path=' + encodeURIComponent(path) + uploadHashP, {
                     method: 'POST',
-                    headers: { 'Authorization': 'Bearer ' + jwt },
                     body: form
                 });
                 if (!res.ok) {
@@ -711,7 +696,7 @@
             // COS 模式：原有签名 URL PUT
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ path: path, operation: 'upload' })
             });
             if (!res.ok) throw new Error('获取签名 URL 失败');
@@ -729,8 +714,7 @@
             // 删除文件
             if (STORAGE_BACKEND === 'local') {
                 const res = await fetch('/api/file?path=' + encodeURIComponent(path), {
-                    method: 'DELETE',
-                    headers: { 'Authorization': 'Bearer ' + jwt }
+                    method: 'DELETE'
                 });
                 if (!res.ok) {
                     let err = 'HTTP ' + res.status;

@@ -980,7 +980,6 @@
         const AGENT_HASH = '{{ agent_hash }}';
 
         // 状态
-        let jwt = null;
         let currentSessionId = null;
         let isStreaming = false;
         let selectedImageBase64 = null;  // 选中的图片 base64 数据
@@ -1034,11 +1033,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
                 this.setStatus('connecting');
 
-                // 刷新 JWT（可能已过期/更换）
-                const token = (typeof Auth !== 'undefined' && Auth.getToken) ? Auth.getToken() : localStorage.getItem('feclaw_jwt');
-                if (token) jwt = token;
-
-                const url = WS_URL + '?token=' + encodeURIComponent(jwt) + '&agent_hash=' + encodeURIComponent(AGENT_HASH);
+                // 会话凭据只在服务端 HttpOnly cookie 里：浏览器 WS 握手会自动携带，
+                // 服务端对带 Origin 的握手忽略 ?token=（见 routers/feclaw_chat._ws_extract_token）。
+                // 唯一合法的显式令牌来源是 Auth.setMobileToken（非浏览器/移动端调试），
+                // 不再读 localStorage.feclaw_jwt —— 该键自 T18a 起已无写入方。
+                const mobileToken = (typeof Auth !== 'undefined' && Auth.getMobileToken) ? Auth.getMobileToken() : null;
+                const wsParams = new URLSearchParams({ agent_hash: AGENT_HASH });
+                if (mobileToken) wsParams.set('token', mobileToken);
+                const url = WS_URL + '?' + wsParams.toString();
                 const self = this;
                 const ws = new WebSocket(url);
 
@@ -1153,17 +1155,12 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // 初始化
         document.addEventListener('DOMContentLoaded', async () => {
-            // 先执行完整 auth 检查（含子域名 SSO sync + token 过期验证）
-            if (typeof Auth !== 'undefined') {
+            // 唯一的登录判据：服务端 cookie 会话（401 统一由 Auth.checkAuthBeforeRender
+            // / Auth.fetch 处理）。不再用 localStorage.feclaw_jwt 做门禁 ——
+            // T18a 起该键没有写入方，cookie-only 用户会被误踢回 /login。
+            if (typeof Auth !== 'undefined' && typeof Auth.checkAuthBeforeRender === 'function') {
                 const authOk = await Auth.checkAuthBeforeRender();
                 if (!authOk) return;  // checkAuthBeforeRender 已处理跳转
-                jwt = Auth.getToken();
-            } else {
-                jwt = localStorage.getItem('feclaw_jwt');
-            }
-            if (!jwt) {
-                window.location.href = '/login';
-                return;
             }
 
             // 建立持久 WebSocket 连接
@@ -1216,7 +1213,6 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             try {
                 const resp = await fetch('/api/file/upload?path=' + encodeURIComponent(path), {
                     method: 'POST',
-                    headers: { 'Authorization': `Bearer ${jwt}` },
                     body: formData
                 });
                 if (!resp.ok) {
@@ -1249,15 +1245,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         // 加载会话列表
         async function loadSessions() {
             try {
-                const response = await fetch('/api/chat/sessions?agent_hash=' + encodeURIComponent(AGENT_HASH), {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
-                
+                const response = await fetch('/api/chat/sessions?agent_hash=' + encodeURIComponent(AGENT_HASH));
+
                 if (!response.ok) {
-                    if (response.status === 401) {
-                        localStorage.removeItem('feclaw_jwt');
-                        window.location.href = '/login';
-                    }
                     return;
                 }
                 
@@ -1299,9 +1289,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         // 加载会话
         async function loadSession(sessionId) {
             try {
-                const response = await fetch(`/api/chat/sessions/${sessionId}`, {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                const response = await fetch(`/api/chat/sessions/${sessionId}`);
                 
                 if (!response.ok) return;
                 
@@ -1748,7 +1736,6 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 const response = await fetch('/api/chat/stream', {
                     method: 'POST',
                     headers: {
-                        'Authorization': `Bearer ${jwt}`,
                         'Content-Type': 'application/json',
                         'Accept': 'text/event-stream'
                     },
@@ -2222,8 +2209,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             
             try {
                 await fetch(`/api/chat/sessions/${sessionId}`, {
-                    method: 'DELETE',
-                    headers: { 'Authorization': `Bearer ${jwt}` }
+                    method: 'DELETE'
                 });
                 
                 loadSessions();
