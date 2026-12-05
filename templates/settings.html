@@ -86,22 +86,6 @@
                             </div>
                         </div>
 
-                        <!-- Platform 登录提示 -->
-                        <div class="glass-card" id="platform-hint" style="display:none;">
-                            <div class="card-header">
-                                <h4 class="card-title">Platform 账号</h4>
-                            </div>
-                            <div class="card-body">
-                                <p class="text-secondary mb-md">
-                                    您当前正在使用 Platform 登录。如果您希望彻底退出，请
-                                    <a href="https://platform.firstentrance.lizidaren.cn/api/auth/logout-page"
-                                       target="_blank" style="color:var(--accent-red,#ff6b6b);text-decoration:none;">
-                                        退出 Platform 账号
-                                    </a>
-                                </p>
-                            </div>
-                        </div>
-
                         <!-- 退出登录 -->
                         <div class="glass-card">
                             <div class="card-header">
@@ -150,12 +134,11 @@
             msgEl.style.color = 'var(--text-secondary)';
 
             try {
-                var token = localStorage.getItem('feclaw_jwt');
+                // S8：会话只在 HttpOnly cookie 里（同源 fetch 自动携带），不手拼 Bearer
                 var resp = await fetch('/api/user/change-password', {
                     method: 'POST',
                     headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': 'Bearer ' + token
+                        'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({
                         current_password: currentPw,
@@ -184,18 +167,10 @@
             }
         });
 
-        // 检查是否为 Platform 登录
-        (function() {
-            var token = localStorage.getItem('feclaw_jwt');
-            if (token) {
-                try {
-                    var payload = JSON.parse(atob(token.split('.')[1]));
-                    if (payload.auth_method === 'platform') {
-                        document.getElementById('platform-hint').style.display = '';
-                    }
-                } catch(e) {}
-            }
-        })();
+        // S8：原「检查是否为 Platform 登录」块读 localStorage.feclaw_jwt 并解码 payload。
+        // 该键自 T18a 起无写入方（会话只在 HttpOnly cookie 里，JS 读不到），
+        // 所以 platform-hint 卡片恒不显示 —— 判据与其专属 UI 一并删除。
+        // 按登录方式定制提示需要服务端下发 auth_method（见 §5.1 /api/ui/session）。
 
         // 退出登录（统一走 Auth.clearAuth：服务端吊销 + 带 domain 清 cookie + 清 localStorage）
         document.getElementById('logout-btn').addEventListener('click', function() {

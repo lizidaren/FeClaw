@@ -887,11 +887,9 @@
 
         // ========== Agent info loading ==========
         async function loadAgentInfo() {
-            const token = localStorage.getItem('feclaw_jwt');
+            // S8：会话只在 HttpOnly cookie 里（同源 fetch 自动携带），不手拼 Bearer
             try {
-                const resp = await fetch(`/api/agent/info?agent_hash=${AGENT_HASH}`, {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
+                const resp = await fetch(`/api/agent/info?agent_hash=${AGENT_HASH}`);
                 if (resp.ok) {
                     const data = await resp.json();
                     document.getElementById('agentName').textContent = data.name || '未命名';
@@ -904,11 +902,8 @@
 
         // ========== Config loading ==========
         async function loadConfig() {
-            const token = localStorage.getItem('feclaw_jwt');
             try {
-                const resp = await fetch(`/api/agent/${AGENT_HASH}/config`, {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
+                const resp = await fetch(`/api/agent/${AGENT_HASH}/config`);
                 if (resp.ok) {
                     const data = await resp.json();
                     console.log('[DEBUG] loadConfig response:', data.status, 'soul=', (data.soul || '').length);
@@ -1106,8 +1101,6 @@
 
         // ========== SSE streaming ==========
         async function streamChat(aiBubble) {
-            const token = localStorage.getItem('feclaw_jwt');
-
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 60000);
 
@@ -1115,7 +1108,6 @@
             const resp = await fetch(`/api/agent/${AGENT_HASH}/chat`, {
                 method: 'POST',
                 headers: {
-                    'Authorization': `Bearer ${token}`,
                     'Content-Type': 'application/json'
                 },
                 body: JSON.stringify({
@@ -1296,8 +1288,7 @@
 
         async function executeWebSearch(args) {
             const query = args.query;
-            const token = localStorage.getItem('feclaw_jwt');
-            
+
             // Show searching indicator immediately
             const container = document.getElementById('chatMessages');
             const searchBubble = document.createElement('div');
@@ -1308,7 +1299,7 @@
             
             try {
                 const resp = await fetch(`/api/agent/${AGENT_HASH}/search?q=${encodeURIComponent(query)}`, {
-                    headers: { 'Authorization': `Bearer ${token}` }
+                    credentials: 'same-origin'
                 });
                 const data = await resp.json().catch(() => ({}));
                 // S5：后端现在把「失败 / 空结果 / 成功」分成三态返回。
@@ -1675,13 +1666,10 @@
             saveBtn.textContent = '初始化中...';
             statusEl.style.display = 'none';
 
-            const token = localStorage.getItem('feclaw_jwt');
-
             try {
                 const resp = await fetch(`/api/agent/${AGENT_HASH}/configure`, {
                     method: 'POST',
                     headers: {
-                        'Authorization': `Bearer ${token}`,
                         'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({ soul, identity, user })

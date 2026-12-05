@@ -974,11 +974,6 @@
     </div>
 
     <script>
-        // ─── JWT ───
-        function getJwt() {
-            return localStorage.getItem('feclaw_jwt') || '';
-        }
-
         // ─── Tab 切换 ───
         document.querySelectorAll('.tab-btn').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -993,8 +988,10 @@
 
         // ─── 通用 fetch ───
         async function api(url, opts = {}) {
+            // S8：管理员会话只在 HttpOnly cookie 里（同源 fetch 自动携带），
+            // 不再手拼 Authorization（localStorage.feclaw_jwt 自 T18a 起无写入方）。
             const headers = Object.assign(
-                { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + getJwt() },
+                { 'Content-Type': 'application/json' },
                 opts.headers || {}
             );
             const resp = await fetch(url, Object.assign({ headers }, opts));

@@ -9,8 +9,9 @@
 3. S0：``scripts/check_frontend_contract.py`` 的扫描逻辑本身有正/反例测试，
    并断言「已清理的页面」不再出现在残留清单里（脚本不是空跑）。
 
-刻意**不**断言「全仓库清零」：S1 只负责登录门禁页，``agent_configure`` /
-``settings`` / ``admin_settings`` / ``routers/dashboard.py`` 的残留留给 S3/S6/S8。
+S8 之后 A 类（localStorage JWT 门禁）与 B 类（手拼 Bearer）已全仓库清零；
+C 类（未加载安全渲染边界的裸插值）仍有已知残留，因此脚本的 ``--strict``
+此时仍应报失败（见 ``test_strict_mode_fails_while_leftovers_exist``）。
 """
 
 from __future__ import annotations
@@ -195,10 +196,12 @@ class TestS0FrontendContractScript:
         assert "routers/agent_config_ui.py" not in files_a
         assert "routers/agent_config_ui.py" not in files_b
 
-        # 已知残留仍在 ⇒ 脚本确实读到了文件，而不是空跑
-        assert "templates/settings.html" in files_a
-        assert "templates/agent_configure.html" in files_a
-        assert "routers/dashboard.py" in files_a
+        # S8：A/B 两类已全仓库清零（死键判据 + 依赖它的手拼 Bearer 全部删除）
+        assert findings["A"] == [], findings["A"]
+        assert findings["B"] == [], findings["B"]
+        # C 类仍有已知残留 ⇒ 脚本确实读到了文件，而不是空跑
+        assert findings["C"], "C 类残留为空 ⇒ 脚本可能空跑"
+        assert any(item["file"].endswith(".html") for item in findings["C"])
         # 清单里每条都带可定位信息
         for key in ("A", "B", "C"):
             for item in findings[key]:
@@ -211,6 +214,6 @@ class TestS0FrontendContractScript:
             [sys.executable, script, "--strict"],
             capture_output=True, text=True, encoding="utf-8", cwd=ROOT,
         )
-        # 当前仍有已知残留（S3/S6/S8 才清零）⇒ --strict 必须报失败
+        # C 类仍有已知残留（渲染边界是后续阶段的事）⇒ --strict 必须报失败
         assert proc.returncode == 1
         assert "合计: A=" in proc.stdout
