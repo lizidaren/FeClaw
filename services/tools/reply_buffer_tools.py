@@ -19,6 +19,7 @@ Agent V2: 缓冲-刷新模式发送消息。
 - reply_buffer_edit(old_string, new_string)            修改缓冲区内已有内容
 """
 import json
+import hashlib
 import logging
 import contextvars
 from datetime import datetime
@@ -360,6 +361,46 @@ async def _push_direct_response(
 
 # ============== 回链触发（flush 到群后异步分发到其他 IM Agent） ==============
 
+def _prepare_durable_notification(interrupt, *, dedup_key: str) -> bool:
+    """**先写持久化通知，再唤醒本进程**（R8b）。
+
+    返回 True 表示调用方可以 ``dispatch``（已记录 / flag 关闭 / 记录失败时退化）；
+    返回 False 表示同一去重键的通知已存在 —— 重复通知，调用方**不得**再次投递。
+
+    去重键由来源派生（群 id + 内容摘要 + 目标 agent），因此同一条群消息的重复回链
+    （flush 重试、进程重启后重放）只会唤醒一次。记录只存最小 metadata，不落正文。
+    """
+    try:
+        from services.interrupt_controller import (
+            DurableInterruptLog,
+            durable_irq_enabled,
+        )
+    except Exception:  # pragma: no cover - 模块不可用时保持旧路径
+        return True
+    if not durable_irq_enabled():
+        return True
+    payload = getattr(interrupt, "payload", None) or {}
+    try:
+        log = DurableInterruptLog()
+        result = log.record_pending(
+            irq_type=interrupt.irq_type,
+            agent_hash=interrupt.agent_hash,
+            run_id=payload.get("run_id"),
+            dedup_key=dedup_key,
+            payload=payload,
+            source="reply_buffer",
+        )
+    except Exception as exc:  # noqa: BLE001 - 记录失败不丢回链（退化进程内）
+        logger.warning(f"[BufferFlush] durable 通知写入失败，退化进程内投递: {exc}")
+        return True
+    if not result.created:
+        logger.info(
+            f"[BufferFlush] 重复通知已抑制 key={dedup_key} status={result.status}")
+        return False
+    interrupt.record_id = result.record_id
+    return True
+
+
 def _trigger_re_dispatch(agent_hash: str, group_id: str, content: str) -> None:
     """flush 成功后异步触发群内其他 IM Agent 的回链（不阻塞 flush 返回）。"""
     import asyncio
@@ -423,8 +464,12 @@ async def _do_re_dispatch(agent_hash: str, group_id: str, content: str) -> None:
             im_hashes_sorted = sorted(im_hashes)
             # 广播给所有其他 IM Agent（TOCTOU 注入 + 原子 flush 保证时序）
             ic = InterruptController.instance()
+            # R8b：同一 (群, 内容, 目标 Agent) 的回链通知先落 durable 记录；重复通知
+            # （flush 重试 / 重启重放）不再唤醒进程。
+            content_digest = hashlib.sha256(
+                (content or "").encode("utf-8")).hexdigest()[:16]
             for target in im_hashes_sorted:
-                ic.dispatch(Interrupt(
+                interrupt = Interrupt(
                     irq_type=InterruptType.MESSAGE,
                     agent_hash=target,
                     priority=Priority.HIGH,
@@ -435,7 +480,13 @@ async def _do_re_dispatch(agent_hash: str, group_id: str, content: str) -> None:
                         "trigger_content": content[:500],
                         "trigger_sender": _sender_name,
                     },
-                ))
+                )
+                if not _prepare_durable_notification(
+                    interrupt,
+                    dedup_key=f"redispatch:{group_id}:{content_digest}:{target}",
+                ):
+                    continue
+                ic.dispatch(interrupt)
             logger.info(
                 f"[BufferFlush] 回链广播 agent={agent_hash} → {im_hashes_sorted}"
             )

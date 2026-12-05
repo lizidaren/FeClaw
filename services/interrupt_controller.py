@@ -55,6 +55,9 @@ _META_ALLOWED_KEYS = (
 
 #: dispatch 的“重复通知”哨兵（与 None=未启用/记录失败 区分）。
 _DUPLICATE_NOTIFICATION = object()
+#: 通知在上游（如 reply_buffer 的「先写持久化通知，再唤醒」）已经落库，
+#: dispatch 只需投递并标记 delivered，不重复写记录。
+_EXTERNAL_RECORD = object()
 
 
 def durable_irq_enabled(environ: Optional[Dict[str, str]] = None) -> bool:
@@ -540,6 +543,9 @@ class InterruptController:
         ``approval_records.run_id`` 只读补齐 run 维度；旧路径没有 run 时退化为
         ``(approval_id, outcome)`` 的派生键，仍然去重。
         """
+        # 上游已持久化（``interrupt.record_id`` 已设置）：不重复写记录，只投递。
+        if getattr(interrupt, "record_id", None):
+            return _EXTERNAL_RECORD
         log = self._get_durable_log()
         if log is None:
             return None
@@ -576,14 +582,24 @@ class InterruptController:
             )
             return None
 
-    def _post_deliver(self, record) -> None:
+    def _post_deliver(self, record, interrupt: Optional[Interrupt] = None) -> None:
         if record is None or record is _DUPLICATE_NOTIFICATION:
+            return
+        record_id = getattr(record, "record_id", None)
+        if record is _EXTERNAL_RECORD:
+            # 上游（reply_buffer 等）已写持久化通知：record_id 在 interrupt 上。
+            record_id = getattr(interrupt, "record_id", None)
+        if not record_id:
             return
         log = self._durable_log
         if log is None:
-            return
+            try:
+                log = DurableInterruptLog()
+                self._durable_log = log
+            except Exception:  # pragma: no cover - 记录层不可用
+                return
         try:
-            log.mark_delivered(getattr(record, "record_id", None))
+            log.mark_delivered(record_id)
         except Exception as exc:  # noqa: BLE001 - 状态回写失败不影响已投递事实
             logger.warning(f"[Interrupt] mark_delivered 失败: {exc}")
 
@@ -621,7 +637,7 @@ class InterruptController:
                 f"[Interrupt] 入队 agent={interrupt.agent_hash} "
                 f"type={interrupt.irq_type} queue_len={len(ws.interrupt_queue)}"
             )
-            self._post_deliver(record)
+            self._post_deliver(record, interrupt)
         else:
             ws = self._ws_manager.get_or_create(
                 interrupt.agent_hash,
@@ -636,7 +652,7 @@ class InterruptController:
             )
             # 自动启动工作循环（关键：否则 WorkSession 永远不处理中断）
             asyncio.create_task(self._work_loop(ws))
-            self._post_deliver(record)
+            self._post_deliver(record, interrupt)
             # 触发 hook（扩展用）
             for hook in self._on_dispatch_hooks:
                 try:

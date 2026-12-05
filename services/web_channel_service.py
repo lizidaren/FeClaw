@@ -8,6 +8,7 @@ Web 渠道服务 - ChatService 的 Web 适配层
 - 不重复实现聊天逻辑，调用统一的 ChatService
 """
 import asyncio
+import hashlib
 import json
 import base64
 import time
@@ -95,6 +96,49 @@ def subscribe_run_events(run_id: str):
 
         return _unavailable()
     return supervisor.subscribe(run_id)
+
+
+# ── R8b：IM 分支的 durable 接受（显式 flag，缺省关闭）───────────────────────
+#
+# 规格 R8 第 1 条：「dispatch 前先 durable accept，IRQ 来源和去重键持久化」。
+# IM 渠道当前的 `use_message_store=False` 分支只写会话消息 + 投递进程内 IRQ，
+# 没有 run 记录，客户端重试也无从幂等。这里把 **IM 入口**接到
+# ``ExecutionStore.accept_run``：
+#   * 只在显式 flag + 调用方给出稳定 ``client_request_id`` 时启用；缺省关闭时
+#     逐字走旧路径（不建 run、不改变 SSR/IRQ 行为）。
+#   * 接受在 ``add_message`` / IRQ dispatch **之前**（先 durable 再副作用）。
+#   * 同 ``client_request_id`` 同 payload ⇒ 命中已有 run（``created=False``）：
+#     不重复写用户消息、不重复投递 IRQ（幂等）；同 ID 异 payload ⇒ 流内 error+DONE。
+#   * 启用前必须由 R9 提供 run 的 claim/finish（WorkLoop 或 Runner）；否则 run 会停在
+#     queued —— 这是刻意不做的边界，本模块不伪造执行者。
+IM_DURABLE_ACCEPT_ENV = "FECLAW_IM_DURABLE_ACCEPT"
+
+
+def im_durable_accept_enabled(environ: Optional[Dict[str, str]] = None) -> bool:
+    """IM durable 接受是否启用（**缺省 False**）。环境变量同名优先于 settings。"""
+    import os
+
+    env = os.environ if environ is None else environ
+    raw = (env.get(IM_DURABLE_ACCEPT_ENV) or "").strip().lower()
+    if raw in ("1", "true", "on", "yes", "enable", "enabled"):
+        return True
+    if raw in ("0", "false", "off", "no", "disable", "disabled"):
+        return False
+    try:
+        return bool(getattr(settings, "FECLAW_IM_DURABLE_ACCEPT", False))
+    except Exception:  # pragma: no cover - config 不可用时保守关闭
+        return False
+
+
+def _ledger_session_factory():
+    """按 §A.7 取**模块级 SessionLocal 的当前绑定**（不复用请求 session）。"""
+    from models import database as _database
+
+    return _database.SessionLocal()
+
+
+class ImAcceptConflict(RuntimeError):
+    """IM durable 接受命中「同 client_request_id、不同 payload」。"""
 
 
 class AgentNotSpecifiedError(ValueError):
@@ -597,6 +641,28 @@ class WebChannelService:
         # ── IM Agent 路由：直接走 IRQ → WorkLoop（异步处理）──
         # IM Agent 收到消息后应自主决策（不再一问一答），所以 web/mobile 私聊也走 IRQ。
         if self._is_im_agent():
+            # R8b：先把「一次用户意图」durable 接受（存在 run 才 dispatch）；缺省
+            # 关闭（无 client_request_id / flag 关闭）⇒ 旧路径逐字不变。
+            try:
+                _im_run = self._im_durable_accept(
+                    channel=effective_channel,
+                    session_id=session.session_id,
+                    client_request_id=(accepted or {}).get("client_request_id"),
+                    user_input=user_input,
+                    image_url=image_url,
+                    file_path=file_path,
+                )
+            except ImAcceptConflict:
+                yield self._im_conflict_sse(session)
+                return
+            if _im_run is not None and not _im_run["created"]:
+                # 幂等命中：不重复写用户消息、不重复投递 IRQ。
+                yield self._build_queued_sse(
+                    actual_user_input, session, effective_channel,
+                    run_id=_im_run["run_id"], deduplicated=True,
+                    client_request_id=_im_run["client_request_id"],
+                )
+                return
             self.add_message(
                 session,
                 "user",
@@ -607,7 +673,11 @@ class WebChannelService:
                 # 投影由 WorkLoop/IM 渠道自己的契约负责，R8 再迁移）。
                 use_message_store=False,
             )
-            yield self._build_queued_sse(actual_user_input, session, effective_channel)
+            yield self._build_queued_sse(
+                actual_user_input, session, effective_channel,
+                run_id=(_im_run or {}).get("run_id"),
+                client_request_id=(_im_run or {}).get("client_request_id"),
+            )
             return
 
         # R5b：附件在**写用户消息之前**构建（新路径要把它作为用户消息的必要投影字段，
@@ -1084,38 +1154,17 @@ class WebChannelService:
         ).first()
         return bool(agent and getattr(agent, "agent_mode", "classic") == "im")
 
-    def _build_queued_sse(self, user_input: str, session, channel: str) -> str:
+    def _build_queued_sse(self, user_input: str, session, channel: str, *,
+                          run_id: Optional[str] = None,
+                          deduplicated: bool = False,
+                          client_request_id: Optional[str] = None) -> str:
         """构造 IM Agent 占位 SSE 事件并投递 IRQ。
 
         - 前端 SSE 流立刻以 queued 事件结束
         - WorkLoop 异步处理 IRQ，处理完后通过 WebSocket push 回前端
+        - R8b：``deduplicated=True`` 表示同 client_request_id 的重复请求命中已有
+          run —— **不再写用户消息、不再投递 IRQ**，只把 run_id 告诉客户端。
         """
-        from services.interrupt_controller import (
-            InterruptController,
-            Interrupt,
-            InterruptType,
-            Priority,
-        )
-
-        ic = InterruptController.instance()
-        ic.dispatch(Interrupt(
-            irq_type=InterruptType.MESSAGE,
-            agent_hash=self.agent_hash,
-            priority=Priority.HIGH,
-            payload={
-                "channel": channel,
-                "user_id": self.user_id,
-                "agent_hash": self.agent_hash,
-                "session_id": session.session_id,
-                "msg_id": None,
-                "trigger_content": user_input[:1000],
-                "trigger_sender": "用户",
-            },
-        ))
-        logger.info(
-            f"[WebChannel] IM Agent IRQ 投递 agent={self.agent_hash} "
-            f"user={self.user_id} session={session.session_id}"
-        )
         payload = {
             "status": "queued",
             "agent_hash": self.agent_hash,
@@ -1123,7 +1172,125 @@ class WebChannelService:
             "session_id": session.session_id,
             "message": "IM Agent 收到消息，将在 WorkLoop 中异步处理。回复将通过 WebSocket 推送。",
         }
+        if run_id:
+            payload["run_id"] = run_id
+        if client_request_id:
+            payload["client_request_id"] = client_request_id
+        if deduplicated:
+            payload["deduplicated"] = True
+            return f"event: queued\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        from services.interrupt_controller import (
+            InterruptController,
+            Interrupt,
+            InterruptType,
+            Priority,
+        )
+
+        irq_payload = {
+            "channel": channel,
+            "user_id": self.user_id,
+            "agent_hash": self.agent_hash,
+            "session_id": session.session_id,
+            "msg_id": None,
+            "trigger_content": user_input[:1000],
+            "trigger_sender": "用户",
+        }
+        if run_id:
+            # R8b：durable 接受的 run 绑定到 IRQ 来源（供 Runner/WorkLoop claim 与
+            # interrupt_records 的 run 维度去重）；旧路径（无 run）不新增字段。
+            irq_payload["run_id"] = run_id
+        ic = InterruptController.instance()
+        ic.dispatch(Interrupt(
+            irq_type=InterruptType.MESSAGE,
+            agent_hash=self.agent_hash,
+            priority=Priority.HIGH,
+            payload=irq_payload,
+        ))
+        logger.info(
+            f"[WebChannel] IM Agent IRQ 投递 agent={self.agent_hash} "
+            f"user={self.user_id} session={session.session_id} run={run_id}"
+        )
         return f"event: queued\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def _im_durable_accept(self, *, channel: str, session_id: Optional[str],
+                           client_request_id: Optional[str], user_input: str,
+                           image_url: Optional[str] = None,
+                           file_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """IM 分支的 durable 接受（先落 run，再 add_message / dispatch）。
+
+        返回 ``{"run_id", "created", "state", "client_request_id"}``；未启用
+        （flag 关闭 / 没有 client_request_id）返回 ``None`` ⇒ 旧路径逐字不变。
+        同 ID 异 payload 抛 :class:`ImAcceptConflict`（由调用方在流内转成
+        error + 终止 DONE，绝不进模型/IRQ）。接受失败（库不可用）返回 None 并记
+        error：宁可退化旧路径也不丢用户消息（去重能力随之降级，见未验证项）。
+        """
+        if not client_request_id or not im_durable_accept_enabled():
+            return None
+        request_id = str(client_request_id).strip()
+        if not request_id:
+            return None
+        request_payload = {
+            "channel": channel,
+            "content": user_input,
+            "file": file_path,
+            "image_digest": (
+                hashlib.sha256(str(image_url).encode("utf-8")).hexdigest()
+                if image_url else None
+            ),
+        }
+        from services.execution_store import ExecutionStore, RequestConflict
+
+        try:
+            store = ExecutionStore(_ledger_session_factory)
+            accepted = store.accept_run(
+                user_id=self.user_id,
+                agent_hash=self.agent_hash,
+                channel=channel,
+                client_request_id=request_id,
+                request_payload=request_payload,
+                session_id=session_id,
+            )
+        except RequestConflict as exc:
+            raise ImAcceptConflict(
+                f"client_request_id={request_id} 已用于不同 payload") from exc
+        except Exception as exc:  # noqa: BLE001 - 接受失败不丢用户消息
+            logger.error(
+                "[WebChannel:IM] durable accept 失败，退化旧路径（不丢消息）: %s", exc,
+                exc_info=True,
+            )
+            return None
+        logger.info(
+            "[WebChannel:IM] durable accept agent=%s channel=%s run=%s created=%s",
+            self.agent_hash, channel, accepted.run_id, accepted.created,
+        )
+        return {
+            "run_id": accepted.run_id,
+            "created": bool(accepted.created),
+            "state": accepted.state,
+            "client_request_id": accepted.client_request_id,
+        }
+
+    def _im_conflict_sse(self, session) -> str:
+        """同 client_request_id 异 payload：流内 error + 恰好一个终止 DONE。"""
+        payload = {
+            "code": "REQUEST_CONFLICT",
+            "message": "client_request_id 已用于不同内容的请求，本次未执行。",
+            "error_code": "client_request_id_conflict",
+            "retryable": False,
+        }
+        done = {
+            "session_id": getattr(session, "session_id", None),
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+            "outcome": "failed",
+            "error_code": "client_request_id_conflict",
+            "retryable": False,
+            "history_persisted": False,
+        }
+        return (
+            f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            f"event: done\ndata: {json.dumps(done, ensure_ascii=False)}\n\n"
+        )
 
     # ========== Gen 2 (IM Agent) Channel-Driven Stream ==========
 
@@ -1193,6 +1360,7 @@ class WebChannelService:
         image_url: Optional[str] = None,
         file_path: Optional[str] = None,
         file_name: Optional[str] = None,
+        client_request_id: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Gen 2 (IM Agent) Channel-Driven 流式聊天
@@ -1214,7 +1382,45 @@ class WebChannelService:
         # 1. 按 (agent_hash, channel) 取/建会话
         session = self.get_or_create_im_session(channel)
 
-        # 2. 图片/文件预处理（与经典路径同源，未来可下沉复用）
+        # 2. R8b：durable 接受（先落 run 再下载/写消息/投递）。缺省（flag 关闭或
+        #    没有 client_request_id）返回 None ⇒ 旧路径逐字不变。
+        #    启用前必须由 R9 提供 run 的 claim/finish；否则 run 会停在 queued。
+        try:
+            im_run = self._im_durable_accept(
+                channel=channel,
+                session_id=session.session_id,
+                client_request_id=client_request_id,
+                user_input=user_input,
+                image_url=image_url,
+                file_path=file_path,
+            )
+        except ImAcceptConflict:
+            yield self._im_conflict_sse(session)
+            return
+        if im_run is not None and not im_run["created"]:
+            # 幂等命中：不重复写用户消息、不重复投递 IRQ。
+            queued = {
+                "status": "queued",
+                "agent_hash": self.agent_hash,
+                "channel": channel,
+                "session_id": session.session_id,
+                "run_id": im_run["run_id"],
+                "client_request_id": im_run["client_request_id"],
+                "deduplicated": True,
+                "message": "该请求已接受并投递，本次不重复执行。",
+            }
+            yield f"event: queued\ndata: {json.dumps(queued, ensure_ascii=False)}\n\n"
+            yield (
+                "event: done\ndata: "
+                + json.dumps({"session_id": session.session_id, "usage": {},
+                              "run_id": im_run["run_id"],
+                              "deduplicated": True}, ensure_ascii=False)
+                + "\n\n"
+            )
+            return
+
+        # 3. 图片/文件预处理（与经典路径同源，未来可下沉复用）。
+        #    放在 durable 接受之后：接受失败/冲突时不做下载与 VFS 写入。
         actual_user_input = user_input
         vfs_path = None
         if image_url:
@@ -1235,7 +1441,7 @@ class WebChannelService:
                     f"【图片上传失败】\n\n{user_input}" if user_input else "【图片上传失败】"
                 )
 
-        # 3. 记录用户消息到会话，保留附件结构化元数据。
+        # 4. 记录用户消息到会话，保留附件结构化元数据。
         self.add_message(
             session,
             "user",
@@ -1248,28 +1454,32 @@ class WebChannelService:
             ),
         )
 
-        # 4. 投递 IRQ → Coprocessor WorkLoop（不调用 ChatService 直接 chat）
+        # 5. 投递 IRQ → Coprocessor WorkLoop（不调用 ChatService 直接 chat）
+        irq_payload = {
+            "channel": channel,
+            "user_id": self.user_id,
+            "agent_hash": self.agent_hash,
+            "session_id": session.session_id,
+            "msg_id": None,
+            "trigger_content": actual_user_input[:1000],
+            "trigger_sender": "用户",
+        }
+        if im_run is not None:
+            irq_payload["run_id"] = im_run["run_id"]
         ic = InterruptController.instance()
         ic.dispatch(Interrupt(
             irq_type=InterruptType.MESSAGE,
             agent_hash=self.agent_hash,
             priority=Priority.HIGH,
-            payload={
-                "channel": channel,
-                "user_id": self.user_id,
-                "agent_hash": self.agent_hash,
-                "session_id": session.session_id,
-                "msg_id": None,
-                "trigger_content": actual_user_input[:1000],
-                "trigger_sender": "用户",
-            },
+            payload=irq_payload,
         ))
         logger.info(
             f"[WebChannel:IM] IRQ dispatched agent={self.agent_hash} "
-            f"channel={channel} user={self.user_id} session={session.session_id}"
+            f"channel={channel} user={self.user_id} session={session.session_id} "
+            f"run={(im_run or {}).get('run_id')}"
         )
 
-        # 5. SSE 流：返回 queued 占位 + done 终止
+        # 6. SSE 流：返回 queued 占位 + done 终止
         queued_payload = {
             "status": "queued",
             "agent_hash": self.agent_hash,
@@ -1277,5 +1487,11 @@ class WebChannelService:
             "session_id": session.session_id,
             "message": "IM Agent 收到消息，将在 WorkLoop 中异步处理。回复将通过 WebSocket 推送。",
         }
+        if im_run is not None:
+            queued_payload["run_id"] = im_run["run_id"]
+            queued_payload["client_request_id"] = im_run["client_request_id"]
         yield f"event: queued\ndata: {json.dumps(queued_payload, ensure_ascii=False)}\n\n"
-        yield f"event: done\ndata: {json.dumps({'session_id': session.session_id, 'usage': {}}, ensure_ascii=False)}\n\n"
+        done_payload = {"session_id": session.session_id, "usage": {}}
+        if im_run is not None:
+            done_payload["run_id"] = im_run["run_id"]
+        yield f"event: done\ndata: {json.dumps(done_payload, ensure_ascii=False)}\n\n"

@@ -329,6 +329,10 @@ class Settings(BaseSettings):
     # 同一 ``(run_id, approval_id, outcome)`` 的重复通知按唯一键抑制。
     # **缺省关闭 = 现有进程内通知路径逐字不变**（环境变量同名优先）。
     FECLAW_DURABLE_IRQ: bool = False
+    # IM 渠道 durable 接受（R8b）：开启且调用方给出 client_request_id 时，
+    # IM 分支先用 ExecutionStore.accept_run 落 run，再投递 IRQ；同 ID 幂等。
+    # **缺省关闭**；启用前必须由 R9 提供 run 的 claim/finish（否则留下 queued 孤儿）。
+    FECLAW_IM_DURABLE_ACCEPT: bool = False
 
     # 日志配置
     LOG_LEVEL: str = "INFO"
