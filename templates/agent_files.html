@@ -1004,19 +1004,21 @@
             btns.forEach(function(b) { b.disabled = true; });
             var saveBtn = document.querySelector('.unsaved-actions .btn-save-close');
             if (saveBtn) saveBtn.textContent = '保存中…';
-            saveFile().then(function() {
+            // S5：saveFile 现在**返回是否真的保存成功**（它内部会 alert 失败原因，
+            // 不再把异常吞成成功），据此决定关闭还是留在弹窗重试。
+            saveFile().then(function(ok) {
+                if (!ok) {
+                    btns.forEach(function(b) { b.disabled = false; });
+                    if (saveBtn) saveBtn.textContent = '保存';
+                    var p = document.querySelector('.unsaved-dialog p');
+                    // T16：错误文本只用 textContent
+                    if (p) p.textContent = '保存失败，请重试或选择不保存';
+                    return;
+                }
                 dirtyFile = false;
                 editingFile = null;
                 document.getElementById('unsavedOverlay').classList.remove('active');
                 closeModalDirect();
-            }).catch(function(err) {
-                // 保存失败 - 恢复按钮 + 显示错误提示
-                btns.forEach(function(b) { b.disabled = false; });
-                if (saveBtn) saveBtn.textContent = '保存';
-                var msg = '保存失败' + (err && err.message ? ': ' + err.message : '');
-                var p = document.querySelector('.unsaved-dialog p');
-                // T16：错误文本只用 textContent
-                if (p) p.textContent = msg + '，请重试或选择不保存';
             });
         }
 
@@ -1207,6 +1209,8 @@
                 pendingDraftPath = null;
             }
             editingFile = path;
+            // S5：刚打开（或刚新建）的文件没有「相对服务端版本」的未保存编辑
+            dirtyFile = false;
             document.getElementById('editFileName').textContent = path;
             document.getElementById('editModal').classList.add('active');
 
@@ -1250,6 +1254,9 @@
                         await openTextFile(url, path);
                         break;
                 }
+                // S5：initEditor 里 editor.setValue() 会触发 change 事件把 dirtyFile 置真；
+                // 那是**加载**而不是用户编辑，内容已在服务端，故加载完成后复位。
+                dirtyFile = false;
             } catch (e) {
                 alert('加载失败: ' + e.message);
             }
@@ -1528,8 +1535,27 @@
 
         // --- 保存文件 ---
 
+        /**
+         * S5：保存成功后复位「未保存」状态。
+         * 服务端已持久化 ⇒ dirty 必须清零，并清掉崩溃恢复草稿；
+         * 否则关闭编辑器时 closeModal() 仍按 dirtyFile 弹「检测到未保存的编辑」。
+         */
+        function markFileSaved(path) {
+            dirtyFile = false;
+            if (lsTimer) { clearTimeout(lsTimer); lsTimer = null; }
+            try {
+                if (path) {
+                    localStorage.removeItem(LS_PREFIX + 'unsaved_' + path);
+                    if (localStorage.getItem(LS_PREFIX + 'draft_path') === path) {
+                        localStorage.removeItem(LS_PREFIX + 'draft_path');
+                    }
+                }
+            } catch (e) { /* localStorage 不可用不影响保存结果 */ }
+        }
+
+        /** @returns {Promise<boolean>} 是否真的保存成功（失败时已 alert 原因） */
         async function saveFile() {
-            if (!editingFile) return;
+            if (!editingFile) return false;
 
             // config/ 虚拟目录走独立配置编辑器
             if (editingFile === 'config' || editingFile.startsWith('config/')) {
@@ -1545,12 +1571,14 @@
                 }
                 try {
                     await saveVFSFile(editingFile, content);
+                    markFileSaved(editingFile);
                     closeModal();
                     loadFiles();
+                    return true;
                 } catch (e) {
                     alert('保存失败: ' + e.message);
+                    return false;
                 }
-                return;
             }
 
             let content;
@@ -1562,10 +1590,13 @@
 
             try {
                 await saveContentFile(editingFile, content);
+                markFileSaved(editingFile);
                 closeModal();
                 loadFiles();
+                return true;
             } catch (e) {
                 alert('保存失败: ' + e.message);
+                return false;
             }
         }
 

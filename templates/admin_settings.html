@@ -1438,13 +1438,18 @@
         }
 
         function renderStats(d) {
+            // S5：计数为 null/undefined 表示服务端「查不出来」（routers/admin_panel.py
+            // 的 count_errors 里有原因）——显示「—／加载失败」，绝不显示成绿色的 0。
+            const failed = (k) => d[k] === null || d[k] === undefined;
+            const val = (k) => failed(k) ? '—' : String(d[k]);
+            const errOf = (k) => (d.count_errors || {})[k] || '';
             // 业务色 + emoji 让数据一眼可读
             const cards = [
-                { label: '用户总数',     value: d.user_count,       sub: '今日 +' + d.new_users_today,   cls: 'user',    emoji: '👥' },
-                { label: 'Agent 总数',   value: d.agent_count,      sub: '今日 +' + d.new_agents_today,  cls: 'agent',   emoji: '🤖' },
-                { label: '对话次数',     value: d.chat_count,       sub: '今日 +' + d.messages_today,   cls: 'chat',    emoji: '💬' },
-                { label: '模型调用',     value: d.model_calls_today,sub: '累计 ' + d.model_calls_total,  cls: 'model',   emoji: '⚡' },
-                { label: '存储用量',     value: d.storage_used,     sub: d.storage_mode,                cls: 'storage', emoji: '💾' },
+                { label: '用户总数',   value: val('user_count'),        sub: failed('new_users_today')  ? '加载失败' : '今日 +' + d.new_users_today,   cls: 'user',    emoji: '👥', bad: failed('user_count'),        err: errOf('user_count') },
+                { label: 'Agent 总数', value: val('agent_count'),       sub: failed('new_agents_today') ? '加载失败' : '今日 +' + d.new_agents_today,  cls: 'agent',   emoji: '🤖', bad: failed('agent_count'),       err: errOf('agent_count') },
+                { label: '对话次数',   value: val('chat_count'),        sub: failed('messages_today')   ? '加载失败' : '今日 +' + d.messages_today,    cls: 'chat',    emoji: '💬', bad: failed('chat_count'),        err: errOf('chat_count') },
+                { label: '模型调用',   value: val('model_calls_today'), sub: failed('model_calls_total') ? '加载失败' : '累计 ' + d.model_calls_total, cls: 'model',   emoji: '⚡', bad: failed('model_calls_today'), err: errOf('model_calls_today') },
+                { label: '存储用量',   value: d.storage_used,           sub: d.storage_mode,                cls: 'storage', emoji: '💾', bad: false, err: '' },
             ];
             // 数据库单独渲染 (有状态色)
             const dbOk = d.db_status === 'connected';
@@ -1457,7 +1462,7 @@
             `;
             document.getElementById('stats-cards').innerHTML =
                 cards.map(c => `
-                    <div class="stat-card ${c.cls}">
+                    <div class="stat-card ${c.cls}${c.bad ? ' err' : ''}"${c.bad && c.err ? ` title="${escapeAttr(c.err)}"` : ''}>
                         <div class="emoji">${c.emoji}</div>
                         <div class="label">${escapeHtml(c.label)}</div>
                         <div class="value">${escapeHtml(String(c.value))}</div>
@@ -1466,12 +1471,25 @@
                 `).join('') + dbHtml;
 
             // LLM 状态 — 用 pill 展示
+            // S5：「key 已配置」≠「探测成功」。probe_ok 只在真的探过之后才是 true/false，
+            // 未探测（null）显示「已配置 · 未探测」，不再用 key 非空冒充 OK。
             const llmCards = Object.entries(d.llm_status || {}).map(([id, st]) => {
-                const ok = st === 'ok';
-                return `<div class="stat-card ${ok ? 'ok' : 'err'}">
-                    <div class="emoji">${ok ? '🟢' : '🔴'}</div>
+                // 兼容旧后端字符串形态（'ok' / 'no_key'），但不再把 'ok' 当探测成功
+                if (typeof st === 'string') {
+                    st = { key_configured: st === 'ok', probe_ok: null, probe_state: 'not_probed' };
+                }
+                const keyOk = !!(st && st.key_configured);
+                const probe = (st && typeof st.probe_ok === 'boolean') ? st.probe_ok : null;
+                const cardCls = probe === true ? 'ok' : ((probe === false || !keyOk) ? 'err' : 'warn');
+                const dot = probe === true ? '🟢' : (!keyOk ? '🔴' : '🟡');
+                const pillCls = probe === true ? 'ok' : ((probe === false || !keyOk) ? 'err' : '');
+                const text = probe === true ? '探测通过'
+                    : (probe === false ? '探测失败'
+                    : (keyOk ? '已配置 · 未探测' : '未配置'));
+                return `<div class="stat-card ${cardCls}">
+                    <div class="emoji">${dot}</div>
                     <div class="label">LLM · ${escapeHtml(id)}</div>
-                    <div class="value"><span class="pill ${ok ? 'ok' : 'err'}">${ok ? 'OK' : escapeHtml(st)}</span></div>
+                    <div class="value"><span class="pill ${pillCls}">${escapeHtml(text)}</span></div>
                 </div>`;
             }).join('');
             document.getElementById('stats-cards').innerHTML += llmCards;
@@ -1525,6 +1543,13 @@
             const div = document.createElement('div');
             div.textContent = s;
             return div.innerHTML;
+        }
+
+        // 属性值必须转义引号：escapeHtml 走 textContent→innerHTML，不会转 " 和 '。
+        function escapeAttr(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+            });
         }
 
         // ─── 启动 ───

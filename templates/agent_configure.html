@@ -1310,14 +1310,22 @@
                 const resp = await fetch(`/api/agent/${AGENT_HASH}/search?q=${encodeURIComponent(query)}`, {
                     headers: { 'Authorization': `Bearer ${token}` }
                 });
-                const data = await resp.json();
+                const data = await resp.json().catch(() => ({}));
+                // S5：后端现在把「失败 / 空结果 / 成功」分成三态返回。
+                // 失败不再伪装成一条结果（旧后端会返回 200 + {"title":"搜索出错"}），
+                // 所以这里先判 resp.ok / data.ok，失败走 catch 的 ❌ 分支。
+                if (!resp.ok || data.ok === false) {
+                    throw new Error(data.message || data.detail || ('HTTP ' + resp.status));
+                }
                 const results = data.results || [];
                 const content = results.slice(0, 5).map(r =>
                     `- ${r.title}: ${r.snippet}`
                 ).join('\n');
-                
-                // Update indicator to done
-                searchBubble.textContent = `✅ 搜索完成 (${results.length}条结果)`;
+
+                // Update indicator to done（0 条就显示 0 条，不假装有结果）
+                searchBubble.textContent = results.length === 0
+                    ? '🔍 搜索完成，0 条结果'
+                    : `✅ 搜索完成 (${results.length}条结果)`;
                 
                 return {
                     type: 'web_search',

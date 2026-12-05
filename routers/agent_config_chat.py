@@ -17,7 +17,7 @@ from typing import Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from config import settings
@@ -151,7 +151,18 @@ async def agent_config_search(
     request: Request = None,
     user: User = Depends(get_current_user),
 ):
-    """联网搜索代理 — 带用户级限速（10次/分钟）"""
+    """联网搜索代理 — 带用户级限速（10次/分钟）
+
+    S5 契约（禁止把失败/空结果包装成成功）：
+
+    - 有结果：``200 {ok:true, results:[...], count:N, query}``
+    - 空结果：``200 {ok:true, code:"search_empty", results:[], count:0, ...}``
+      （**不再伪造**一条 ``{"title":"搜索结果","snippet":"关于「q」的搜索结果"}``）
+    - 搜索失败：``502 {ok:false, code:"search_failed", message, retryable:true}``
+      （**不再**返回 200 + 一条 ``{"title":"搜索出错"}``）
+
+    前端据此显示「0 条结果」或 ❌ 失败，绝不显示「✅ 搜索完成 (1条结果)」。
+    """
 
     # 限速
     now = time.time()
@@ -160,21 +171,46 @@ async def agent_config_search(
         raise HTTPException(status_code=429, detail="搜索请求过于频繁，请稍后重试")
     _search_counts[user.id].append(now)
 
+    def _failed(message: str) -> JSONResponse:
+        """失败必须是失败：非 2xx + 机器可读 code，而不是 200 + 一条假结果。"""
+        return JSONResponse(
+            status_code=502,
+            content={
+                "ok": False,
+                "code": "search_failed",
+                "message": message[:300],
+                "retryable": True,
+                "results": [],
+                "count": 0,
+                "query": q,
+            },
+        )
+
     try:
         # 使用 Qwen 搜索（balanced 级别，对应 Agent 默认配置）
         from services.search_service import SearchService
         ss = SearchService()
         result_text = await ss.search_qwen(q)
-
-        results = []
-        if result_text and not result_text.startswith("Error"):
-            results.append({"title": "搜索结果", "snippet": result_text[:800], "url": ""})
-
-        if not results:
-            results.append({"title": "搜索结果", "snippet": f"关于「{q}」的搜索结果", "url": ""})
-
-        return {"results": results}
-
     except Exception as e:
         logger.error(f"Search failed: {e}")
-        return {"results": [{"title": "搜索出错", "snippet": str(e)[:200], "url": ""}]}
+        return _failed(f"搜索失败: {e}")
+
+    text = (result_text or "").strip()
+    # SearchService.search_qwen 用 "Error: ..." 前缀表示失败（服务不可用/未配 key/网络错误）
+    if text.startswith("Error"):
+        logger.warning(f"Search provider error: {text[:200]}")
+        return _failed(text)
+
+    # 服务端明确的空结果标记（services/search_service.py: return "(搜索结果为空)"）
+    if not text or text.startswith("(搜索结果为空"):
+        return {
+            "ok": True,
+            "code": "search_empty",
+            "message": "没有找到相关内容",
+            "results": [],
+            "count": 0,
+            "query": q,
+        }
+
+    results = [{"title": "搜索结果", "snippet": text[:800], "url": ""}]
+    return {"ok": True, "results": results, "count": len(results), "query": q}

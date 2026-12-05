@@ -118,7 +118,9 @@ async def agent_status(
         "conversations": conversations,
         "agents": agents,
         "files": files,
-        "storage": "--"
+        # S5：占位字符串 "--" 会被消费者当成真实值。存储用量尚未实现 ⇒ null（未知），
+        # 而不是一个看起来像数据的短横线；需要显示时由服务端算好再给（见契约 §5.2）。
+        "storage": None,
     })
 
 
