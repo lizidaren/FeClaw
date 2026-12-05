@@ -732,24 +732,24 @@ class AgentExecutor:
                 except (json.JSONDecodeError, TypeError):
                     _parsed_args_list.append({})
 
-            # 发送工具调用步骤（简洁提示）
-            if tool_calls:
-                func_names = [tc["function"]["name"] for tc in tool_calls]
-                # 单工具调用：tool_args 是该工具的参数字典
-                # 多工具调用：tool_args 是 {工具名: 参数字典} 的映射
-                _display_args = (
-                    _parsed_args_list[0]
-                    if len(_parsed_args_list) == 1
-                    else {n: a for n, a in zip(func_names, _parsed_args_list)}
+            # 发送工具调用步骤（R3b / T05）：每个 provider/executor 的 stable
+            # logical call id 各自产生一个 tool_call Step，不再把多个调用合并成
+            # 一个 Step 且 tool_call_id=None。这样 tool_call ↔ tool_result 以及
+            # 后续 ToolInvocation 都能用来源 id 贯穿对账，Web 也不必另造 UUID。
+            # 单工具时字段形状与旧实现一致（content/tool_name/tool_args/id 不变）。
+            for _idx, _tc in enumerate(tool_calls):
+                _fn = _tc["function"]["name"]
+                _tc_args = (
+                    _parsed_args_list[_idx]
+                    if _idx < len(_parsed_args_list) else {}
                 )
-                # tool_call_id 用于关联 tool_call ↔ tool_result，让 ChatHistory 正确入库
-                _call_id = tool_calls[0].get("id", "") if len(tool_calls) == 1 else None
+                _source_id = _tc.get("id", "") or ""
                 yield Step(
                     step_type="tool_call",
-                    content=f"🔧 执行工具: {', '.join(func_names)}",
-                    tool_name=func_names[0] if len(func_names) == 1 else None,
-                    tool_args=_display_args,
-                    tool_call_id=_call_id,
+                    content=f"🔧 执行工具: {_fn}",
+                    tool_name=_fn,
+                    tool_args=_tc_args,
+                    tool_call_id=_source_id,
                 )
 
             # 执行每个工具调用，添加工具结果

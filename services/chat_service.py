@@ -1311,11 +1311,16 @@ class ChatService:
                         "tool_args": _tc_args,
                         "tool_call_id": step.tool_call_id or "",
                     })
+                    # R3b / T05：把 provider/executor 的 stable logical call id
+                    # 透传到渠道事件（models/chat.py 的 ChatEvent 无该字段且本轮
+                    # 禁止改 models/，故走已有 metadata dict，旧客户端忽略即可）。
+                    # 只追加不删旧字段，不覆盖 Step 上的 ToolOutcome metadata。
                     yield ChatEvent(
                         type=ChatEventType.TOOL_CALL,
                         tool_name=step.tool_name,
                         tool_args=step.tool_args,
-                        content=step.content or ""
+                        content=step.content or "",
+                        metadata={"tool_call_id": step.tool_call_id or ""},
                     )
                 elif step.step_type == "tool_result":
                     # 工具结果：追加 role=tool 记录（不混入 response_text 展示给用户）
@@ -1325,11 +1330,14 @@ class ChatService:
                         "tool_name": step.tool_name,
                         "tool_call_id": step.tool_call_id or "",
                     })
+                    # R3b / T05：tool_result 同样带上来源 logical call id，
+                    # 供 Web / SSE 精确对账到对应 tool_call，不另造 UUID。
                     yield ChatEvent(
                         type=ChatEventType.TOOL_RESULT,
                         tool_name=step.tool_name,
                         tool_result=step.tool_result,
-                        content=step.content or ""
+                        content=step.content or "",
+                        metadata={"tool_call_id": step.tool_call_id or ""},
                     )
                 elif step.step_type in ("error", "terminal", "final"):
                     # T05：真正处理 error / terminal step 并向上传递；

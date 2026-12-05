@@ -1390,6 +1390,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             let fullContent = '';
             let doneReceived = false;
+            let streamIncomplete = false;  // R3b/T05：已知失败 / 未完成
 
             // 注册回调到持久连接上
             let firstToken = true;
@@ -1647,6 +1648,12 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     if (summary) summary.textContent = '🧠 深度思考（已完成）';
                 }
                 currentSessionId = msg.session_id;
+                // R3b / T05：用终止 DONE 的真实 outcome / history_persisted
+                // 呈现终态；history_persisted=false 时绝不显示「已保存」。
+                if (typeof msg.outcome === 'string' && msg.outcome !== 'succeeded') {
+                    streamIncomplete = true;
+                }
+                renderDeliveryStatus(aiMessageEl, msg, streamIncomplete);
                 removeCursor(aiMessageEl);
                 finalizeMessage(aiMessageEl, true);
                 loadSessions();
@@ -1655,9 +1662,16 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             ConnectionManager.onError = (msg) => {
                 if (doneReceived) return;
+                // R3b / T05：ERROR 不再是流的终点。保留已流出的部分回答
+                // （不删气泡），标记「未完成」；终止 DONE 随后到达时由 onDone
+                // 用真实 outcome / history_persisted 统一收尾。这里不 cleanup，
+                // 避免 null 掉 onDone；先就地复位，兼容旧服务端无 DONE 的情形。
+                streamIncomplete = true;
                 showError(msg.message || '发送失败');
-                aiMessageEl.remove();
-                cleanup();
+                renderDeliveryStatus(aiMessageEl, msg, streamIncomplete);
+                removeCursor(aiMessageEl);
+                finalizeMessage(aiMessageEl, true);
+                setStreaming(false);
             };
 
             function cleanup() {
@@ -1722,7 +1736,13 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             
             // 禁用发送按钮
             setStreaming(true);
-            
+
+            // R3b / T05：终态呈现状态（放在 try 外，catch 也能据 fullContent
+            // 判断是否需要保留已流出的部分回答）。
+            let fullContent = '';
+            let streamIncomplete = false;
+            let doneData = null;
+
             try {
                 console.log('[sendMessage] Sending request...', 'content:', msgContent, 'hasImage:', !!imageData, 'hasFile:', !!fileDataPath);
                 const response = await fetch('/api/chat/stream', {
@@ -1762,7 +1782,6 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder();
                 let buffer = '';
-                let fullContent = '';
                 
                 while (true) {
                     const { done, value } = await reader.read();
@@ -1870,6 +1889,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                             }
 
                             if (eventType === 'done') {
+                                doneData = data;  // R3b/T05：终止 DONE 的真实 metadata
                                 currentSessionId = data.session_id;
                                 // 关闭推理区域
                                 const rsnArea = document.getElementById('reasoningArea');
@@ -1880,8 +1900,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                             }
 
                             if (eventType === 'error') {
+                                // R3b / T05：ERROR 不再是流的终点，保留已流出的
+                                // 部分回答（不删气泡），标记「未完成」，继续消费
+                                // 到随后的终止 DONE。
+                                streamIncomplete = true;
                                 showError(data.message || '发送失败');
-                                aiMessageEl.remove();
                             }
                         } catch (e) {
                             console.error('解析 SSE 失败:', e, dataStr);
@@ -1889,17 +1912,33 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     }
                 }
                 
+                // R3b / T05：统一用终止 DONE 的真实 outcome / history_persisted
+                // 呈现终态；history_persisted=false 时绝不显示「已保存」。
+                if (doneData && typeof doneData.outcome === 'string'
+                        && doneData.outcome !== 'succeeded') {
+                    streamIncomplete = true;
+                }
+                renderDeliveryStatus(aiMessageEl, doneData, streamIncomplete);
+
                 // 移除光标
                 removeCursor(aiMessageEl);
                 finalizeMessage(aiMessageEl, true);
 
                 // 刷新会话列表
                 loadSessions();
-                
+
             } catch (error) {
                 console.error('发送消息失败:', error);
                 showError('发送失败，请重试');
-                aiMessageEl.remove();
+                if (fullContent) {
+                    // 断流：保留已流出的部分回答，不删气泡，标记「未完成」。
+                    streamIncomplete = true;
+                    renderDeliveryStatus(aiMessageEl, null, true);
+                    removeCursor(aiMessageEl);
+                    finalizeMessage(aiMessageEl, true);
+                } else {
+                    aiMessageEl.remove();
+                }
             } finally {
                 setStreaming(false);
             }
@@ -2005,6 +2044,35 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             if (!text) return;
             document.getElementById('inputField').value = text;
             sendMessage();
+        }
+
+        // R3b / T05：最小终态呈现——保留已流出的部分内容，不把失败/未持久化
+        // 显示为「已保存」。旧服务端不返回 outcome / history_persisted 时保持
+        // 旧行为（不渲染状态条）。「已保存」只在 history_persisted === true
+        // 且非失败时出现；history_persisted=false 时一律显示「未完成 / 未保存」。
+        function renderDeliveryStatus(el, data, streamIncomplete) {
+            if (!el) return;
+            const d = data || {};
+            const outcome = (typeof d.outcome === 'string') ? d.outcome : null;
+            const persisted = (typeof d.history_persisted === 'boolean')
+                ? d.history_persisted : null;
+            const hasNewFields = outcome !== null || persisted !== null;
+            const incomplete = streamIncomplete || (outcome !== null && outcome !== 'succeeded');
+            // legacy server（无新字段）且没有显式错误：保持旧行为，不渲染状态条
+            if (!hasNewFields && !incomplete) return;
+            let status = el.querySelector('.delivery-status');
+            if (!status) {
+                status = document.createElement('div');
+                status.className = 'delivery-status';
+                el.appendChild(status);
+            }
+            if (persisted === true && !incomplete) {
+                status.textContent = '\u2713 已保存';
+            } else if (persisted === false) {
+                status.textContent = '\u26A0 未完成，已保留部分内容（本次未保存）';
+            } else {
+                status.textContent = '\u26A0 未完成，已保留部分内容';
+            }
         }
 
         // FIX-D：给助手消息追加「复制 / 重新生成」操作条

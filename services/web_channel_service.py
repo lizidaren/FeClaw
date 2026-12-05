@@ -35,6 +35,10 @@ CHANNEL_WEB = "web"
 # （隔离：mobile 和 web 的会话不会互相出现在对方的列表里）
 CHANNEL_MOBILE = "mobile"
 
+# R3b / T05：失败类 outcome（与方案 §5.4 对齐）。ERROR 之后的终止 DONE
+# 不得把已知失败翻成 succeeded；前端据此显示「未完成 / 保留部分内容」。
+_FAILED_OUTCOMES = {"failed", "partial", "cancelled", "unknown"}
+
 logger = logging.getLogger(__name__)
 
 
@@ -557,24 +561,39 @@ class WebChannelService:
         usage = {"input_tokens": 0, "output_tokens": 0}
         tool_calls: List[Dict[str, Any]] = []
 
+        # R3b / T05：SSE 终止 DONE 透传与稳定工具调用 ID。
+        #   - 每次流最多一个终止 DONE：由本函数**统一在流结束后发一次**，
+        #     ChatService 的 DONE 只贡献 metadata/usage，不在这里直接 return。
+        #   - 遇 ERROR 不再 return：记录首个已知失败，继续消费到终止 DONE，
+        #     已流出的 token 全部保留（partial 不被删除）。
+        #   - ERROR 后的 DONE 不得把已知失败翻成 succeeded。
+        known_failure: Optional[Dict[str, Any]] = None   # 首个失败 ERROR 的终态
+        final_done_meta: Optional[Dict[str, Any]] = None  # 第一个 DONE 的 metadata
+        saw_done = False
+
         # 构建 ChatInput（新签名，含附件信息）
         chat_attachments = []
         if image_url and vfs_path:
             chat_attachments.append(Attachment(type="image", url=vfs_path, image_data_url=_image_data_url))
 
         async for event in chat_service.chat(input=ChatInput(text=actual_user_input, attachments=chat_attachments)):
+            _evt_meta = event.metadata or {}
             if event.type == ChatEventType.TEXT:
                 # 真正的流式：直接输出每个 token
                 full_response += event.content
                 yield f"event: token\ndata: {json.dumps({'content': event.content}, ensure_ascii=False)}\n\n"
-            
+
             elif event.type == ChatEventType.PRE_TOOL:
                 # 工具调用前的思考（可选显示）
                 yield f"event: thinking\ndata: {json.dumps({'content': event.content}, ensure_ascii=False)}\n\n"
-            
+
             elif event.type == ChatEventType.TOOL_CALL:
-                # Web 协议要求每次工具调用都有稳定 ID，供 tool_result 和历史记录关联。
-                tool_call_id = uuid.uuid4().hex
+                # R3b / T05：直接使用 provider/executor 的 stable logical call id
+                # （ChatService 经 metadata 透传），Web 不再另造 uuid4。
+                # 旧事件流无来源 id 时用一个确定性 legacy id 兜底，保证
+                # tool_call ↔ tool_result 仍能关联，且不引入随机 UUID。
+                _source_id = _evt_meta.get("tool_call_id") or ""
+                tool_call_id = _source_id or f"legacy-{len(tool_calls)}"
                 tool_call = {
                     "id": tool_call_id,
                     "name": event.tool_name or "",
@@ -593,18 +612,27 @@ class WebChannelService:
                 yield f": flush {' ' * 2048}\n\n"
 
             elif event.type == ChatEventType.TOOL_RESULT:
-                # 优先关联最近一个同名且尚未完成的调用。
-                matched_call = next(
-                    (
-                        call for call in reversed(tool_calls)
-                        if call["status"] == "pending"
-                        and (not event.tool_name or call["name"] == event.tool_name)
-                    ),
-                    None,
-                )
+                # 优先用来源 id 精确关联到对应 tool_call；旧事件流再退回
+                # 「最近一个同名且未完成」的匹配。绝不另造随机 UUID。
+                _source_id = _evt_meta.get("tool_call_id") or ""
+                matched_call = None
+                if _source_id:
+                    matched_call = next(
+                        (call for call in tool_calls if call["id"] == _source_id),
+                        None,
+                    )
+                if matched_call is None:
+                    matched_call = next(
+                        (
+                            call for call in reversed(tool_calls)
+                            if call["status"] == "pending"
+                            and (not event.tool_name or call["name"] == event.tool_name)
+                        ),
+                        None,
+                    )
                 if matched_call is None:
                     matched_call = {
-                        "id": uuid.uuid4().hex,
+                        "id": _source_id or f"legacy-{len(tool_calls)}",
                         "name": event.tool_name or "",
                         "args": None,
                         "status": "pending",
@@ -618,13 +646,18 @@ class WebChannelService:
                     'tool_call_id': matched_call['id'],
                 }, ensure_ascii=False)
                 yield f"event: pipeline\ndata: {_pipe_data_7}\n\n"
-            
+
             elif event.type == ChatEventType.DONE:
-                usage = {
-                    "input_tokens": event.metadata.get("input_tokens", 0),
-                    "output_tokens": event.metadata.get("output_tokens", 0)
-                }
-            
+                # ChatService 级终止 DONE：只记录，不在此 return/发事件。
+                # 后续重复的 DONE 一律吸收，保证「每次流最多一个终止 DONE」。
+                if not saw_done:
+                    saw_done = True
+                    final_done_meta = dict(_evt_meta)
+                    usage = {
+                        "input_tokens": _evt_meta.get("input_tokens", 0),
+                        "output_tokens": _evt_meta.get("output_tokens", 0),
+                    }
+
             elif event.type == ChatEventType.KEEPALIVE:
                 # 心跳注释（加填充字节强制触发 CDN flush）
                 yield ": keepalive " + ("x" * 1024) + "\n\n"
@@ -632,31 +665,44 @@ class WebChannelService:
             elif event.type == ChatEventType.PIPELINE:
                 # 流水线状态更新
                 payload = {'content': event.content}
-                if event.metadata:
-                    payload['result_preview'] = event.metadata.get('result_preview', '')
-                    payload['query'] = event.metadata.get('query', '')
-                    payload['tool'] = event.metadata.get('tool', '')
-                    payload['done'] = event.metadata.get('done', False)
-                    payload['error'] = event.metadata.get('error', False)
+                if _evt_meta:
+                    payload['result_preview'] = _evt_meta.get('result_preview', '')
+                    payload['query'] = _evt_meta.get('query', '')
+                    payload['tool'] = _evt_meta.get('tool', '')
+                    payload['done'] = _evt_meta.get('done', False)
+                    payload['error'] = _evt_meta.get('error', False)
                 yield f"event: pipeline\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
             elif event.type == ChatEventType.SEARCH_PROGRESS:
                 # 搜索结果的流式内容
                 payload = {'content': event.content}
-                if event.metadata:
-                    payload['query'] = event.metadata.get('query', '')
-                    payload['tool'] = event.metadata.get('tool', '')
+                if _evt_meta:
+                    payload['query'] = _evt_meta.get('query', '')
+                    payload['tool'] = _evt_meta.get('tool', '')
                 yield f"event: search_progress\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
             elif event.type == ChatEventType.REASONING:
                 # 深度思考推理过程
                 yield f"event: reasoning\ndata: {json.dumps({'content': event.content}, ensure_ascii=False)}\n\n"
-            
+
             elif event.type == ChatEventType.ERROR:
-                yield f"event: error\ndata: {json.dumps({'code': 'LLM_ERROR', 'message': event.error_message}, ensure_ascii=False)}\n\n"
-                return
-        
+                # R3b / T05：ERROR 不再是流的终点。透传新字段（旧字段
+                # code/message 保留，旧客户端忽略未知字段不崩），记录首个
+                # 已知失败，然后继续消费到终止 DONE。
+                err_payload = {"code": "LLM_ERROR", "message": event.error_message}
+                for _k in ("outcome", "error_code", "retryable", "history_persisted"):
+                    if _k in _evt_meta:
+                        err_payload[_k] = _evt_meta[_k]
+                yield f"event: error\ndata: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                if known_failure is None and _evt_meta.get("outcome") in _FAILED_OUTCOMES:
+                    known_failure = {
+                        "outcome": _evt_meta["outcome"],
+                        "error_code": _evt_meta.get("error_code"),
+                        "retryable": bool(_evt_meta.get("retryable", True)),
+                    }
+
         # 保存 AI 回复及结构化工具调用，供 session detail 完整恢复。
+        # 失败/部分完成时不删除已聚合的 full_response（保留部分回答）。
         self.add_message(
             session,
             "assistant",
@@ -664,8 +710,27 @@ class WebChannelService:
             tool_calls=tool_calls or None,
         )
 
-        # 返回完成事件
-        yield f"event: done\ndata: {json.dumps({'session_id': session.session_id, 'usage': usage}, ensure_ascii=False)}\n\n"
+        # 统一的唯一终止 DONE：新增字段只追加，不删旧字段（session_id/usage）。
+        # 即便 ChatService 因早期失败（如配额耗尽）未发 DONE，也在这里补一个，
+        # 保证客户端总能收到恰好一个终止 DONE，不会断流。
+        dm = final_done_meta or {}
+        done_payload: Dict[str, Any] = {
+            "session_id": session.session_id,
+            "usage": usage,
+            "outcome": (known_failure["outcome"] if known_failure
+                        else dm.get("outcome", "succeeded")),
+            # 已知失败时绝不宣称已保存；否则按 DONE 的真实 metadata。
+            "history_persisted": (False if known_failure
+                                  else bool(dm.get("history_persisted", False))),
+        }
+        _error_code = (known_failure or {}).get("error_code") or dm.get("error_code")
+        if _error_code is not None:
+            done_payload["error_code"] = _error_code
+        if known_failure is not None:
+            done_payload["retryable"] = known_failure.get("retryable", True)
+        elif "retryable" in dm:
+            done_payload["retryable"] = dm["retryable"]
+        yield f"event: done\ndata: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
 
     def get_or_create_session(
         self,
