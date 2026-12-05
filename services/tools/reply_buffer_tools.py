@@ -95,6 +95,36 @@ def _delivery_target_ref(channel: str, *, group_id: Optional[str] = None,
     return f"{channel}:{user_id if user_id is not None else '-'}"
 
 
+def _stable_delivery_key(*, channel: str, target_ref: str, content: str,
+                         attachments: Optional[List[Dict[str, Any]]] = None,
+                         source_ref: Optional[str] = None,
+                         run_id: Optional[str] = None):
+    """派生**稳定**投递键（R10b）：返回 ``(key, digest)``。
+
+    key 必须来自稳定来源（``task:{id}`` / ``session:{id}`` /
+    ``buf:{agent}:v{n}``），**不得**用 uuid4 / 当前时间：同一条逻辑投递在重试、
+    重启、重复触发后都要得到同一个 key，第二次才会被唯一索引抑制。
+
+    投递模块不可用时返回 ``(None, None)``，调用方保持旧路径（不写库）。
+    """
+    try:
+        from services.reply_delivery import (
+            canonical_payload_digest,
+            derive_delivery_key,
+        )
+    except Exception:  # pragma: no cover - 模块不可用时保持旧路径
+        return None, None
+    digest = canonical_payload_digest(content, attachments)
+    key = derive_delivery_key(
+        channel=channel,
+        target_ref=target_ref,
+        payload_digest=digest,
+        run_id=run_id,
+        source_ref=source_ref,
+    )
+    return key, digest
+
+
 async def _dispatch_flush(
     *,
     channel: str,
@@ -105,6 +135,8 @@ async def _dispatch_flush(
     sender,
     run_id: Optional[str] = None,
     payload_meta: Optional[Dict[str, Any]] = None,
+    idempotency_key: Optional[str] = None,
+    payload_digest: Optional[str] = None,
 ) -> Dict[str, Any]:
     """在**发送边界**上套 ReplyDelivery：先落 pending → 发送 → 落终态。
 
@@ -113,6 +145,9 @@ async def _dispatch_flush(
     ``dispatch_once`` 自己降级成直接发送（``enabled=False``），因此这里**不再**
     重试 sender：发送异常必须原样抛给 flush 的 except 分支，否则同一次 flush 会
     真的发两遍。
+
+    ``idempotency_key`` / ``payload_digest`` 供 R10b 的微信边界使用：flush 与
+    真实发送边界必须共享**同一个** key，否则一条消息会留下两条投递记录。
     """
     try:
         from services.reply_delivery import dispatch_once
@@ -127,6 +162,8 @@ async def _dispatch_flush(
         source_ref=source_ref,
         run_id=run_id,
         payload_meta=payload_meta,
+        idempotency_key=idempotency_key,
+        payload_digest=payload_digest,
         sender=sender,
     )
 
@@ -711,12 +748,19 @@ async def _push_direct_response(
     to_user_id: Optional[str] = None,
     msg_id: Optional[str] = None,
     session_id: Optional[str] = None,
+    delivery_key: Optional[str] = None,
 ) -> bool:
     """将 Agent 私聊响应推回原渠道（IM Agent 统一 buffer 路径的终端）。
 
     - wechat: 通过 wechat_service.send_message 推送给微信用户
     - web/desktop: 通过 ClientConnectionManager (WebSocket) 推送给前端
                    推完后 ChatHistory 仍由 ChatService 在 chat() 末尾写入。
+
+    R10b：微信发送是**外部副作用**，DB 事务覆盖不了发送本身。``delivery_key``
+    是 flush 边界派生好的稳定幂等键（无则用 session_id / msg_id / agent_hash
+    这些稳定标识现场派生），传给 ``send_message`` 后由它在真实发送边界完成
+    「``pending`` → 发送 → ``delivered``/``failed``」。同一次逻辑投递重试得到
+    同一个 key，因此不会重复发一条。web/desktop 的投递账本属 R10c，未启用。
 
     静默降级契约（graceful degradation contract）：
         本函数**绝不抛异常**给 LLM。任何推送失败（WS 未连接 / 发送过程中断 /
@@ -733,12 +777,31 @@ async def _push_direct_response(
             if not to_user_id:
                 logger.warning(f"[PushResponse] wechat 渠道缺少 to_user_id, agent={agent_hash}")
                 return False
+            key = delivery_key
+            if not key:
+                origin = (
+                    f"session:{session_id}" if session_id
+                    else f"msg:{msg_id}" if msg_id
+                    else f"agent:{agent_hash}"
+                )
+                key, _digest = _stable_delivery_key(
+                    channel="wechat",
+                    target_ref=f"wechat:{to_user_id}",
+                    content=content,
+                    source_ref=origin,
+                )
             try:
                 from services.wechat_service import wechat_service as _wxs
                 ok = await _wxs.send_message(
                     to_user_id=to_user_id,
                     text=content,
                     agent_hash=agent_hash,
+                    delivery_key=key,
+                    delivery_meta={
+                        "channel": "wechat",
+                        "session_id": session_id,
+                        "msg_id": msg_id,
+                    },
                 )
                 logger.info(
                     f"[PushResponse] wechat ok={ok} agent={agent_hash} to={to_user_id[:20]} "
@@ -1182,6 +1245,25 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
             # channel ∈ {web, wechat, desktop}：推回原渠道
             # ChatHistory 由 ChatService 在 chat() 末尾写入，无需在此重复保存
 
+            # R10b：微信发送是外部副作用，key 在 flush 边界派生后一路传进
+            # ``send_message`` 的真实发送边界；两边共用同一 key ⇒ 一条 delivery
+            # 行、pending → 发送 → 终态，不会因为「flush 一条 + 发送一条」双记。
+            # web/desktop 的投递账本属 R10c，这里保持旧行为（direct_key=None）。
+            target_ref = _delivery_target_ref(
+                channel, to_user_id=to_user_id, user_id=user_id, msg_id=msg_id)
+            direct_key = None
+            direct_digest = None
+            if channel == "wechat":
+                direct_key, direct_digest = _stable_delivery_key(
+                    channel="wechat",
+                    target_ref=target_ref,
+                    content=buf.content,
+                    # 微信只发正文，附件不参与发送；digest 必须与
+                    # ``send_message`` 边界一致（否则同 key 异 digest 会冲突）。
+                    attachments=None,
+                    source_ref=source_ref,
+                )
+
             async def _direct_sender() -> bool:
                 return await _push_direct_response(
                     channel=channel,
@@ -1191,16 +1273,18 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
                     to_user_id=to_user_id,
                     msg_id=msg_id,
                     session_id=session_id,
+                    delivery_key=direct_key,
                 )
 
             delivery = await _dispatch_flush(
                 channel=channel,
-                target_ref=_delivery_target_ref(
-                    channel, to_user_id=to_user_id, user_id=user_id, msg_id=msg_id),
+                target_ref=target_ref,
                 content=buf.content,
                 attachments=buf.attachments,
                 source_ref=source_ref,
                 sender=_direct_sender,
+                idempotency_key=direct_key,
+                payload_digest=direct_digest,
                 payload_meta={
                     **meta,
                     "user_id": user_id,

@@ -193,14 +193,47 @@ def _do_pregenerate(task_id: int):
         db.close()
 
 
-def _do_send(task_id: int):
-    """执行发送任务"""
+def _wechat_task_delivery_key(task_id: int, to_user_id: str,
+                              text: str) -> Optional[str]:
+    """R10b：定时提醒的**稳定**微信投递键（origin = ``task:{task_id}``）。
+
+    同一条提醒的重试/重放（进程重启、APScheduler 重复触发、reschedule）都得到
+    同一个 key，因此第二次会被 ``reply_deliveries`` 唯一索引抑制，不会重复发。
+    投递模块不可用时返回 None（旧路径：``send_message`` 不写账本）。
+    """
+    try:
+        from services.reply_delivery import (
+            canonical_payload_digest,
+            derive_delivery_key,
+        )
+
+        return derive_delivery_key(
+            channel="wechat",
+            target_ref=f"wechat:{to_user_id}",
+            payload_digest=canonical_payload_digest(text, None),
+            source_ref=f"task:{task_id}",
+        )
+    except Exception:  # pragma: no cover - 投递模块不可用时保持旧路径
+        return None
+
+
+def _do_send(task_id: int) -> bool:
+    """执行发送任务，返回是否成功。
+
+    R10b 接线：微信发送是**外部副作用**，DB 事务覆盖不了发送本身，因此在真实
+    发送边界传稳定 ``delivery_key``，由 ``wechat_service.send_message`` 完成
+    「``pending`` → 发送 → ``delivered``/``failed``」；失败先落 ``failed`` 再上抛
+    （这里捕获并返回 False），``delivered`` 的同 key 第二次直接抑制。
+    ``FECLAW_REPLY_DELIVERY`` 缺省关闭时 key 不落库，旧行为逐字不变。
+
+    返回值供 R10b 的 cron occurrence claim 落终态（``True``=delivered）。
+    """
     logger.debug(f"[Scheduler] _do_send called for task_id={task_id}")
     db = SessionLocal()
     try:
         task = db.query(ScheduledTask).filter(ScheduledTask.id == task_id).first()
         if not task:
-            return
+            return False
 
         # 使用预生成的内容（如果有）
         content = task.pre_generated_content or task.content
@@ -209,14 +242,23 @@ def _do_send(task_id: int):
         from services.wechat_service import wechat_service
         binding = wechat_service.get_binding_by_user(int(task.user_id), agent_hash=task.agent_hash)
         if binding and binding.ilink_user_id:
+            text = f"⏰ {content}"
+            delivery_key = _wechat_task_delivery_key(
+                task_id, binding.ilink_user_id, text)
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
                 success = loop.run_until_complete(
                     wechat_service.send_message(
                         to_user_id=binding.ilink_user_id,
-                        text=f"⏰ {content}",
+                        text=text,
                         agent_hash=task.agent_hash,
+                        delivery_key=delivery_key,
+                        delivery_meta={
+                            "task_id": task_id,
+                            "channel": "wechat",
+                            "job_type": "send",
+                        },
                     )
                 )
             finally:
@@ -224,14 +266,17 @@ def _do_send(task_id: int):
             if success:
                 mark_task_done(task_id)
                 logger.info(f"[Scheduler] Sent reminder {task_id} to user {task.user_id}")
-            else:
-                logger.warning(f"[Scheduler] Failed to send reminder {task_id}")
+                return True
+            logger.warning(f"[Scheduler] Failed to send reminder {task_id}")
+            return False
         else:
             # 无微信绑定，标记完成
             mark_task_done(task_id)
             logger.info(f"[Scheduler] No WeChat binding for user {task.user_id}, marking task {task_id} as done")
+            return True
     except Exception as e:
         logger.error(f"[Scheduler] Error sending task {task_id}: {e}")
+        return False
     finally:
         db.close()
 
