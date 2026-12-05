@@ -831,15 +831,35 @@
                     list.innerHTML = '<div class="empty-state"><div class="icon">💬</div><p>暂无活跃会话</p></div>';
                     return;
                 }
-                list.innerHTML = sessionsData.map(s => {
+                // S8（§3.9 / §3.22）：渠道前缀（[web] / [mobile]）不是正文 ——
+                // 标题只渲染 S6 服务端拆好的 topic_display；文本一律走 textContent，
+                // 不再把字段拼进 innerHTML（旧实现 `s.topic || '[web]'` 既是前缀当正文，
+                // 又是未转义插值），归档按钮也改 addEventListener（session_id 不再拼进属性）。
+                list.innerHTML = '';
+                sessionsData.forEach(s => {
                     const created = s.created_at ? new Date(s.created_at).toLocaleString('zh-CN') : '-';
-                    const topic = s.topic || '[web]';
                     const msgCount = s.message_count || 0;
-                    return '<div class="session-item">' +
-                        '<div class="info"><div class="topic">' + topic + '</div><div class="meta">' + msgCount + ' 条消息 · ' + created + '</div></div>' +
-                        '<button class="btn btn-danger btn-sm" onclick="archiveSession(\'' + s.session_id + '\')">归档</button>' +
-                    '</div>';
-                }).join('');
+
+                    const item = document.createElement('div');
+                    item.className = 'session-item';
+                    const info = document.createElement('div');
+                    info.className = 'info';
+                    const topicEl = document.createElement('div');
+                    topicEl.className = 'topic';
+                    topicEl.textContent = s.topic_display || '对话';
+                    const metaEl = document.createElement('div');
+                    metaEl.className = 'meta';
+                    metaEl.textContent = msgCount + ' 条消息 · ' + created;
+                    info.appendChild(topicEl);
+                    info.appendChild(metaEl);
+                    const btn = document.createElement('button');
+                    btn.className = 'btn btn-danger btn-sm';
+                    btn.textContent = '归档';
+                    btn.addEventListener('click', () => archiveSession(s.session_id));
+                    item.appendChild(info);
+                    item.appendChild(btn);
+                    list.appendChild(item);
+                });
             } catch (e) {
                 list.innerHTML = '<div class="empty-state"><div class="icon">❌</div><p>加载失败: ' + e.message + '</p></div>';
             }
