@@ -8,7 +8,7 @@ from datetime import datetime
 from sqlalchemy import Column, Integer, String, Text, DateTime, JSON
 from sqlalchemy.sql import func
 
-from models.database import Base
+from models.orm import Base
 
 
 class AgentBuffer(Base):

@@ -76,14 +76,8 @@ OTHER_GROUP_ID = "22222222-2222-2222-2222-222222222222"
 @pytest.fixture()
 def session_factory(tmp_path):
     """临时 SQLite 会话（真实 SQL，不是 mock）。"""
-    for _model_name in (
-        "database", "agent_profile", "agent_buffer", "chat", "chat_input",
-        "fehub", "group", "kaoxiang_models", "organization", "zentrim",
-    ):
-        try:
-            importlib.import_module(f"models.{_model_name}")
-        except ImportError:  # 可选模型缺失不阻塞资源授权测试
-            continue
+    from models.database import load_all_models
+    load_all_models()
 
     engine = create_engine(
         f"sqlite:///{tmp_path / 'resource_access.sqlite'}",

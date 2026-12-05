@@ -8,7 +8,7 @@ AppData: Key-value runtime data for mini-apps (code vs data separation)
 import uuid
 from datetime import datetime
 from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, JSON, UniqueConstraint, Index
-from models.database import Base
+from models.orm import Base
 
 
 class FePublish(Base):

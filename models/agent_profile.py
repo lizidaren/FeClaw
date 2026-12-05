@@ -3,7 +3,7 @@ AgentProfile 数据模型
 """
 from datetime import datetime
 from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean
-from models.database import Base
+from models.orm import Base
 
 
 class AgentProfile(Base):

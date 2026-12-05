@@ -667,7 +667,9 @@ def init_database(
 
     try:
         from sqlalchemy import create_engine, text
-        from models.database import Base, SessionLocal, User
+        # B1：Base/ORM 类改从纯注册层 models.orm 取，避免 init_database 额外拉起
+        # 生产默认 engine；旧的 SessionLocal 在此函数内本就未使用。
+        from models.orm import Base, User
         from utils.auth import hash_password
     except ImportError as e:
         return False, f"导入数据库模块失败：{e}"
@@ -682,10 +684,10 @@ def init_database(
 
     # 1. 建表（先 import 所有模型以确保 metadata 完整）
     try:
-        # 主 models.database 已包含大部分表
-        from models import database as _db_models  # noqa: F401
+        # Base 与大部分表来自纯注册层 models.orm；其余模型模块按需 import，
+        # 不使用 load_all_models()（避免额外登记 organizations 表，保持建表集合不变）。
+        from models.orm import ChatHistory  # noqa: F401
         from models.agent_profile import AgentProfile  # noqa: F401
-        from models.database import ChatHistory  # noqa: F401
         from models.agent_buffer import AgentBuffer  # noqa: F401
         from models.fehub import FePublish, AppData  # noqa: F401
         from models.zentrim import (  # noqa: F401

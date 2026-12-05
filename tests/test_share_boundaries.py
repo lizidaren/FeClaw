@@ -99,15 +99,8 @@ def session_factory(tmp_path):
     """临时 SQLite 会话（真实 SQL，非 mock）。"""
     # 先把所有 model 模块 import 一遍，让 Base.metadata 里的 FK 目标表齐全
     # （只 import models.database 会有 organizations 等跨模块 FK 解析失败）
-    import importlib
-    for _model_name in (
-        "database", "agent_profile", "agent_buffer", "chat", "chat_input",
-        "fehub", "group", "kaoxiang_models", "organization", "zentrim",
-    ):
-        try:
-            importlib.import_module(f"models.{_model_name}")
-        except ImportError:  # 可选模型缺失不阻塞分享边界测试
-            continue
+    from models.database import load_all_models
+    load_all_models()
 
     db_path = tmp_path / "share_boundaries.sqlite"
     engine = create_engine(
