@@ -72,11 +72,35 @@ class TestNetnsFailClosed:
 # ======================================================================
 
 class TestBwrapMinEnv:
+    # 测试侧**独立**维护的精确批准集合：bwrap 进程（PID 1）只准继承这两个
+    # 非秘密变量。绝不 import 生产 _BWRAP_MIN_ENV 再做 keys==keys 的自身比较。
+    # Q25 补线把 FECLAW_RLIMIT_MEM_MB 显式带进 PID 1 环境（setuid helper 从自身
+    # 环境读 rlimit），它是数值型配置、不是秘密，故加入批准集合。
+    APPROVED_KEYS = frozenset({"PATH", "FECLAW_RLIMIT_MEM_MB"})
+    SECRET_MARKERS = ("SECRET", "PASSWORD", "PASSWD", "TOKEN", "KEY",
+                      "CREDENTIAL", "DATABASE_URL", "DSN")
+
     def test_min_env_contains_no_secrets(self):
         from services.sandbox_manager import _BWRAP_MIN_ENV
-        assert set(_BWRAP_MIN_ENV.keys()) == {"PATH"}
-        for secret in ("JWT_SECRET", "DATABASE_URL", "TENCENT_COS_SECRET_KEY"):
+        keys = set(_BWRAP_MIN_ENV.keys())
+
+        # 默认拒绝（精确）：任何未经批准的新变量都会变红；两个批准变量缺一也红。
+        assert keys == self.APPROVED_KEYS, (
+            "bwrap PID1 环境偏离批准集合：多=%s 缺=%s"
+            % (sorted(keys - self.APPROVED_KEYS), sorted(self.APPROVED_KEYS - keys))
+        )
+        # 无秘密不变量：显式点名 + 名字片段启发式双保险。
+        for secret in ("JWT_SECRET", "DATABASE_URL", "TENCENT_COS_SECRET_KEY",
+                       "TENCENT_COS_SECRET_ID", "OPENAI_API_KEY",
+                       "AWS_SECRET_ACCESS_KEY"):
             assert secret not in _BWRAP_MIN_ENV
+        assert not any(m in k.upper() for k in keys for m in self.SECRET_MARKERS)
+        # 行为断言：rlimit 只是数值型配置值，不得夹带任何秘密/非数值内容。
+        rlimit = _BWRAP_MIN_ENV["FECLAW_RLIMIT_MEM_MB"]
+        assert rlimit.lstrip("+-").isdigit(), (
+            "rlimit 值应为纯数字字符串，不得含秘密或非数值内容: %r" % rlimit
+        )
+        assert not any(m in rlimit.upper() for m in self.SECRET_MARKERS)
 
     def test_execute_with_bwrap_passes_min_env(self):
         from services.sandbox_manager import SandboxManager, _BWRAP_MIN_ENV
