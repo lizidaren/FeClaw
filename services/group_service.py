@@ -1294,5 +1294,15 @@ class GroupDispatchService:
         return owned
 
 
-# Global singleton
+# B4：进程级单例登记（符号核查 §2 / 方案 A.3）—— 唯一长生命周期且持有
+# _running_tasks / _round_active 的群聊派发实例。routers/group.py:420 与
+# reply_buffer_tools._send_to_group 必须解析到这同一个对象，不得每请求新建。
+# app_runtime.py 以「按模块路径惰性 import + 取模块级单例」集中登记；本模块
+# 只提供登记钩子，不改活跃派发链（_running_tasks / _round_active / MAX_ROUNDS /
+# on_message 语义全部保持原样）。
 group_dispatch_service = GroupDispatchService()
+
+
+def get_registered_group_dispatch_service():
+    """B4 登记钩子：返回唯一模块级单例（不新建实例），供 app_runtime 惰性取用。"""
+    return group_dispatch_service

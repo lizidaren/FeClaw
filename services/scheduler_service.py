@@ -36,7 +36,11 @@ logger = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────────────────
 
 
-# 全局调度器引用（由 main.py 注入）
+# B4：全局调度器引用 —— APScheduler 当前未启用，set_scheduler() 是孤儿
+# （全仓 0 调用点、AsyncIOScheduler 从未实例化/start），_scheduler 恒为 None。
+# 已由 app_runtime.py 以「按模块路径惰性 import」作为进程级单例登记（孤儿状态，
+# 不迁移注入点、不删 apscheduler 依赖）。实际在跑的定时来源是 CoprocessorService
+# 的自建 asyncio 轮询（interrupt_controller.py:543,593-616），非 APScheduler。
 _scheduler = None
 
 

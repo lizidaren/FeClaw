@@ -31,9 +31,15 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import importlib
+import inspect
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, Optional
+from enum import Enum
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+# B4 新增的 importlib / inspect / Enum 均为标准库，顶层零副作用；本模块仍不在
+# 顶层 import config / models.database / 任何业务单例模块（与 B2 约束一致）。
 
 # ── 类型注解（仅 TYPE_CHECKING，运行期不求值，避免顶层 import 副作用）────────
 # Database / KaoXiangDatabase 只作为字符串注解使用；真实对象在下方惰性构造。
@@ -51,6 +57,16 @@ __all__ = [
     "default_lock_db_path",
     "default_vector_root",
     "default_kaoxiang_db_path",
+    # ── R1b-B4：进程级单例登记 / 关闭归属 / 群聊双路径收口 ──
+    "SingletonKey",
+    "ResourceKey",
+    "SingletonSpec",
+    "PROCESS_SINGLETONS",
+    "CLOSE_ORDER",
+    "NOT_REGISTERED_NOTES",
+    "register_process_singletons",
+    "resolve_group_dispatch_service",
+    "close_runtime_singletons",
 ]
 
 
@@ -329,3 +345,313 @@ def create_test_runtime(tmp_path) -> Runtime:
         vector_root=vector_root,
         kaoxiang_db_path=kaoxiang_path,
     )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# R1b-B4 — 进程级单例登记 / 关闭归属 / 群聊双路径状态收口
+#
+# 设计取舍（方案附录 A v1.2 §A.3 / 符号核查 §1 scheduler、§2 GroupDispatch、
+# §6 与 R1b 复核不一致）：
+#   * 本轮「只登记、只收编、只隔离启停」，**不替换**单例的业务语义，不把
+#     set_scheduler() 当活跃注入点迁移，不为每个 app 新建独立实例（那是
+#     R7/R8/R10 的权威替换）。进程级单例仍是进程全局对象。
+#   * 集中式低侵入登记：在 app_runtime.py 用「按模块路径惰性 import + 取
+#     模块级单例」描述全部单例（PROCESS_SINGLETONS），业务模块除注释/钩子外
+#     一个都不改。惰性 import 保证 `import app_runtime` 顶层零副作用。
+#   * 「关闭归属」：Runtime.singletons 是 per-app 的独立 dict；lifespan
+#     shutdown 只经 close_runtime_singletons(runtime) 遍历**本 app** 注册表
+#     里的 close callable，不直接 import 模块级全局。两个 app 同进程各一份
+#     注册表，关闭一个不触碰另一个（用 fake close 记录器验证）。
+#   * 已知边界（如实登记，不假装完成）：真实单例是共享进程对象，两个生产
+#     app 都登记同一个对象时，关闭仍会作用于共享本体；per-app 独立实例属
+#     权威替换，留 R7/R8/R10。见 NOT_REGISTERED_NOTES。
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class SingletonKey(str, Enum):
+    """进程级单例「登记清单」的枚举键（值即 runtime.singletons 的键名）。"""
+
+    GROUP_DISPATCH = "group_dispatch_service"           # 唯一持活跃状态，双路径收口目标
+    LLM_SERVICE = "llm_service"                         # 共享 httpx.AsyncClient
+    WECHAT_SERVICE = "wechat_service"                   # 单例 + polling
+    WORK_SESSION_MANAGER = "work_session_manager"        # 类句柄（_instance）
+    INTERRUPT_CONTROLLER = "interrupt_controller"        # 类句柄（_instance）
+    COPROCESSOR = "coprocessor_service"                 # 类句柄（_agents + 自建 asyncio 轮询）
+    APPROVAL_SERVICE = "approval_service"                # 类句柄（_instance/_requests/_cleanup_task）
+    WS_ROOM = "ws_room"                                 # WSRoom() 模块级实例
+    SANDBOX_FILE_LOCK = "sandbox_file_lock_manager"     # 类句柄（_file_lock_manager）
+    SCHEDULER_SERVICE = "scheduler_service._scheduler"  # 模块句柄（_scheduler 恒 None / 孤儿）
+    AGENT_TIMER = "agent_timer_service._scheduler"      # 模块句柄（_scheduler 恒 None / 孤儿）
+    RERANK_CLIENT = "rerank_shared_client"              # 模块句柄（_shared_rerank_client 惰性）
+    REDIS_CLIENT = "redis_client"                       # 模块句柄（_pool/_client 惰性）
+
+
+class ResourceKey(str, Enum):
+    """「app 级资源关闭归属」键。runtime.singletons 中这些键的值必须是零参
+    close callable（同步或异步）。close_runtime_singletons 按 CLOSE_ORDER 依次
+    调用；未登记的键一律跳过。与目录键（SingletonKey）命名空间分离，避免冲突。"""
+
+    COPROCESSOR = "close:coprocessor"
+    WECHAT_POLLING = "close:wechat_polling"
+    WECHAT_SESSION = "close:wechat_session"
+    LLM_HTTP_CLIENT = "close:llm_http_client"
+    RERANK_HTTP_CLIENT = "close:rerank_http_client"
+    REDIS = "close:redis"
+
+
+@dataclass(frozen=True)
+class SingletonSpec:
+    """一条登记说明：从哪个模块惰性解析哪个属性，以及状态/理由。
+
+    * ``attr=None``：登记「模块句柄」本身（用于恒 None / 惰性重绑定的模块级
+      全局，如 _scheduler / _shared_rerank_client / redis pool —— 存模块句柄
+      而不是值快照，避免过期）。
+    * ``status``：registered / orphan / not_registered（诚实标注，不假装完成）。
+    """
+
+    module: str
+    attr: Optional[str]
+    status: str
+    note: str
+
+
+# 登记清单（按符号核查 §1 / §2 / §6 与 B2 交接，不遗漏、不过度）。
+# 惰性 import 路径：顶层不触发任何业务模块加载。
+PROCESS_SINGLETONS: Dict[SingletonKey, SingletonSpec] = {
+    SingletonKey.GROUP_DISPATCH: SingletonSpec(
+        "services.group_service", "group_dispatch_service", "registered",
+        "唯一长生命周期且持 _running_tasks/_round_active 的单例（:1293）；"
+        "routers/group.py:420 与 reply_buffer_tools._send_to_group 必须解析到同一对象，"
+        "不得每请求新建（符号核查 §2 / 方案 A.3）。",
+    ),
+    SingletonKey.LLM_SERVICE: SingletonSpec(
+        "services.llm_service", "llm_service", "registered",
+        "共享 httpx.AsyncClient（:1220）；close_http_client()。",
+    ),
+    SingletonKey.WECHAT_SERVICE: SingletonSpec(
+        "services.wechat_service", "wechat_service", "registered",
+        "WeChatService 单例（:2312）+ polling（:46-55）；stop_all_polling()/close_session()。",
+    ),
+    SingletonKey.WORK_SESSION_MANAGER: SingletonSpec(
+        "services.interrupt_controller", "WorkSessionManager", "registered",
+        "类句柄；_instance（:110）惰性创建，登记类而非值快照。",
+    ),
+    SingletonKey.INTERRUPT_CONTROLLER: SingletonSpec(
+        "services.interrupt_controller", "InterruptController", "registered",
+        "类句柄；_instance（:167）惰性创建。",
+    ),
+    SingletonKey.COPROCESSOR: SingletonSpec(
+        "services.interrupt_controller", "CoprocessorService", "registered",
+        "类句柄；_agents（:536）。实际在跑的定时来源是它自建的 asyncio 轮询"
+        "（:543,593-616 while True + sleep(10)），**不是 APScheduler**；"
+        "restart_all()/stop() 由 lifespan 经本注册表收编启停。",
+    ),
+    SingletonKey.APPROVAL_SERVICE: SingletonSpec(
+        "services.approval_service", "ApprovalService", "registered",
+        "类句柄；_instance / _requests / _cleanup_task（:109-131）惰性。",
+    ),
+    SingletonKey.WS_ROOM: SingletonSpec(
+        "routers.client_ws", "manager", "registered",
+        "manager = WSRoom()（:172）模块级实例。",
+    ),
+    SingletonKey.SANDBOX_FILE_LOCK: SingletonSpec(
+        "services.sandbox_manager", "SandboxManager", "registered",
+        "类句柄；_file_lock_manager 类级单例（:121-122），B2 未隔离，"
+        "首次实例化用默认 runtime 路径；权威隔离留后续。",
+    ),
+    SingletonKey.SCHEDULER_SERVICE: SingletonSpec(
+        "services.scheduler_service", None, "orphan",
+        "模块句柄；_scheduler（:40）当前恒 None，set_scheduler() 是孤儿"
+        "（全仓 0 调用点、AsyncIOScheduler 从未实例化/start）。"
+        "只登记、不迁移注入点、不删 apscheduler 依赖。",
+    ),
+    SingletonKey.AGENT_TIMER: SingletonSpec(
+        "services.agent_timer_service", None, "orphan",
+        "模块句柄；_scheduler（:15）当前恒 None；set_scheduler() 孤儿。仅登记。",
+    ),
+    SingletonKey.RERANK_CLIENT: SingletonSpec(
+        "services.rerank_service", None, "registered",
+        "模块句柄；_shared_rerank_client（:15）惰性（默认 None）。"
+        "close 经 close_rerank_client()；能集中惰性登记故登记。",
+    ),
+    SingletonKey.REDIS_CLIENT: SingletonSpec(
+        "services.redis_client", None, "registered",
+        "模块句柄；_pool/_client（:20-22）惰性。close 经 disconnect()；"
+        "能集中惰性登记故登记。",
+    ),
+}
+
+
+# 明确「未登记 / 未改」清单（交给后续或按方案刻意不动，不假装完成）：
+NOT_REGISTERED_NOTES: Tuple[Tuple[str, str], ...] = (
+    (
+        "GroupDispatchService() 每请求新实例（routers/group.py:208/326/347/371/457；"
+        "reply_buffer_tools.py 旧 :188）",
+        "纯 DB/鉴权的短生命周期实例，按方案 A.3 刻意不登记；"
+        "B4 只收口 :188 的 flush 路径到唯一单例。",
+    ),
+    (
+        "set_scheduler() ×2 / 两个 _scheduler 作为『活跃注入点』",
+        "孤儿：全仓 0 调用点、AsyncIOScheduler 从未实例化/start；"
+        "只登记(None 快照/模块句柄)，不迁移、不删依赖、不改 set_scheduler。",
+    ),
+    (
+        "GroupDispatchService V1 死簇（_call_llm_with_tools / _session_memory / "
+        "build_context / _compact_context / _execute_group_tool ...）",
+        "符号核查 §3 / 方案 A.4：R11c 删除清单，B4 不触碰。",
+    ),
+    (
+        "FUSE 挂载 / DNS / 进程补丁 / 两个 cleanup 协程",
+        "前者是 lifespan 本地 fuse_mounted 标志（非进程级单例）；"
+        "后者已由 B2 纳入 per-app runtime.tasks，不重复登记。",
+    ),
+    (
+        "LLM/WeChat/Redis/协处理器 的『每-app 独立实例』本体",
+        "权威替换留 R7/R8/R10；B4 只登记 + 收编启停路由，不改业务语义。",
+    ),
+)
+
+
+# 关闭归属顺序（与旧 lifespan 逐资源清理顺序一致；FUSE 卸载是本地标志，
+# 不在此列，仍由 main.lifespan 单独处理）。
+CLOSE_ORDER: Tuple[ResourceKey, ...] = (
+    ResourceKey.COPROCESSOR,
+    ResourceKey.WECHAT_POLLING,
+    ResourceKey.LLM_HTTP_CLIENT,
+    ResourceKey.RERANK_HTTP_CLIENT,
+    ResourceKey.WECHAT_SESSION,
+    ResourceKey.REDIS,
+)
+
+
+def _resolve_spec(spec: SingletonSpec) -> Any:
+    """按模块路径惰性 import 并取模块级单例 / 类句柄 / 模块句柄。"""
+    mod = importlib.import_module(spec.module)
+    return getattr(mod, spec.attr) if spec.attr else mod
+
+
+def _build_owned_closers(singletons: Dict[str, Any]) -> Dict[str, Callable]:
+    """从已登记的目录项组装「零参 close callable」（关闭归属）。
+
+    每个 closer 绑定本 runtime 注册表里解析到的对象；缺方法/不可调用即跳过，
+    绝不回退到模块级全局。返回 {ResourceKey.value: closer}。
+    """
+    closers: Dict[str, Callable] = {}
+
+    cp = singletons.get(SingletonKey.COPROCESSOR.value)
+    if cp is not None and hasattr(cp, "_agents"):
+        async def _stop_all_agents(_cp=cp):
+            for agent_hash in list(_cp._agents.keys()):
+                await _cp.stop(agent_hash)
+        closers[ResourceKey.COPROCESSOR.value] = _stop_all_agents
+
+    wx = singletons.get(SingletonKey.WECHAT_SERVICE.value)
+    if wx is not None:
+        for spec_key, method in (
+            (ResourceKey.WECHAT_POLLING, "stop_all_polling"),
+            (ResourceKey.WECHAT_SESSION, "close_session"),
+        ):
+            fn = getattr(wx, method, None)
+            if callable(fn):
+                closers[spec_key.value] = fn
+
+    llm = singletons.get(SingletonKey.LLM_SERVICE.value)
+    if llm is not None:
+        fn = getattr(llm, "close_http_client", None)
+        if callable(fn):
+            closers[ResourceKey.LLM_HTTP_CLIENT.value] = fn
+
+    rerank = singletons.get(SingletonKey.RERANK_CLIENT.value)
+    if rerank is not None:
+        fn = getattr(rerank, "close_rerank_client", None)
+        if callable(fn):
+            closers[ResourceKey.RERANK_HTTP_CLIENT.value] = fn
+
+    redis = singletons.get(SingletonKey.REDIS_CLIENT.value)
+    if redis is not None:
+        fn = getattr(redis, "disconnect", None)
+        if callable(fn):
+            closers[ResourceKey.REDIS.value] = fn
+
+    return closers
+
+
+def register_process_singletons(runtime: Runtime) -> Dict[str, Any]:
+    """把进程级单例登记进**本 app** 的 ``runtime.singletons``。
+
+    * 目录项（SingletonKey.*.value）：惰性 import 后存对象 / 类句柄 / 模块句柄；
+    * 拥有项（ResourceKey.*.value）：零参 close callable，供关闭归属使用；
+    * 已存在的键不覆盖（测试可先注入 fake closer / 隔离标记）；
+    * 单个模块 import 失败只跳过该项并记日志，绝不阻断启动、也不回退全局。
+
+    由 main.lifespan 在正常启动分支调用一次；测试 app 的 lifespan 空转，
+    不触发本函数，故注册表天然为空、不连真实服务。
+    """
+    import logging as _logging
+    log = _logging.getLogger(__name__)
+    s = runtime.singletons
+    for key, spec in PROCESS_SINGLETONS.items():
+        if spec.status == "not_registered" or key.value in s:
+            continue
+        try:
+            s[key.value] = _resolve_spec(spec)
+        except Exception as exc:  # noqa: BLE001 —— 可选模块缺失，跳过登记
+            log.warning("[B4] register %s skipped: %s", key.value, type(exc).__name__)
+    for rkey, closer in _build_owned_closers(s).items():
+        if rkey not in s:
+            s[rkey] = closer
+    return s
+
+
+def resolve_group_dispatch_service():
+    """群聊双路径状态收口的**唯一入口**：返回 Runtime 登记的同一模块级单例。
+
+    * 优先用 ``get_runtime().singletons`` 里已登记的 GROUP_DISPATCH；
+    * 未登记（如 create_test_runtime 空注册表）则惰性 import 模块级单例并
+      缓存进本 runtime 的注册表（Runtime 冻结但 dict 内容可变）；
+    * **绝不** ``GroupDispatchService()`` 新建实例 —— 新实例持空
+      ``_running_tasks`` / ``_round_active``，会让去重/级联守卫与 finally 在
+      router(user→群) 与 flush(agent→群) 两条路径间失效（符号核查 §2）。
+    """
+    rt = get_runtime()
+    key = SingletonKey.GROUP_DISPATCH.value
+    svc = rt.singletons.get(key)
+    if svc is not None:
+        return svc
+    mod = importlib.import_module(
+        PROCESS_SINGLETONS[SingletonKey.GROUP_DISPATCH].module
+    )
+    getter = getattr(mod, "get_registered_group_dispatch_service", None)
+    svc = getter() if callable(getter) else getattr(mod, "group_dispatch_service")
+    rt.singletons[key] = svc
+    return svc
+
+
+async def close_runtime_singletons(
+    runtime: Runtime, *, logger=None
+) -> List[Tuple[str, str]]:
+    """关闭一个 app 登记并拥有的进程级单例资源，**只作用于传入 runtime**。
+
+    逐个资源独立 try/except（与旧 lifespan 逐资源清理一致），await 协程结果，
+    缺 closer / 不可调用一律跳过；返回 [(name, "closed"|"skipped"|"error")]。
+    隔离边界：只遍历 ``runtime.singletons`` 的 CLOSE_ORDER 键，关闭一个 app
+    不触碰同进程另一个 app 的注册表（用 fake close 记录器可验证）。
+    """
+    import logging as _logging
+    log = logger or _logging.getLogger(__name__)
+    results: List[Tuple[str, str]] = []
+    s = runtime.singletons
+    for key in CLOSE_ORDER:
+        closer = s.get(key.value)
+        if not callable(closer):
+            results.append((key.value, "skipped"))
+            continue
+        try:
+            result = closer()
+            if inspect.isawaitable(result):
+                await result
+            results.append((key.value, "closed"))
+        except Exception as exc:  # noqa: BLE001 —— 单个资源失败不阻塞其余
+            log.warning("[B4] close %s failed: %s", key.value, type(exc).__name__)
+            results.append((key.value, "error"))
+    return results

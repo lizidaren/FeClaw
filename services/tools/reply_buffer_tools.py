@@ -185,8 +185,12 @@ async def _send_to_group(
     attachments: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """走 group_service.on_message 把消息入库（async 版本，可在 async 上下文被 await）。"""
-    from services.group_service import GroupDispatchService
-    svc = GroupDispatchService()
+    # B4：群聊双路径状态收口 —— 解析 Runtime 登记的同一模块级单例，不再每请求
+    # 新建 GroupDispatchService()（新实例持空 _running_tasks/_round_active，会让
+    # 去重/级联守卫与 finally 在 router(user→群, routers/group.py:420) 与
+    # flush(agent→群) 两条 on_message 路径间失效；符号核查 §2 / 方案 A.3）。
+    import app_runtime
+    svc = app_runtime.resolve_group_dispatch_service()
     msg_id = await svc.on_message(
         group_id=group_id,
         sender_type="agent",

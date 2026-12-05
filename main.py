@@ -144,7 +144,9 @@ async def lifespan(app: FastAPI):
     if runtime is None:
         runtime = app_runtime.get_runtime()
 
-    from services.wechat_service import wechat_service
+    # B4：wechat_service 等进程级单例不再在此 import 全局，改由下面的
+    # register_process_singletons(runtime) 登记进本 app 的 runtime.singletons，
+    # 启停只经该注册表（关闭一个 app 不触碰同进程另一个 app）。
 
     # 启动时
     logger.info("Starting FeClaw Gateway...")
@@ -200,6 +202,13 @@ async def lifespan(app: FastAPI):
     if not settings.JWT_SECRET:
         logger.critical("JWT_SECRET 未配置！请在 .env 中设置 JWT_SECRET")
         raise RuntimeError("JWT_SECRET is required but not set")
+
+    # B4：把进程级单例登记进「本 app」的 runtime.singletons，并组装 app 级
+    # close 归属；启停都只作用于这个 registry（关闭一个 app 不触碰另一个 app）。
+    # 真实单例仍是进程全局对象，每-app 独立实例留 R7/R8/R10（权威替换）。
+    # 注：测试 app 的 lifespan 在上面已空转 return，不会走到这里，注册表保持
+    # 为空、不连真实服务；两个 cleanup 协程仍由 B2 走 runtime.tasks（不重复）。
+    app_runtime.register_process_singletons(runtime)
 
     # T20a：启动期不再检测配置后自动创建/重置 admin，也不再打印口令。
     # 首次部署用 scripts/bootstrap_admin.py --create（显式、只打印一次）。
@@ -285,10 +294,17 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Template seeding failed (table may not exist yet): {e}")
 
     # Agent V2: 启动所有 IM Agent 的协处理器（cron / file_watch）
+    # B4：从本 app 的 runtime.singletons 取协处理器类句柄（启停归属收编），
+    # 不直接 import 模块级全局；未登记（如注入隔离 runtime）则本 app 不启动。
     try:
-        from services.interrupt_controller import CoprocessorService
-        started = await CoprocessorService.restart_all()
-        logger.info(f"[Coprocessor] lifespan 启动了 {started} 个 IM Agent 协处理器")
+        coprocessor = runtime.singletons.get(
+            app_runtime.SingletonKey.COPROCESSOR.value
+        )
+        if coprocessor is None:
+            logger.info("[Coprocessor] 本 app 未登记 CoprocessorService，跳过 restart_all")
+        else:
+            started = await coprocessor.restart_all()
+            logger.info(f"[Coprocessor] lifespan 启动了 {started} 个 IM Agent 协处理器")
     except Exception as e:
         logger.warning(f"[Coprocessor] restart_all 启动失败: {e}")
 
@@ -396,28 +412,24 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        # B2：cancel + await 本 app 监管的全部后台任务（替代上面两个裸任务的手工取消）。
+        # B2：cancel + await 本 app 监管的全部后台任务（两个 cleanup 协程），
+        # 替代上面两个裸任务的手工取消；关闭一个 app 不影响另一个 app 的任务。
         await runtime.tasks.shutdown()
 
-        # Agent V2: 停止所有协处理器
-        try:
-            from services.interrupt_controller import CoprocessorService
-            for agent_hash in list(CoprocessorService._agents.keys()):
-                await CoprocessorService.stop(agent_hash)
-            logger.info("[Coprocessor] 全部停止")
-        except Exception as e:
-            logger.warning(f"[Coprocessor] shutdown stop error: {e}")
         # 关闭时（无论启动是否成功，已挂载的资源都尝试清理）
         logger.info("Shutting down FeClaw Gateway...")
 
-        # 停止所有微信 polling
-        try:
-            await wechat_service.stop_all_polling()
-            logger.info("WeChat polling stopped")
-        except Exception as e:
-            logger.error(f"Failed to stop WeChat polling: {e}")
+        # B4：进程级单例「关闭归属」收编 —— 协处理器 / 微信 polling+session /
+        # LLM HTTP client / rerank client / redis 的 close 全部改为从
+        # app.state.runtime.singletons 取本 app 登记的 close callable，逐资源
+        # 独立 try/except + await。不再直接 import 模块级全局 close；关闭一个
+        # app 只作用于它自己的注册表，不触碰同进程另一个 app（fake 记录器已在
+        # tests/test_runtime_singletons.py 验证）。真实单例仍是进程全局对象，
+        # 每-app 独立实例留 R7/R8/R10（权威替换，B4 只登记不替换）。
+        closed = await app_runtime.close_runtime_singletons(runtime, logger=logger)
+        logger.info("[B4] app-owned singletons closed: %s", closed)
 
-        # 卸载 FUSE
+        # 卸载 FUSE（本地 fuse_mounted 标志，非进程级单例；保持原语义）
         if fuse_mounted:
             try:
                 from services.vfs_fuse_daemon import unmount_fuse
@@ -425,35 +437,6 @@ async def lifespan(app: FastAPI):
                 logger.info("FUSE daemon stopped")
             except Exception as e:
                 logger.error(f"Failed to unmount FUSE at {settings.FUSE_MOUNT_DIR}: {e}")
-
-        # 关闭共享 HTTP 客户端
-        try:
-            from services.llm_service import llm_service
-            await llm_service.close_http_client()
-            logger.info("LLM HTTP client closed")
-        except Exception as e:
-            logger.error(f"Failed to close LLM HTTP client: {e}")
-
-        try:
-            from services.rerank_service import close_rerank_client
-            await close_rerank_client()
-            logger.info("Rerank HTTP client closed")
-        except Exception as e:
-            logger.error(f"Failed to close Rerank HTTP client: {e}")
-
-        try:
-            await wechat_service.close_session()
-            logger.info("WeChat HTTP session closed")
-        except Exception as e:
-            logger.error(f"Failed to close WeChat HTTP session: {e}")
-
-        # 断开 Redis 连接
-        try:
-            from services.redis_client import disconnect
-            await disconnect()
-            logger.info("Redis disconnected")
-        except Exception as e:
-            logger.error(f"Redis disconnect failed: {e}")
 
 
 # 创建应用
