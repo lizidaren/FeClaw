@@ -80,19 +80,19 @@ def _group_single_tx_enabled() -> bool:
 
 def _delivery_target_ref(channel: str, *, group_id: Optional[str] = None,
                          to_user_id: Optional[str] = None,
-                         user_id: Optional[int] = None,
-                         msg_id: Optional[str] = None) -> str:
+                         user_id: Optional[int] = None) -> str:
     """把 flush 的目标解析成**稳定**的 target_ref（不含正文、不含时间）。
 
     idempotency key 里的 target 部分必须与「同一目标」一一对应，否则重试会被
     误判成一次新投递；这里只用渠道 + 平台侧标识。
+
+    R11c：desktop 分支已删除（``_desktop_target_ref`` 取代，flush 的 desktop
+    分支不再经过本函数）。本函数只剩 group / wechat / web 三个渠道。
     """
     if channel == "group":
         return f"group:{group_id or '-'}"
     if channel == "wechat":
         return f"wechat:{to_user_id or '-'}"
-    if channel == "desktop":
-        return f"desktop:{user_id if user_id is not None else (msg_id or '-')}"
     return f"{channel}:{user_id if user_id is not None else '-'}"
 
 
@@ -1353,8 +1353,7 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
                 )
             else:
                 target_ref = _delivery_target_ref(
-                    channel, to_user_id=to_user_id, user_id=user_id,
-                    msg_id=msg_id)
+                    channel, to_user_id=to_user_id, user_id=user_id)
             direct_key = None
             direct_digest = None
             if channel in ("wechat", "desktop"):
