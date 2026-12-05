@@ -27,6 +27,7 @@ from sqlalchemy.orm import sessionmaker
 logger = logging.getLogger(__name__)
 
 from config import settings, DATABASE_URL
+from models.schema_version import SCHEMA_VERSION  # R11b c2：常量在 models 层
 
 
 # ── 可构造 DB 工厂（B2）────────────────────────────────────────────────────
@@ -72,8 +73,6 @@ class Database:
         # “版本缺失”。既有库绝不在这里补版本 —— 那等于用启动过程冒充迁移。
         if fresh:
             try:
-                from services.schema_version import SCHEMA_VERSION
-
                 with self.session_factory() as _db:
                     exists = _db.query(SchemaVersion).first()
                     if exists is None:

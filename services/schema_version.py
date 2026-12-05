@@ -26,7 +26,10 @@ from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
 # 当前代码期望的 schema 版本。迁移脚本每加一批 expand 步骤时 +1。
-SCHEMA_VERSION = 1
+# R11b c2：常量本体已下移到 ``models/schema_version.py``（消除 models → services
+# 反向依赖）；此处**再导出**，所有既有调用方（含 ``from services.schema_version
+# import SCHEMA_VERSION``）无需改动，值仍为 1（不递增版本号）。
+from models.schema_version import SCHEMA_VERSION  # noqa: F401  (re-export)
 
 # 版本表 /ready 也会读（main.py: READY_SCHEMA_VERSION_TABLE）。
 SCHEMA_VERSION_TABLE = "schema_version"

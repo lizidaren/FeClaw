@@ -236,6 +236,26 @@ def test_services_layer_has_no_router_dependency_after_r11b_c1():
     assert completed.returncode == (1 if payload["violations"] else 0)
 
 
+def test_repository_reaches_zero_violations_after_r11b():
+    """R11b 收口（c1 端口 + c2 常量下移）后：依赖方向必须真正归零。
+
+    与 ``test_repository_report_is_self_consistent`` 的分工：那个只证明
+    「计数 = 清单长度」，不把当前债伪装成 0；本用例证明 11 条反向依赖已全部
+    拆除（strict exit 0）。任一反向 import 回归都会以具体 ``path:line target``
+    失败，而不是只看到数字变大。
+    """
+    completed, payload = _run_json(REPO_ROOT, "--strict")
+
+    assert payload["violations"] == 0, [
+        f"{finding['path']}:{finding['line']} -> {finding['target']}"
+        for finding in payload["findings"]
+    ]
+    assert payload["by_file"] == {}
+    assert payload["files"] == 0
+    assert completed.returncode == 0
+    assert payload["ok"] is True
+
+
 def test_every_rule_is_reported_on_the_positive_sample(tmp_path):
     root = _make_positive_sample(tmp_path)
 
