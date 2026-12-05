@@ -349,6 +349,13 @@ class Settings(BaseSettings):
     # cron 本来就不会触发；本 flag 只是去重能力的开关，不负责「让 cron 跑起来」。
     FECLAW_CRON_OCCURRENCE_DEDUP: bool = False
 
+    # ─── 群聊单事务发送（R10a）────────────────────────────────────────────
+    # 开启（且 FECLAW_REPLY_DELIVERY 同时开启）后，群聊 flush 把
+    # 「reply_deliveries pending → GroupMessage → 条件消费 buffer → delivered」
+    # 合并进同一事务；任一步失败整笔回滚。成员分发/回链在 commit 之后。
+    # **缺省关闭 = 旧的三事务路径逐字不变**。
+    FECLAW_GROUP_SEND_SINGLE_TX: bool = False
+
     # 日志配置
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"

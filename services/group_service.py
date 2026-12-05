@@ -101,44 +101,106 @@ class GroupDispatchService:
         mentions: Optional[List[str]] = None,
         attachments: Optional[List[Dict]] = None,
         message_type: str = "text",
+        session: Optional[Session] = None,
+        run_id: Optional[str] = None,
+        dispatch: bool = True,
     ) -> str:
         """
         Handle an incoming group message from any channel.
 
         Returns the message ID of the saved message.
+
+        R10a：``session`` 给定时使用调用方的**外部事务** —— 只 ``add + flush``，
+        不 commit、不 close、也不在这里分发成员。这样 flush 边界可以把
+        「delivery pending → GroupMessage → 消费草稿 → delivered」放进同一事务，
+        异常整笔回滚；调用方 commit 之后必须自己调用
+        :meth:`dispatch_after_commit` 分发成员（LLM/IRQ 不能占着写事务）。
+        缺省 ``session=None`` 时行为与旧路径逐字一致：自己开关 session、commit
+        之后才分发。``run_id`` 只用于日志/来源归因（权威来源仍是 R6 的
+        ``current_budget_ledger()``，这里不新建第二套 run 上下文）。
         """
-        # 1. Save GroupMessage to DB
-        db = SessionLocal()
-        try:
-            msg_id = str(_uuid.uuid4())
-            msg = GroupMessage(
-                id=msg_id,
+        if session is not None:
+            msg_id = self._insert_group_message(
+                session,
                 group_id=group_id,
                 sender_type=sender_type,
                 sender_hash=sender_hash,
                 content=content,
-                message_type=message_type,
+                mentions=mentions,
                 attachments=attachments,
-                mentions=mentions or [],
-                round=0,
-                created_at=datetime.utcnow(),
+                message_type=message_type,
             )
-            db.add(msg)
+            # 不 commit：由持有事务的调用方提交；flush 让同事务后续步骤能读到行。
+            session.flush()
+            logger.info(
+                f"[GroupDispatch] group={group_id} sender={sender_type}:{sender_hash} "
+                f"content_len={len(content)}, mentions={mentions}, "
+                f"run_id={run_id} (external session, deferred commit)"
+            )
+            return msg_id
+
+        # 1. Save GroupMessage to DB
+        db = SessionLocal()
+        try:
+            msg_id = self._insert_group_message(
+                db,
+                group_id=group_id,
+                sender_type=sender_type,
+                sender_hash=sender_hash,
+                content=content,
+                mentions=mentions,
+                attachments=attachments,
+                message_type=message_type,
+            )
             db.commit()
 
             logger.info(
                 f"[GroupDispatch] group={group_id} sender={sender_type}:{sender_hash} "
-                f"content_len={len(content)}, mentions={mentions}"
+                f"content_len={len(content)}, mentions={mentions}, run_id={run_id}"
             )
 
             # 2. Dispatch to members
             #    - Classic Agents → via async dispatch_to_members
             #    - IM Agents → await ChatService directly
-            await self._dispatch_after_message(group_id, sender_hash)
+            if dispatch:
+                await self._dispatch_after_message(group_id, sender_hash)
 
             return msg_id
         finally:
             db.close()
+
+    def _insert_group_message(
+        self,
+        db: Session,
+        *,
+        group_id: str,
+        sender_type: str,
+        sender_hash: str,
+        content: str,
+        mentions: Optional[List[str]],
+        attachments: Optional[List[Dict]],
+        message_type: str,
+    ) -> str:
+        """构造并 ``add`` 一条 GroupMessage（不 commit；事务由调用方持有）。"""
+        msg_id = str(_uuid.uuid4())
+        msg = GroupMessage(
+            id=msg_id,
+            group_id=group_id,
+            sender_type=sender_type,
+            sender_hash=sender_hash,
+            content=content,
+            message_type=message_type,
+            attachments=attachments,
+            mentions=mentions or [],
+            round=0,
+            created_at=datetime.utcnow(),
+        )
+        db.add(msg)
+        return msg_id
+
+    async def dispatch_after_commit(self, group_id: str, sender_hash: str):
+        """R10a：外部事务提交后由调用方触发成员分发（LLM/IRQ 在写事务之外）。"""
+        await self._dispatch_after_message(group_id, sender_hash)
 
     # ========== Dispatch ==========
 

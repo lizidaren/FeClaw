@@ -22,6 +22,7 @@ import json
 import hashlib
 import logging
 import contextvars
+import os
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -35,6 +36,46 @@ logger = logging.getLogger(__name__)
 
 
 # ============== 投递边界（R9 / T09） ==============
+
+GROUP_SEND_SINGLE_TX_ENV = "FECLAW_GROUP_SEND_SINGLE_TX"
+_FLAG_TRUE = {"1", "true", "yes", "on"}
+_FLAG_FALSE = {"0", "false", "no", "off"}
+
+
+def group_send_single_tx_enabled(environ: Optional[Dict[str, str]] = None) -> bool:
+    """群聊单事务发送 flag（**缺省关闭** = 旧的三事务路径逐字不变）。
+
+    优先级：环境变量 ``FECLAW_GROUP_SEND_SINGLE_TX`` 显式值 >
+    ``settings.FECLAW_GROUP_SEND_SINGLE_TX``；config 不可用时保守关闭。
+    """
+    raw = ((os.environ if environ is None else environ)
+           .get(GROUP_SEND_SINGLE_TX_ENV) or "").strip().lower()
+    if raw in _FLAG_TRUE:
+        return True
+    if raw in _FLAG_FALSE:
+        return False
+    try:
+        from config import settings
+
+        return bool(getattr(settings, "FECLAW_GROUP_SEND_SINGLE_TX", False))
+    except Exception:  # pragma: no cover - config 不可用时保守关闭
+        return False
+
+
+def _group_single_tx_enabled() -> bool:
+    """单事务群发送是否生效：两个 flag 同时开启才生效。
+
+    单事务模式是 ReplyDelivery 账本的**更强模式**（没有账本就谈不上
+    「pending → delivered」），因此 ``FECLAW_REPLY_DELIVERY`` 也必须是开的；
+    任一关闭都退回旧路径，不偷偷写 ``reply_deliveries``。
+    """
+    try:
+        from services.reply_delivery import reply_delivery_enabled
+
+        return bool(group_send_single_tx_enabled() and reply_delivery_enabled())
+    except Exception:  # pragma: no cover - 投递模块不可用时保持旧路径
+        return False
+
 
 def _delivery_target_ref(channel: str, *, group_id: Optional[str] = None,
                          to_user_id: Optional[str] = None,
@@ -62,6 +103,7 @@ async def _dispatch_flush(
     attachments: Optional[List[Dict[str, Any]]],
     source_ref: str,
     sender,
+    run_id: Optional[str] = None,
     payload_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """在**发送边界**上套 ReplyDelivery：先落 pending → 发送 → 落终态。
@@ -83,6 +125,7 @@ async def _dispatch_flush(
         content=content,
         attachments=attachments,
         source_ref=source_ref,
+        run_id=run_id,
         payload_meta=payload_meta,
         sender=sender,
     )
@@ -119,6 +162,18 @@ class DraftVersionConflict(Exception):
         super().__init__(
             f"draft version conflict: agent={agent_hash} "
             f"expected={self.expected} actual={self.actual}"
+        )
+
+
+class BufferVersionChanged(Exception):
+    """单事务 flush 期间草稿版本已变化：不得清掉别人的内容，整笔回滚。"""
+
+    def __init__(self, agent_hash: str, expected: int):
+        self.agent_hash = agent_hash
+        self.expected = int(expected)
+        super().__init__(
+            f"buffer version changed during flush: agent={agent_hash} "
+            f"expected={self.expected} (transaction rolled back)"
         )
 
 
@@ -380,6 +435,30 @@ def _clear_buffer(agent_hash: str) -> None:
         db.close()
 
 
+def _consume_buffer_in_session(db, agent_hash: str, expected_version: int) -> bool:
+    """在**调用方事务**内条件清空草稿（不 commit）。
+
+    条件 ``version == expected_version``：flush 读到的草稿版本若已被并发写者
+    推进，就命中 0 行 —— 调用方必须回滚，不能把别人新写的内容清掉。
+    返回是否命中一行（与旧 ``_clear_buffer`` 语义一致：清 content/attachments、
+    不动 version）。
+    """
+    from sqlalchemy import func as _sa_func
+    from sqlalchemy import update as _sa_update
+
+    res = db.execute(
+        _sa_update(AgentBuffer)
+        .where(
+            AgentBuffer.agent_hash == agent_hash,
+            # 旧行可能 version IS NULL（历史覆盖式写入）：按 0 处理，
+            # 否则单事务模式下这类草稿永远消费不掉。
+            _sa_func.coalesce(AgentBuffer.version, 0) == int(expected_version),
+        )
+        .values(content="", attachments=[], updated_at=datetime.utcnow())
+    )
+    return res.rowcount == 1
+
+
 def _update_buffer_content(agent_hash: str, new_content: str, new_version: int) -> None:
     """更新 buffer 内容（不重置 attachments）。供 reply_buffer_edit 使用。"""
     db = SessionLocal()
@@ -444,8 +523,17 @@ async def _send_to_group(
     sender_hash: str,
     content: str,
     attachments: Optional[List[Dict[str, Any]]] = None,
+    *,
+    session=None,
+    run_id: Optional[str] = None,
+    dispatch: bool = True,
 ) -> str:
-    """走 group_service.on_message 把消息入库（async 版本，可在 async 上下文被 await）。"""
+    """走 group_service.on_message 把消息入库（async 版本，可在 async 上下文被 await）。
+
+    R10a：``session`` 给定时消息写入**调用方事务**（不 commit、不自行分发），
+    ``run_id`` 随本次发送传递（来源是 R6 的 ``current_budget_ledger().run_id``，
+    不新建第二套上下文；delivery 账本由 flush 边界用同一 run_id 写入）。
+    """
     # B4：群聊双路径状态收口 —— 解析 Runtime 登记的同一模块级单例，不再每请求
     # 新建 GroupDispatchService()（新实例持空 _running_tasks/_round_active，会让
     # 去重/级联守卫与 finally 在 router(user→群, routers/group.py:420) 与
@@ -458,8 +546,126 @@ async def _send_to_group(
         sender_hash=sender_hash,
         content=content,
         attachments=attachments,
+        session=session,
+        run_id=run_id,
+        dispatch=dispatch,
     )
     return msg_id
+
+
+async def _flush_group_single_transaction(
+    *,
+    agent_hash: str,
+    group_id: str,
+    content: str,
+    attachments: Optional[List[Dict[str, Any]]],
+    buffer_version: int,
+    run_id: Optional[str],
+    source_ref: str,
+    payload_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """R10a：群聊发送的**单事务**投递边界（flag 缺省关闭）。
+
+    同一 session 内的顺序（方案 §5.7 第 2 条）：
+
+      1. ``reply_deliveries`` 入队 ``pending``（幂等键 = derive_delivery_key，
+         origin 优先用 R6 的 run_id，无 run 才回落到 source_ref）；
+      2. 写本地可见消息 ``GroupMessage``；
+      3. 条件消费草稿（``version == buffer_version``）；
+      4. 投递落 ``delivered``；
+      5. commit。
+
+    任一步失败 ⇒ rollback：GroupMessage / delivery / 草稿消费**全部不留**，
+    不再有「pending 或本地消息只写了一半」的崩溃窗口。成员分发与回链在 commit
+    之后（LLM/IRQ 不能占着写事务，也不能因分发失败而回滚已提交的投递）。
+
+    返回与 ``dispatch_once`` 同形的 dict，另加 ``msg_id``。
+    """
+    from services.reply_delivery import (
+        DeliveryStateError,
+        ReplyDeliveryStore,
+        canonical_payload_digest,
+        derive_delivery_key,
+    )
+
+    digest = canonical_payload_digest(content, attachments)
+    target_ref = _delivery_target_ref("group", group_id=group_id)
+    key = derive_delivery_key(
+        channel="group", target_ref=target_ref, payload_digest=digest,
+        run_id=run_id, source_ref=source_ref,
+    )
+    store = ReplyDeliveryStore()
+    db = SessionLocal()
+    msg_id: Optional[str] = None
+    try:
+        result = store.enqueue_in_session(
+            db,
+            channel="group",
+            target_ref=target_ref,
+            payload_digest=digest,
+            idempotency_key=key,
+            run_id=run_id,
+            payload_meta=payload_meta,
+        )
+        if not result.should_send:
+            # 已投递/unknown：不重复发。仅当草稿版本仍匹配时清空（重放不误删
+            # 并发写入的新草稿）；清不掉也不算失败。
+            _consume_buffer_in_session(db, agent_hash, buffer_version)
+            db.commit()
+            return {
+                "enabled": True,
+                "delivery_id": result.delivery_id,
+                "created": result.created,
+                "deduplicated": True,
+                "sent": False,
+                "state": result.state,
+                "idempotency_key": result.idempotency_key,
+                "error_code": result.error_code,
+                "msg_id": None,
+            }
+
+        msg_id = await _send_to_group(
+            group_id=group_id,
+            sender_hash=agent_hash,
+            content=content,
+            attachments=attachments,
+            session=db,
+            run_id=run_id,
+            dispatch=False,
+        )
+        if not _consume_buffer_in_session(db, agent_hash, buffer_version):
+            raise BufferVersionChanged(agent_hash, buffer_version)
+        if not store.mark_delivered_in_session(db, result.delivery_id):
+            raise DeliveryStateError(
+                "群消息已写入但投递状态未能落 delivered（整笔回滚）")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+    # commit 之后：成员分发（LLM/IRQ）与回链失败都不影响已提交的投递。
+    try:
+        import app_runtime
+
+        svc = app_runtime.resolve_group_dispatch_service()
+        await svc.dispatch_after_commit(group_id, agent_hash)
+    except Exception as exc:  # noqa: BLE001 - 已提交，分发失败只记 warning
+        logger.warning(
+            f"[ReplyBuffer] 群消息已提交但成员分发失败 group={group_id}: {exc}")
+
+    return {
+        "enabled": True,
+        "delivery_id": result.delivery_id,
+        "created": result.created,
+        "deduplicated": False,
+        "sent": True,
+        "state": "delivered",
+        "idempotency_key": result.idempotency_key,
+        "error_code": None,
+        "msg_id": msg_id,
+    }
 
 
 def _save_group_message_direct(
@@ -907,6 +1113,34 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
             if channel == "group":
                 if not group_id:
                     return "Error: channel=group 时必须提供 group_id"
+                # R10a：run_id 取自 R6 的 run 级 ContextVar（current_budget_ledger），
+                # 不新建第二套上下文；无 run 上下文时 None = 旧行为。
+                run_id = _current_run_id()
+
+                if _group_single_tx_enabled():
+                    # 单事务：delivery pending → GroupMessage → 条件消费草稿 →
+                    # delivered 同一 session；失败整笔回滚（见 helper 文档）。
+                    delivery = await _flush_group_single_transaction(
+                        agent_hash=self.agent_hash,
+                        group_id=group_id,
+                        content=buf.content,
+                        attachments=buf.attachments,
+                        buffer_version=buf.version or 0,
+                        run_id=run_id,
+                        source_ref=source_ref,
+                        payload_meta={**meta, "group_id": group_id},
+                    )
+                    if delivery.get("deduplicated"):
+                        return (
+                            f"✅ 这条消息此前已投递过（幂等键命中，本次未重复发送）| "
+                            f"群 #{group_id} | delivery={str(delivery.get('delivery_id'))[:8]}"
+                        )
+                    _trigger_re_dispatch(self.agent_hash, group_id, buf.content)
+                    return (
+                        f"✅ 消息已发送到 群 #{group_id}"
+                        f"（msg_id={delivery.get('msg_id')}）"
+                    )
+
                 sent_holder = {"msg_id": ""}
 
                 async def _group_sender() -> bool:
@@ -925,6 +1159,7 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
                     attachments=buf.attachments,
                     source_ref=source_ref,
                     sender=_group_sender,
+                    run_id=run_id,
                     payload_meta={**meta, "group_id": group_id},
                 )
                 if delivery.get("deduplicated"):

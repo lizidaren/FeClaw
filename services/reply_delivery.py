@@ -324,6 +324,65 @@ class ReplyDeliveryStore:
             error_code=existing.error_code,
         )
 
+    # -- 调用方事务内写（R10a：群聊单事务）--------------------------------
+    def enqueue_in_session(self, session, *, channel: str, target_ref: str,
+                           payload_digest: str,
+                           idempotency_key: Optional[str] = None,
+                           run_id: Optional[str] = None,
+                           payload_meta: Optional[Dict[str, Any]] = None,
+                           attempt: int = 1) -> DeliveryResult:
+        """在**调用方事务**内幂等入队 pending（不 commit / 不 close）。
+
+        语义与 :meth:`enqueue` 完全一致：同 key 同 digest 幂等返回已有行
+        （``created=False``）、同 key 异 digest 抛 :class:`DeliveryConflict`、
+        新 key 插入 ``pending``。区别只在**事务归属**：本方法使用调用方传入的
+        ``session`` 且只 ``flush()``，提交/回滚由调用方负责。R10a 的群聊发送靠它
+        把「delivery pending → 本地可见消息 → 消费草稿 → delivered」合并进同一
+        事务，任一步失败整笔回滚。
+
+        并发插入同一 key 时 ``flush()`` 会抛 ``IntegrityError``；此时事务已不可
+        继续，调用方必须 rollback（不在事务中途「回读再决定」，半提交没有意义）。
+        """
+        channel = (channel or "").strip()
+        target_ref = (target_ref or "").strip()
+        digest = (payload_digest or "").strip()
+        if not channel:
+            raise ValueError("channel 不能为空")
+        if not target_ref:
+            raise ValueError("target_ref 不能为空")
+        if not digest:
+            raise ValueError("payload_digest 不能为空")
+        key = (idempotency_key or derive_delivery_key(
+            channel=channel, target_ref=target_ref, payload_digest=digest,
+            run_id=run_id)).strip()[:255]
+
+        model = self._model()
+        existing = self._find_row(session, key)
+        if existing is not None:
+            return self._dedup(existing, digest)
+
+        delivery_id = str(uuid.uuid4())
+        session.add(model(
+            delivery_id=delivery_id,
+            run_id=run_id,
+            channel=channel[:32],
+            target_ref=target_ref[:255],
+            payload_digest=digest[:64],
+            idempotency_key=key,
+            state="pending",
+            attempt=max(1, int(attempt)),
+            error_code=None,
+            payload_meta=_sanitize_meta(payload_meta),
+            created_at=self._utcnow(),
+            delivered_at=None,
+        ))
+        session.flush()
+        return DeliveryResult(
+            delivery_id=delivery_id, created=True, state="pending",
+            idempotency_key=key, payload_digest=digest[:64],
+            attempt=max(1, int(attempt)),
+        )
+
     def mark_delivered(self, delivery_id: Optional[str], *,
                        attempt: Optional[int] = None) -> bool:
         """落 ``delivered``（只有 pending/failed 可迁入；终态不回退）。"""
@@ -332,6 +391,36 @@ class ReplyDeliveryStore:
         if attempt is not None:
             values["attempt"] = int(attempt)
         return self._transition(delivery_id, values)
+
+    def mark_delivered_in_session(self, session, delivery_id: Optional[str], *,
+                                  attempt: Optional[int] = None) -> bool:
+        """在**调用方事务**内落 ``delivered``（不 commit）。
+
+        与 :meth:`mark_delivered` 同一条件（只有 ``pending``/``failed`` 可迁入）
+        与同一组值；返回是否命中一行。调用方必须把 ``False`` 当作失败并回滚，
+        否则会出现「本地消息已写、投递状态没落」的半条。
+        """
+        if not delivery_id:
+            return False
+        from sqlalchemy import update as _sa_update
+
+        model = self._model()
+        values: Dict[str, Any] = {
+            "state": "delivered",
+            "delivered_at": self._utcnow(),
+            "error_code": None,
+        }
+        if attempt is not None:
+            values["attempt"] = int(attempt)
+        res = session.execute(
+            _sa_update(model)
+            .where(
+                model.delivery_id == delivery_id,
+                model.state.in_(list(RETRYABLE_STATES)),
+            )
+            .values(**values)
+        )
+        return res.rowcount == 1
 
     def mark_failed(self, delivery_id: Optional[str], *,
                     error_code: Optional[str] = None,
