@@ -37,6 +37,14 @@ from services.point_service import PointService
 from services.message_compactor import estimate_tokens
 from services.workspace_service import get_agent_workspace_root
 from services.active_tracker import track_start, track_end
+# T07 / R6：一次任务一本 RunBudget 账本，覆盖预处理/路由/模型重试/主循环/工具/
+# child/后台记忆与画像/统计。没有账本时保持旧行为（绝不假装预算已生效）。
+from services.execution_policy import (
+    RunBudget,
+    RunBudgetLedger,
+    reset_current_budget_ledger,
+    set_current_budget_ledger,
+)
 from models.database import SessionLocal, AgentProfile, ChatHistory
 from services.message_store import (
     MessageRecord,
@@ -272,13 +280,19 @@ class ChatService:
 
         # T04：执行授权上下文由本渠道构造（身份/渠道是服务端事实，模型无法影响）。
         # 惰性求值：user_id 是懒加载属性，构造 ChatService 时不应额外打 DB。
+        # T07：同一 run 的预算/截止时间随上下文进入 executor，模型/工具/child/
+        # 后台任务共用一本账。
         def _execution_context():
             from services.execution_context import build_context
+            _ledger = getattr(self, "_run_budget_ledger", None)
             return build_context(
                 self.user_id,
                 self.agent_hash,
                 self.channel or "api",
                 session_id=self.session_id,
+                deadline=(_ledger.deadline if _ledger is not None else None),
+                budget=(_ledger.budget if _ledger is not None else None),
+                budget_ledger=_ledger,
             )
 
         self.executor = AgentExecutor(agent_hash, self.tools,
@@ -304,6 +318,10 @@ class ChatService:
         self._user_profile_last_extract_idx: int = 0
         self._user_profile_last_extract_time: float = 0
         self._user_profile_tool_calls_since: int = 0
+
+        # T07：本实例最近一次 run 的预算账本（Runner 接入后由 accept_run 的
+        # budget_limit 解析结果注入；当前由 chat() 按 config 构造）。
+        self._run_budget_ledger: Optional[RunBudgetLedger] = None
 
     @property
     def is_group_mode(self) -> bool:
@@ -332,6 +350,60 @@ class ChatService:
                 else:
                     raise ValueError(f"Agent {self.agent_hash} not found")
         return self._user_id
+
+    # -- T07：运行预算 / 截止时间 ------------------------------------------
+
+    def _begin_run_budget(self) -> Optional[RunBudgetLedger]:
+        """为本次 chat 运行分配 RunBudget 与 deadline。
+
+        * 已有未结清的账本（Runner 注入 / 测试注入）直接复用，不重复分配；
+        * `RUN_BUDGET_ENABLED=false` 时返回 None（旧行为，预算不生效）；
+        * 三类预算不混用：这里只建 RunBudget（模型/tool/token/时间/成本），
+          群发言轮次与检索重试次数不从这里取。
+        """
+        existing = getattr(self, "_run_budget_ledger", None)
+        if existing is not None and not existing.closed:
+            return existing
+        if not getattr(settings, "RUN_BUDGET_ENABLED", True):
+            return None
+        budget = RunBudget(
+            max_tool_calls=getattr(settings, "RUN_BUDGET_MAX_TOOL_CALLS", None),
+            max_input_tokens=getattr(settings, "RUN_BUDGET_MAX_INPUT_TOKENS", None),
+            max_output_tokens=getattr(settings, "RUN_BUDGET_MAX_OUTPUT_TOKENS", None),
+            max_child_runs=getattr(settings, "RUN_BUDGET_MAX_CHILD_RUNS", None),
+            max_seconds=getattr(settings, "RUN_BUDGET_MAX_SECONDS", None),
+            max_cost_cny=getattr(settings, "RUN_BUDGET_MAX_COST_CNY", None),
+        )
+        ledger = RunBudgetLedger(
+            budget=budget,
+            run_id=getattr(self, "run_id", None),
+            deadline=getattr(self, "_run_deadline", None),
+            output_reserve_tokens=getattr(
+                settings, "RUN_BUDGET_OUTPUT_RESERVE_TOKENS", 1024),
+            label="chat",
+        )
+        ledger.set_pricing(
+            cny_per_1k_input=getattr(settings, "LLM_PRICE_CNY_PER_1K_INPUT", None),
+            cny_per_1k_output=getattr(settings, "LLM_PRICE_CNY_PER_1K_OUTPUT", None),
+        )
+        self._run_budget_ledger = ledger
+        logger.debug(
+            "[ChatService] run budget started hash=%s budget=%s deadline=%s",
+            self.agent_hash, budget, ledger.deadline,
+        )
+        return ledger
+
+    def _spawn_background(self, ledger: Optional[RunBudgetLedger], awaitable, label: str):
+        """后台协程必须有来源 run 归属；没有账本时保持旧行为（create_task）。"""
+        if ledger is not None and not ledger.closed:
+            try:
+                return ledger.spawn_background(awaitable, label=label)
+            except Exception as exc:  # noqa: BLE001 - 归属失败不得吞掉后台任务
+                logger.warning(
+                    "[ChatService] background task ownership failed hash=%s label=%s: %s",
+                    self.agent_hash, label, exc,
+                )
+        return asyncio.create_task(awaitable)
 
     async def chat(
         self,
@@ -384,6 +456,12 @@ class ChatService:
                 _model_image_url = str(_u)
             break
 
+        # T07：接受后立刻为整次任务分配预算与截止时间；contextvar 让后台任务/
+        # 子助手/工具都归到同一本账（不是无归属免费任务）。
+        _ledger = self._begin_run_budget()
+        _cv_token = set_current_budget_ledger(_ledger) if _ledger is not None else None
+        _run_outcome: Optional[str] = None
+
         _req_id = None
         try:
             _chat_t0 = time.time()
@@ -396,6 +474,7 @@ class ChatService:
                 if result is not None:
                     if result == "":
                         return  # 静默终止
+                    _run_outcome = "succeeded"
                     yield ChatEvent(
                         type=ChatEventType.TEXT,
                         content=result
@@ -416,6 +495,7 @@ class ChatService:
             yield ChatEvent(type=ChatEventType.PIPELINE, content="🤔 正在准备...")
 
             if agent_status == "pending":
+                _run_outcome = "succeeded"
                 yield ChatEvent(
                     type=ChatEventType.TEXT,
                     content=AGENT_PENDING_PROMPT
@@ -430,6 +510,7 @@ class ChatService:
 
             # ③ 检查每日配额
             if not PointService.try_deduct(self.user_id):
+                _run_outcome = "failed"
                 yield ChatEvent(
                     type=ChatEventType.ERROR,
                     error_message="今日对话次数已达上限",
@@ -516,11 +597,14 @@ class ChatService:
             )
             # T05：失败流不安排无归属的后台任务；正常流行为不变。
             if not _failed and not is_im_agent and settings.SESSION_MEMORY_ENABLED:
-                asyncio.create_task(self._maybe_extract_session_memory())
+                # T07：后台记忆必须是“有来源 run 的任务”，不允许免费隐形。
+                self._spawn_background(
+                    _ledger, self._maybe_extract_session_memory(), "session_memory")
 
             # ⑩ 用户画像后台提取（非阻塞）
             if not _failed and getattr(settings, 'USER_PROFILE_ENABLED', True):
-                asyncio.create_task(self._maybe_extract_user_profile())
+                self._spawn_background(
+                    _ledger, self._maybe_extract_user_profile(), "user_profile")
 
             # ⑪ 发送完成事件
             # T05：每次流最多一个终止 DONE；metadata 带 outcome 与 history_persisted，
@@ -536,6 +620,13 @@ class ChatService:
                 _done_meta["terminal"] = True
             elif not history_persisted:
                 _done_meta["history_write_error"] = _save_error_code or "history_write_failed"
+            _run_outcome = _done_meta["outcome"]
+            if _ledger is not None:
+                # T07：DONE 携带本次 run 的预算快照（追加字段，旧客户端忽略即可）。
+                _done_meta["budget"] = _ledger.close(
+                    outcome=_done_meta["outcome"],
+                    error_code=_done_meta.get("error_code"),
+                )
             yield ChatEvent(
                 type=ChatEventType.DONE,
                 content=full_response,
@@ -543,6 +634,7 @@ class ChatService:
             )
 
         except Exception as e:
+            _run_outcome = "failed"
             track_end(_req_id)
             logger.error(f"[ChatService] chat error: {e}", exc_info=True)
             yield ChatEvent(
@@ -552,6 +644,11 @@ class ChatService:
                           "retryable": True, "terminal": True}
             )
         finally:
+            if _ledger is not None and not _ledger.closed:
+                # 没有走到终止 DONE（异常/静默终止）时不得假装成功。
+                _ledger.close(outcome=_run_outcome or "unknown")
+            if _cv_token is not None:
+                reset_current_budget_ledger(_cv_token)
             track_end(_req_id)
 
     async def chat_to_completion(

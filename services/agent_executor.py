@@ -26,8 +26,12 @@ from services.tool_registry import normalize_tool_name
 # T04：唯一执行授权入口。调用于 execute_tool 内、任何 special-case/方法查找之前。
 from services.execution_policy import (
     AuthorizationDecision,
+    BudgetExceeded,
     ExecutionContext,
+    ModelUsage,
     authorize_tool,
+    bind_budget_ledger,
+    budget_error_code,
 )
 
 logger = logging.getLogger(__name__)
@@ -221,6 +225,43 @@ class AgentExecutor:
             self._execution_context = self._context_factory()
         return self._execution_context
 
+    def _budget_ledger(self):
+        """T07：取本次运行共享的 RunBudget 账本（没有就返回 None，绝不造免费账本）。
+
+        预算账本来自执行上下文（ChatService → build_context）；上下文构造失败时
+        保持旧行为（工具授权仍会在 `execute_tool` 里 fail closed），但不会假装
+        “预算已生效”——账本缺失时本方法如实返回 None。
+        """
+        try:
+            context = self._authorization_context()
+        except Exception as exc:  # noqa: BLE001 - 授权入口会单独 fail closed
+            logger.error(
+                "[AgentExecutor] budget context unavailable hash=%s: %s",
+                self.agent_hash, exc,
+            )
+            return None
+        if context is None:
+            return None
+        return getattr(context, "budget_ledger", None)
+
+    @staticmethod
+    def _budget_terminal(ledger, dimension: str, *, emitted: bool,
+                         detail: str = ""):
+        """超预算统一终态：已输出部分内容 → partial，否则 failed。"""
+        outcome = "partial" if emitted else "failed"
+        code = budget_error_code(dimension)
+        message = detail or (
+            f"运行预算已耗尽（{dimension}），本次任务未能完成，请简化请求后重试。"
+        )
+        step = _make_terminal_step(outcome, code, message)
+        step.metadata["budget"] = {
+            "dimension": dimension,
+            "spent": dict(getattr(ledger, "spent", {}) or {}),
+            "usage_unknown": bool(getattr(ledger, "usage_unknown", False)),
+            "run_id": getattr(ledger, "run_id", None),
+        }
+        return step
+
     @staticmethod
     def _denial_message(decision: AuthorizationDecision) -> str:
         """把稳定 reason 映射成给用户看的短句（不回显参数，不暴露内部细节）。"""
@@ -395,6 +436,12 @@ class AgentExecutor:
                 error_code="agent_suspended", retryable=False,
             )
             return
+
+        # T07：本次运行共享的预算账本（由 ChatService 在 run 开始时构造并经
+        # ExecutionContext 传入）。没有账本时保持旧行为；有账本时每一次模型调用、
+        # 工具调用、child 都记在同一本账上。
+        _ledger = self._budget_ledger()
+        _emitted_text = False
 
         # 1. 检查是否需要压缩（跳过内部调用，防止递归）
         total_tokens = self._estimate_tokens(messages)
@@ -649,6 +696,35 @@ class AgentExecutor:
                 )
                 return
 
+            # T07：每轮（每次模型调用前）重新检查 deadline / 上下文累计大小 /
+            # 剩余预算。不能只在第一轮压缩，也不能超预算静默继续。
+            if _ledger is not None:
+                try:
+                    total_tokens = self._estimate_tokens(working_messages)
+                    if total_tokens > CONTEXT_LIMIT and not self._skip_compact:
+                        working_messages = await self._compact_context(working_messages)
+                        total_tokens = self._estimate_tokens(working_messages)
+                    _in_remaining = _ledger.effective_remaining("input_tokens")
+                    if _in_remaining is not None and total_tokens > _in_remaining:
+                        yield self._budget_terminal(
+                            _ledger, "input_tokens", emitted=_emitted_text,
+                            detail=(
+                                f"上下文约 {total_tokens} tokens，超过剩余输入预算 "
+                                f"{int(_in_remaining)}；本次任务未能完成。"
+                            ),
+                        )
+                        return
+                except BudgetExceeded as _be:
+                    logger.warning(
+                        "[AgentExecutor] budget exhausted hash=%s dim=%s",
+                        self.agent_hash, _be.dimension,
+                    )
+                    yield self._budget_terminal(
+                        _ledger, _be.dimension, emitted=_emitted_text,
+                        detail=str(_be),
+                    )
+                    return
+
             # 如果是第二轮及以后（即工具执行后），先输出分隔空行
             if round_num > 0:
                 yield Step(step_type="token", content="\n\n")
@@ -657,6 +733,21 @@ class AgentExecutor:
             tool_calls = None
             full_content = ""
             _llm_start = time.time()
+            # T07：reserve-before-call。预算不足直接终态，不发起供应商请求。
+            _reservation = None
+            if _ledger is not None:
+                try:
+                    _reservation = _ledger.reserve_model_call(
+                        input_tokens=self._estimate_tokens(working_messages),
+                        label=f"agent_round:{round_num}",
+                    )
+                except BudgetExceeded as _be:
+                    yield self._budget_terminal(
+                        _ledger, _be.dimension, emitted=_emitted_text,
+                        detail=str(_be),
+                    )
+                    return
+            _usage_seen = None
 
             try:
                 async for event in llm_service.chat_with_tools_stream(
@@ -665,10 +756,13 @@ class AgentExecutor:
                     model=actual_model,
                     tools=tool_definitions,
                     reasoning_effort=actual_reasoning,
+                    budget_ledger=_ledger,
+                    budget_reservation=_reservation,
                 ):
                     if event["type"] == "token":
                         # 流式输出文本片段
                         full_content += event["content"]
+                        _emitted_text = True
                         yield Step(step_type="token", content=event["content"])
 
                     elif event["type"] == "reasoning":
@@ -687,12 +781,32 @@ class AgentExecutor:
                         # 流结束，获取完整信息
                         tool_calls = event.get("tool_calls")
                         full_content = event.get("content", full_content)
+                        _usage_seen = event.get("usage")
+            except BudgetExceeded as _be:
+                # 预留/结算阶段的预算异常：明确终态，不吞成 llm_error。
+                logger.warning(
+                    "[AgentExecutor] budget exhausted during model call hash=%s dim=%s",
+                    self.agent_hash, _be.dimension,
+                )
+                yield self._budget_terminal(
+                    _ledger, _be.dimension, emitted=_emitted_text,
+                    detail=str(_be),
+                )
+                return
             except Exception as e:
                 logger.error(f"[AgentExecutor] LLM API 调用失败: {e}", exc_info=True)
                 yield _make_error_step(
                     f"LLM API 调用失败: {e}", error_code="llm_error", retryable=True
                 )
                 return
+            finally:
+                # T07：settle-after-call。llm_service 已结算时这里幂等空操作；
+                # 流被中断/没有 done 事件时按未知 usage 保留保守预留（不当 0）。
+                if _reservation is not None:
+                    _reservation.settle(
+                        ModelUsage.from_provider_usage(_usage_seen)
+                        if _usage_seen is not None else None
+                    )
 
             logger.info(f"[PERF] LLM call round {round_num}: {time.time()-_llm_start:.1f}s, tool_calls={len(tool_calls) if tool_calls else 0}")
 
@@ -776,6 +890,20 @@ class AgentExecutor:
                     continue
 
                 # 执行工具（带超时控制 + 流式进度 + 心跳保活）
+                # T07：工具次数预算在真正 dispatch 之前扣，超预算不再产生副作用。
+                if _ledger is not None:
+                    try:
+                        _ledger.consume_tool_call()
+                    except BudgetExceeded as _be:
+                        logger.warning(
+                            "[AgentExecutor] budget exhausted before tool hash=%s tool=%s dim=%s",
+                            self.agent_hash, func_name, _be.dimension,
+                        )
+                        yield self._budget_terminal(
+                            _ledger, _be.dimension, emitted=_emitted_text,
+                            detail=str(_be),
+                        )
+                        return
                 # 创建工具级进度队列（用于 web_search 等支持流式的工具）
                 _tool_progress_queue = asyncio.Queue()
 
@@ -959,6 +1087,7 @@ class AgentExecutor:
                     self.agent_hash, tool_name, _decision.reason,
                 )
                 return await finalize(f"Error: {self._denial_message(_decision)}")
+        _tool_ledger = getattr(_auth_ctx, "budget_ledger", None) if _auth_ctx is not None else None
 
         # 检查禁用工具
         if tool_name in self.blocked_tools:
@@ -995,13 +1124,16 @@ class AgentExecutor:
 
             # 异步工具直接 await，同步工具在线程池执行（避免阻塞事件循环）
             loop = asyncio.get_event_loop()
-            if inspect.iscoroutinefunction(method):
-                result = await method(**valid_args)
-            else:
-                # B3: 在【调用方】捕获 context，带进线程池。同步 builtin 工具
-                # 普遍 SessionLocal()，裸 run_in_executor 会回落默认 runtime。
-                _ctx = contextvars.copy_context()
-                result = await loop.run_in_executor(None, lambda: _ctx.run(method, **valid_args))
+            # T07：把当前 run 的预算账本放进 contextvar，child（spawn_subagent）
+            # 与后台任务据此继承/收紧父预算；B3 的 copy_context 包装原样保留。
+            with bind_budget_ledger(_tool_ledger):
+                if inspect.iscoroutinefunction(method):
+                    result = await method(**valid_args)
+                else:
+                    # B3: 在【调用方】捕获 context，带进线程池。同步 builtin 工具
+                    # 普遍 SessionLocal()，裸 run_in_executor 会回落默认 runtime。
+                    _ctx = contextvars.copy_context()
+                    result = await loop.run_in_executor(None, lambda: _ctx.run(method, **valid_args))
 
             # 处理返回的 coroutine（如 spawn_subagent 的 ThreadPoolExecutor 封装）
             if inspect.iscoroutine(result):

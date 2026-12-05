@@ -11,6 +11,15 @@ from typing import AsyncGenerator, Callable, Optional, Dict, Any, List
 from config import settings
 from services.model_registry import resolve
 from models.database import LLMStat, SessionLocal
+# T07 / R6：模型调用是 RunBudget 的记账点。reserve-before-call / settle-after-call
+# 只在这里做一次，executor / 记忆提炼 / 画像 / 子助手共用同一本账，不各记一套。
+from services.execution_policy import (
+    BudgetExceeded,
+    ModelUsage,
+    RunBudgetLedger,
+    Reservation,
+    current_budget_ledger,
+)
 
 import asyncio
 
@@ -708,13 +717,16 @@ class LLMService:
         if self._http_client and not self._http_client.is_closed:
             await self._http_client.aclose()
 
-    async def _retry_call(self, coro_factory, max_retries: int = 3, base_delay: float = 1.0):
+    async def _retry_call(self, coro_factory, max_retries: int = 3, base_delay: float = 1.0,
+                          on_attempt_failed=None):
         """指数退避重试 LLM API 调用
 
         Args:
             coro_factory: 返回 awaitable 的工厂函数，每次调用创建新的请求
             max_retries: 最大重试次数
             base_delay: 基础延迟秒数，指数增长
+            on_attempt_failed: 每次失败尝试的回调（T07：重试的 usage 无法确认，
+                必须记账，不能当免费请求）
         """
         last_error = None
         for attempt in range(max_retries):
@@ -729,12 +741,22 @@ class LLMService:
                     last_error = e
                     logger.warning(f"[LLM] HTTP {status} (attempt {attempt + 1}/{max_retries})")
                 else:
+                    if on_attempt_failed is not None:
+                        try:
+                            on_attempt_failed(e)
+                        except Exception:
+                            pass
                     raise  # 非暂时性错误（401/402/403/5xx等），不重试
             except Exception as e:
                 # 网络错误（连接重置等）重试
                 last_error = e
                 logger.warning(f"[LLM] Network error (attempt {attempt + 1}/{max_retries}): {e}")
 
+            if on_attempt_failed is not None:
+                try:
+                    on_attempt_failed(last_error)
+                except Exception:
+                    pass
             if attempt < max_retries - 1:
                 delay = base_delay * (2 ** attempt)
                 await asyncio.sleep(delay)
@@ -757,13 +779,23 @@ class LLMService:
         reasoning_effort: Optional[str] = None,
         max_tokens: Optional[int] = None,
         disable_thinking: bool = False,
-        request_type: str = "chat"
+        request_type: str = "chat",
+        budget_ledger: Optional[RunBudgetLedger] = None,
     ) -> AsyncGenerator[str, None]:
         """调用LLM聊天"""
 
         provider_name = provider or settings.DEFAULT_LLM_PROVIDER
         provider_instance = self.get_provider(provider_name)
         actual_model = model or settings.MAIN_TEXT_MODEL
+
+        # T07：调用前预留（若当前 run 有账本）。预算不足直接抛预算异常，
+        # 由调用方产出明确终态，绝不静默用“不限额”继续。
+        ledger = budget_ledger if budget_ledger is not None else current_budget_ledger()
+        reservation: Optional[Reservation] = None
+        if ledger is not None:
+            reservation = ledger.reserve_model_call(
+                input_tokens=self.estimate_tokens(messages), label="llm_chat",
+            )
 
         # P0.5: per-call usage 接收器（单元素 list）—— 解决 last_usage 跨实例竞态
         # 每个 chat 调用独立持有，互不污染；provider 在收到 usage 时 append 进来
@@ -782,11 +814,13 @@ class LLMService:
             ):
                 yield chunk
         finally:
+            if reservation is not None:
+                reservation.settle(usage_holder[0])
             # P0.5: 从 per-call holder 读取 usage，避免读取 provider_instance.last_usage
             # （后者会被其他并发请求覆盖，导致 token 统计错乱）
             usage = usage_holder[0]
             tokens_used = usage.get("total_tokens", 0) if usage else 0
-            asyncio.create_task(self._record_stat(provider_name, actual_model, request_type, tokens_used))
+            self._spawn_stat(provider_name, actual_model, request_type, tokens_used, ledger)
     
     async def chat_json(
         self,
@@ -838,6 +872,7 @@ class LLMService:
         request_type: str = "agent_tool",
         tool_filter: Optional[Callable[[str, dict], bool]] = None,
         max_filter_retries: int = 3,
+        budget_ledger: Optional[RunBudgetLedger] = None,
     ) -> Dict[str, Any]:
         """调用LLM支持工具调用（function calling），返回包含tool_calls的响应（非流式）
 
@@ -866,6 +901,22 @@ class LLMService:
 
         client = await self._ensure_http_client()
 
+        # T07：非流式模型调用同样 reserve-before-call / settle-after-call。
+        ledger = budget_ledger if budget_ledger is not None else current_budget_ledger()
+        reservation: Optional[Reservation] = None
+        if ledger is not None:
+            reservation = ledger.reserve_model_call(
+                input_tokens=self.estimate_tokens(messages), label="llm_tools",
+            )
+        retry_charge = getattr(settings, "RUN_BUDGET_UNKNOWN_RETRY_TOKENS", 1024)
+
+        def _on_attempt_failed(exc):
+            if reservation is not None:
+                reservation.charge_retry_unknown(
+                    reason=f"provider_retry:{type(exc).__name__}",
+                    input_tokens=max(reservation.input_tokens, retry_charge),
+                )
+
         async def _call():
             response = await client.post(
                 f"{base_url}/chat/completions",
@@ -875,28 +926,33 @@ class LLMService:
             response.raise_for_status()
             return response.json()
 
-        # 尝试主提供商，失败时 fallback 到备用提供商
         try:
-            result = await self._retry_call(_call)
-        except Exception as primary_err:
-            fallback_prov = getattr(settings, "FALLBACK_LLM_PROVIDER", "")
-            if not fallback_prov or fallback_prov == provider_name:
-                raise primary_err
+            # 尝试主提供商，失败时 fallback 到备用提供商
+            try:
+                result = await self._retry_call(_call, on_attempt_failed=_on_attempt_failed)
+            except Exception as primary_err:
+                fallback_prov = getattr(settings, "FALLBACK_LLM_PROVIDER", "")
+                if not fallback_prov or fallback_prov == provider_name:
+                    raise primary_err
 
-            fallback_model = getattr(settings, "FALLBACK_LLM_MODEL", "glm-4.7")
-            logger.warning(
-                "LLM fallback: %s/%s failed (%s), switching to %s/%s",
-                provider_name, payload.get("model", "?"), primary_err,
-                fallback_prov, fallback_model
-            )
-            provider_name = fallback_prov
-            payload["model"] = fallback_model
-            api_key, base_url = _resolve_provider(provider_name)
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json"
-            }
-            result = await self._retry_call(_call)
+                fallback_model = getattr(settings, "FALLBACK_LLM_MODEL", "glm-4.7")
+                logger.warning(
+                    "LLM fallback: %s/%s failed (%s), switching to %s/%s",
+                    provider_name, payload.get("model", "?"), primary_err,
+                    fallback_prov, fallback_model
+                )
+                provider_name = fallback_prov
+                payload["model"] = fallback_model
+                api_key, base_url = _resolve_provider(provider_name)
+                headers = {
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json"
+                }
+                result = await self._retry_call(_call, on_attempt_failed=_on_attempt_failed)
+        except BaseException:
+            if reservation is not None:
+                reservation.settle(None)
+            raise
 
         message = result.get("choices", [{}])[0].get("message", {})
         content = message.get("content", "") or ""
@@ -959,12 +1015,16 @@ class LLMService:
 
         # 记录统计（异步，不阻塞主流程）
         actual_model = payload.get("model", model or settings.MAIN_TEXT_MODEL)
-        tokens_used = result.get("usage", {}).get("total_tokens", 0)
-        asyncio.create_task(self._record_stat(provider_name, actual_model, request_type, tokens_used))
+        usage = result.get("usage", {}) or {}
+        tokens_used = usage.get("total_tokens", 0)
+        if reservation is not None:
+            reservation.settle(ModelUsage.from_provider_usage(usage))
+        self._spawn_stat(provider_name, actual_model, request_type, tokens_used, ledger)
 
         return {
             "content": content,
-            "tool_calls": tool_calls
+            "tool_calls": tool_calls,
+            "usage": usage,
         }
     
     async def chat_with_tools_stream(
@@ -975,6 +1035,48 @@ class LLMService:
         tools: Optional[List[Dict[str, Any]]] = None,
         request_type: str = "agent_tool_stream",
         reasoning_effort: Optional[str] = None,
+        budget_ledger: Optional[RunBudgetLedger] = None,
+        budget_reservation: Optional[Reservation] = None,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """流式模型调用（T07：reserve-before-call / settle-after-call）。
+
+        * `budget_reservation`：调用方（AgentExecutor）已经预留时传入，避免重复预留；
+          结算仍在这里做（幂等），executor 也会用自己的 usage 视图再 settle 一次。
+        * 未传 `budget_ledger` 时使用当前 run 的账本（记忆/画像等后台调用同样被覆盖）。
+        """
+        ledger = budget_ledger if budget_ledger is not None else current_budget_ledger()
+        reservation = budget_reservation
+        if reservation is None and ledger is not None:
+            reservation = ledger.reserve_model_call(
+                input_tokens=self.estimate_tokens(messages), label="llm_stream",
+            )
+        usage = None
+        try:
+            async for event in self._chat_with_tools_stream_impl(
+                messages=messages,
+                provider=provider,
+                model=model,
+                tools=tools,
+                request_type=request_type,
+                reasoning_effort=reasoning_effort,
+                budget_reservation=reservation,
+            ):
+                if event.get("type") == "done":
+                    usage = event.get("usage")
+                yield event
+        finally:
+            if reservation is not None:
+                reservation.settle(usage)
+
+    async def _chat_with_tools_stream_impl(
+        self,
+        messages: List[Dict[str, str]],
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        request_type: str = "agent_tool_stream",
+        reasoning_effort: Optional[str] = None,
+        budget_reservation: Optional[Reservation] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         流式调用LLM支持工具调用（使用共享 httpx 客户端，连接池复用）
@@ -1028,9 +1130,19 @@ class LLMService:
                 stream=True
             )
 
+        # T07：重试的供应商请求 usage 无法确认，计入当前 run 账本（不当 0）。
+        _retry_charge = getattr(settings, "RUN_BUDGET_UNKNOWN_RETRY_TOKENS", 1024)
+
+        def _on_attempt_failed(exc):
+            if budget_reservation is not None:
+                budget_reservation.charge_retry_unknown(
+                    reason=f"provider_retry:{type(exc).__name__}",
+                    input_tokens=max(budget_reservation.input_tokens, _retry_charge),
+                )
+
         # 尝试主提供商，失败时 fallback 到备用提供商
         try:
-            response = await self._retry_call(_connect)
+            response = await self._retry_call(_connect, on_attempt_failed=_on_attempt_failed)
         except Exception as primary_err:
             fallback_prov = getattr(settings, "FALLBACK_LLM_PROVIDER", "")
             if not fallback_prov or fallback_prov == provider_name:
@@ -1050,7 +1162,7 @@ class LLMService:
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json"
             }
-            response = await self._retry_call(_connect)
+            response = await self._retry_call(_connect, on_attempt_failed=_on_attempt_failed)
 
         try:
             response.raise_for_status()
@@ -1179,13 +1291,17 @@ class LLMService:
                 }]
         # 记录统计（异步，不阻塞主流程）
         tokens_used = usage_data.get("total_tokens", 0) if usage_data else 0
-        asyncio.create_task(self._record_stat(provider_name, payload.get("model", ""), request_type, tokens_used))
+        self._spawn_stat(provider_name, payload.get("model", ""), request_type,
+                         tokens_used, current_budget_ledger())
 
         yield {
             "type": "done",
             "content": full_content,
             "reasoning_content": full_reasoning,
-            "tool_calls": tool_calls_data
+            "tool_calls": tool_calls_data,
+            # T07：usage 随 done 事件透传（追加字段，旧调用方忽略即可）。
+            "usage": usage_data,
+            "usage_known": usage_data is not None,
         }
     
     @staticmethod
@@ -1215,6 +1331,22 @@ class LLMService:
         finally:
             db.close()
 
+    def _spawn_stat(self, provider: str, model: str, request_type: str,
+                    tokens_used: int = 0, ledger: Optional[RunBudgetLedger] = None) -> None:
+        """记录统计（非阻塞），并把任务登记到来源 run。
+
+        T07：统计不是“无归属免费任务”。有 run 账本时登记 label 与 owner_run_id，
+        便于对账；没有 run 上下文时保持旧行为（不可能凭空造一个 run）。
+        """
+        try:
+            task = asyncio.create_task(
+                self._record_stat(provider, model, request_type, tokens_used)
+            )
+        except RuntimeError as exc:  # 无运行中的事件循环（同步关闭阶段）
+            logger.debug("[LLM] stat task skipped (no running loop): %s", exc)
+            return
+        if ledger is not None:
+            ledger.track_task(task, "llm_stat")
 
 # 全局LLM服务实例
 llm_service = LLMService()

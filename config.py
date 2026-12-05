@@ -293,6 +293,28 @@ class Settings(BaseSettings):
     CONTEXT_COMPACTION_THRESHOLD: float = 0.15   # 压缩后保留比例（group_service 用）
     COMPACTION_MAX_TOKENS: int = 80000           # MessageCompactor 压缩目标 token 数
 
+    # ─── 运行预算 / 截止时间（T07 / R6）──────────────────────────────
+    # 这是「一次 AgentRun」的 RunBudget（模型/tool/token/时间/成本），与群发言轮次
+    # （GroupDispatchPolicy）、检索重试次数（RetryPolicy）是三类不同预算，不得混用。
+    # 缺省给有限值：不允许出现“没有上限的免费任务”。None 表示该维度不限额。
+    RUN_BUDGET_ENABLED: bool = True
+    RUN_BUDGET_MAX_TOOL_CALLS: Optional[int] = 200
+    RUN_BUDGET_MAX_INPUT_TOKENS: Optional[int] = 200000
+    RUN_BUDGET_MAX_OUTPUT_TOKENS: Optional[int] = 65536
+    RUN_BUDGET_MAX_CHILD_RUNS: Optional[int] = 4
+    RUN_BUDGET_MAX_SECONDS: Optional[float] = 900.0
+    # 人民币成本上限：只有配置了可确定单价时才计量；否则不得把成本当 0。
+    RUN_BUDGET_MAX_COST_CNY: Optional[float] = None
+    LLM_PRICE_CNY_PER_1K_INPUT: Optional[float] = None
+    LLM_PRICE_CNY_PER_1K_OUTPUT: Optional[float] = None
+    # 每次模型调用前为 output 预留的保守 token 数（真实 usage 返回后结算释放）。
+    RUN_BUDGET_OUTPUT_RESERVE_TOKENS: int = 2048
+    # 供应商重试失败一次时，无法确认 usage，按输入保守估计记账的 token（不当 0）。
+    RUN_BUDGET_UNKNOWN_RETRY_TOKENS: int = 1024
+    # 子助手（child）的独立收紧上限；父预算更紧时取更小者。
+    RUN_BUDGET_SUBAGENT_MAX_TOOL_CALLS: int = 8
+    RUN_BUDGET_SUBAGENT_MAX_OUTPUT_TOKENS: int = 4096
+
     # 日志配置
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
