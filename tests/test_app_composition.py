@@ -11,8 +11,9 @@ eb6ebd7 基线（lead 实测 + 本分支复现）：
     cold:    17 routes, sha256 52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f
 
 S7 有意新增（不是漂移）：`GET /api/ui/dashboard`（S7 §5.1 聚合端点）只挂
-normal 路由表 ⇒
-    normal: 286 routes, sha256 4d6627b9019844b47564142b59ab65366225f95bbd35857fc3893f11ddd83f65
+normal 路由表 ⇒ 286；S4 有意新增 `GET/PUT /api/ui/settings/agent`
+（S4 §5.1 批量配置端点，逐项结果 + revision）⇒
+    normal: 288 routes, sha256 378b098c4e6e49cb2c86f89f0c6806551cbce6eb33ecb00fb40f9fb66c73fb62
     cold:    17 routes, sha256 52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f（不变）
 这里固定的是**精确新值**：今后再新增/调整路由仍需同样显式评审并更新常量。
 路由指纹序列化（冻结）：
@@ -27,10 +28,11 @@ from fastapi import FastAPI
 
 import main
 
-# S7 有意新增 GET /api/ui/dashboard ⇒ 285 → 286（cold 仍 17，指纹不变）。
-_NORMAL_ROUTE_COUNT = 286
+# S7 有意新增 GET /api/ui/dashboard ⇒ 285 → 286；
+# S4 有意新增 GET/PUT /api/ui/settings/agent ⇒ 286 → 288（cold 仍 17，指纹不变）。
+_NORMAL_ROUTE_COUNT = 288
 _COLD_ROUTE_COUNT = 17
-_NORMAL_FINGERPRINT = "4d6627b9019844b47564142b59ab65366225f95bbd35857fc3893f11ddd83f65"
+_NORMAL_FINGERPRINT = "378b098c4e6e49cb2c86f89f0c6806551cbce6eb33ecb00fb40f9fb66c73fb62"
 _COLD_FINGERPRINT = "52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f"
 
 # 让路由表完全由代码 + 显式参数决定，不受偶然 .env / 环境变量影响。

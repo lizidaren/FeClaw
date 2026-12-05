@@ -109,6 +109,7 @@ from routers.zentrim import router as zentrim_router
 from routers.metrics_internal import router as metrics_internal_router
 from routers.setup import router as setup_router
 from routers.ui import router as ui_router  # S7：/api/ui/* 聚合端点（仅 normal 模式）
+from routers.ui_settings import router as ui_settings_router  # S4：/api/ui/settings/agent 批量配置
 
 
 def migrate_wechat_binding_supersede() -> list:
@@ -1059,6 +1060,8 @@ def _normal_router_plan(desktop_enabled: bool):
         ("upload_general", upload_general_router),
         ("upload", upload_router),
         ("ui", ui_router),  # S7：/api/ui/* 聚合端点（只追加，既有路径/顺序不动）
+        # S4：GET/PUT /api/ui/settings/agent（批量配置 + 逐项结果 + revision 冲突检测）
+        ("ui_settings", ui_settings_router),
         ("static_site_public", static_site_public.router),  # catch-all，必须最后
     ])
     return plan

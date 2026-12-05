@@ -535,53 +535,110 @@
         }
 
         // ===== Config =====
+        // S4（FRONTEND-CONTRACT §3.4/§5.1）：配置读写走服务端契约端点
+        // GET/PUT /api/ui/settings/agent —— 一次读取带 revision，一次保存只发一个请求，
+        // 返回逐项 saved/failed；不再由前端拼默认值，也不再逐键 PUT /api/settings。
+        // 保存映射只包含页面上真正存在的控件；wechat streaming 过去由前端写死
+        // 'false' 覆盖用户配置（§3.4），现已删除，前端不再写该键。
+        const CONFIG_FIELD_MAP = [
+            { key: 'heartbeat.interval', channel: null, id: 'heartbeat_interval', type: 'int' },
+            { key: 'session.auto_load', channel: null, id: 'session_auto_load', type: 'bool' },
+            { key: 'session.summary_trigger_count', channel: null, id: 'session_summary_trigger_count', type: 'int' },
+            { key: 'streaming', channel: 'web', id: 'web_streaming', type: 'bool' },
+            { key: 'show_tool_calls', channel: 'web', id: 'web_show_tool_calls', type: 'bool' },
+            { key: 'deep_thinking', channel: 'web', id: 'web_deep_thinking', type: 'bool' },
+            { key: 'show_tool_calls', channel: 'wechat', id: 'wechat_show_tool_calls', type: 'bool' },
+            { key: 'deep_thinking', channel: 'wechat', id: 'wechat_deep_thinking', type: 'bool' },
+            { key: 'sr_enabled', channel: null, id: 'sr_enabled', type: 'bool' }
+        ];
+        // 服务端返回的配置版本（草稿 base_revision）；null = 配置未成功加载。
+        let configRevision = null;
+
+        function _configField(fields, spec) {
+            return fields.find(function (f) {
+                return f.key === spec.key && (f.channel || null) === spec.channel;
+            }) || null;
+        }
+
+        function _applyConfigField(spec, field) {
+            const el = document.getElementById(spec.id);
+            if (!el || !field) return;
+            if (spec.type === 'bool') el.checked = field.value === true;
+            else el.value = field.value;
+        }
+
+        function _configFailureText(data) {
+            if (data && data.conflict) return '未保存：配置已被其他会话修改，请刷新后重试';
+            const failed = (data && data.failed) || [];
+            if (!failed.length) return '未保存：' + ((data && data.message) || '未知错误');
+            const names = failed.map(function (item) {
+                return (item.channel ? item.channel + '.' : '') + item.key +
+                    (item.error ? '（' + item.error + '）' : '');
+            });
+            return '未保存（' + failed.length + ' 项失败）：' + names.join('；');
+        }
+
         async function loadConfig() {
             try {
-                const res = await Auth.fetch('/api/settings');
+                const url = '/api/ui/settings/agent?agent_hash=' + encodeURIComponent(agentHash || '');
+                const res = await Auth.fetch(url);
                 // 401 由 Auth.fetch 统一处理（清本地状态 + 跳登录并抛错），
                 // 这里不再自己写第二套 401 分支；其它错误走下面的 catch 显示原因。
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 const data = await res.json();
-                document.getElementById('heartbeat_interval').value = data.global['heartbeat.interval'] || 900;
-                document.getElementById('session_auto_load').checked = data.global['session.auto_load'] !== false;
-                document.getElementById('session_summary_trigger_count').value = data.global['session.summary_trigger_count'] || 50;
-                document.getElementById('web_streaming').checked = data.web['streaming'] !== false;
-                document.getElementById('web_show_tool_calls').checked = data.web['show_tool_calls'] === true;
-                document.getElementById('web_deep_thinking').checked = data.web['deep_thinking'] === true;
-                document.getElementById('wechat_show_tool_calls').checked = data.wechat['show_tool_calls'] === true;
-                document.getElementById('wechat_deep_thinking').checked = data.wechat['deep_thinking'] === true;
-                document.getElementById('sr_enabled').checked = data.sr_enabled === true;
-            } catch (e) { showToast('加载配置失败: ' + e.message, true); }
+                if (data.ok !== true || !data.fields) {
+                    configRevision = null;
+                    showToast('加载配置失败：' + (data.message || '服务端未返回配置'), true);
+                    return;
+                }
+                CONFIG_FIELD_MAP.forEach(function (spec) {
+                    _applyConfigField(spec, _configField(data.fields, spec));
+                });
+                configRevision = data.revision || null;
+            } catch (e) {
+                configRevision = null;
+                showToast('加载配置失败: ' + e.message, true);
+            }
         }
 
         async function saveConfig() {
             const btn = event.target;
+            if (configRevision === null) {
+                showToast('未保存：配置尚未加载完成，请刷新重试', true);
+                return;
+            }
             btn.disabled = true; btn.textContent = '保存中...';
-            const updates = [
-                { key: 'heartbeat.interval', value: document.getElementById('heartbeat_interval').value },
-                { key: 'session.auto_load', value: document.getElementById('session_auto_load').checked.toString() },
-                { key: 'session.summary_trigger_count', value: document.getElementById('session_summary_trigger_count').value },
-                { key: 'streaming', value: document.getElementById('web_streaming').checked.toString(), channel: 'web' },
-                { key: 'show_tool_calls', value: document.getElementById('web_show_tool_calls').checked.toString(), channel: 'web' },
-                { key: 'deep_thinking', value: document.getElementById('web_deep_thinking').checked.toString(), channel: 'web' },
-                { key: 'streaming', value: 'false', channel: 'wechat' },
-                { key: 'show_tool_calls', value: document.getElementById('wechat_show_tool_calls').checked.toString(), channel: 'wechat' },
-                { key: 'deep_thinking', value: document.getElementById('wechat_deep_thinking').checked.toString(), channel: 'wechat' },
-                { key: 'sr_enabled', value: document.getElementById('sr_enabled').checked.toString() }
-            ];
-            let errors = [];
-            for (const u of updates) {
-                try {
-                    const res = await Auth.fetch('/api/settings', {
-                        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(u)
-                    });
-                    if (!res.ok) { const e = await res.json(); errors.push(e.detail || '?'); }
-                } catch (e) { errors.push(e.message); }
+            const updates = CONFIG_FIELD_MAP.map(function (spec) {
+                const el = document.getElementById(spec.id);
+                const value = spec.type === 'bool' ? el.checked.toString() : el.value;
+                return { key: spec.key, channel: spec.channel, value: value };
+            });
+            try {
+                const res = await Auth.fetch('/api/ui/settings/agent', {
+                    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        agent_hash: agentHash,
+                        updates: updates,
+                        base_revision: configRevision
+                    })
+                });
+                let data = null;
+                try { data = await res.json(); } catch (e) { data = null; }
+                if (res.status === 409 || (data && data.conflict)) {
+                    showToast(_configFailureText(data), true);
+                } else if (!res.ok) {
+                    showToast('未保存: HTTP ' + res.status, true);
+                } else if (data && data.ok === true && !(data.failed && data.failed.length)) {
+                    if (data.revision) configRevision = data.revision;
+                    showToast('配置已保存');
+                } else {
+                    if (data && data.revision) configRevision = data.revision;
+                    showToast(_configFailureText(data), true);
+                }
+            } catch (e) {
+                showToast('未保存: ' + e.message, true);
             }
             btn.disabled = false; btn.textContent = '💾 保存配置';
-            if (errors.length) showToast('部分配置保存失败', true);
-            else showToast('配置已保存');
         }
 
         // ===== WeChat =====
