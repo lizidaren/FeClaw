@@ -672,39 +672,6 @@ async def _flush_group_single_transaction(
     }
 
 
-def _save_group_message_direct(
-    group_id: str,
-    sender_hash: str,
-    content: str,
-    attachments: Optional[List[Dict[str, Any]]] = None,
-) -> str:
-    """直接 INSERT 一条 GroupMessage（用于同步上下文，如 coprocessor cron）。"""
-    import uuid as _uuid
-    from models.group import GroupMessage
-    db = SessionLocal()
-    try:
-        msg_id = str(_uuid.uuid4())
-        msg = GroupMessage(
-            id=msg_id,
-            group_id=group_id,
-            sender_type="agent",
-            sender_hash=sender_hash,
-            content=content,
-            message_type="text",
-            attachments=attachments,
-            mentions=[],
-            round=0,
-            created_at=datetime.utcnow(),
-        )
-        db.add(msg)
-        db.commit()
-        # ⚠️ 不在这里调 dispatch_to_members（它会通过 ChatService 双写 GroupMessage 泄漏）
-        # IM Agent 的回链由 _trigger_re_dispatch 通过 InterruptController IRQ 路径处理
-        return msg_id
-    finally:
-        db.close()
-
-
 # ============== 非群渠道推送（Web / WeChat / Desktop 私聊） ==============
 
 async def _push_direct_response(
