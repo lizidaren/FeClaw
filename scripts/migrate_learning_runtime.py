@@ -22,6 +22,9 @@ SCHEMA_STEPS；--plan 不写库、--apply 只 CREATE 缺失表 / ADD 可空列�
 R7 expand-only 审批持久化表（approval_records）同理由同一入口驱动：
 --plan 只读预览、--apply 仅 CREATE 缺失表；审批记录不存敏感正文。
 
+R8b expand-only IRQ 通知去重表（interrupt_records）同理由同一入口驱动：
+--plan 只读预览、--apply 仅 CREATE 缺失表；通知记录只存最小 metadata、不存正文。
+
 退出码：0 = 没有 pending/blocked；2 = 仍有 blocked（重复数据需人工批准去重）
 或执行后仍有 pending；1 = 运行错误（连不上库等）。
 
@@ -151,7 +154,9 @@ def main(argv=None) -> int:
     r4_rows = sv.r4_expand_plan(engine)
     # R7 expand-only 审批持久化表（approval_records）：同样独立于 SCHEMA_STEPS。
     r7_rows = sv.r7_expand_plan(engine)
-    combined = list(plan_rows) + list(r4_rows) + list(r7_rows)
+    # R8b expand-only IRQ 去重表（interrupt_records）：同样独立于 SCHEMA_STEPS。
+    r8_rows = sv.r8_expand_plan(engine)
+    combined = list(plan_rows) + list(r4_rows) + list(r7_rows) + list(r8_rows)
     if not args.apply:
         if args.json:
             print(json.dumps(combined, ensure_ascii=False, default=str, indent=2))
@@ -161,6 +166,8 @@ def main(argv=None) -> int:
             _print_plan(r4_rows)
             print("\n# R7 approval-record expand (read-only):")
             _print_plan(r7_rows)
+            print("\n# R8b interrupt-record expand (read-only):")
+            _print_plan(r8_rows)
             counts = sv.summarize(combined)
             print(f"\nsummary: {counts}")
         pending = [r for r in combined if r["state"] in ("pending", "blocked")]
@@ -169,14 +176,17 @@ def main(argv=None) -> int:
     result = sv.apply(engine, selected, only=only or None)
     r4_result = sv.apply_r4_expand(engine)
     r7_result = sv.apply_r7_expand(engine)
+    r8_result = sv.apply_r8_expand(engine)
     after = sv.plan(engine, selected)
     r4_after = sv.r4_expand_plan(engine)
     r7_after = sv.r7_expand_plan(engine)
-    counts = sv.summarize(list(after) + list(r4_after) + list(r7_after))
+    r8_after = sv.r8_expand_plan(engine)
+    counts = sv.summarize(list(after) + list(r4_after) + list(r7_after) + list(r8_after))
 
     if args.json:
         print(json.dumps({"applied": result, "r4_expand": r4_result,
-                          "r7_expand": r7_result, "state": counts,
+                          "r7_expand": r7_result, "r8_expand": r8_result,
+                          "state": counts,
                           "current_version": sv.current_version(engine)},
                          ensure_ascii=False, default=str, indent=2))
     else:
@@ -192,6 +202,7 @@ def main(argv=None) -> int:
         print(f"r4 expand: tables_created={r4_result['tables_created'] or '-'} "
               f"columns_added={r4_result['columns_added'] or '-'}")
         print(f"r7 expand: tables_created={r7_result['tables_created'] or '-'}")
+        print(f"r8 expand: tables_created={r8_result['tables_created'] or '-'}")
         print(f"current_version: {sv.current_version(engine)}")
         print(f"summary: {counts}")
 

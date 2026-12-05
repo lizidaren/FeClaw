@@ -564,6 +564,15 @@ READY_R7_EXPAND_HINT = (
     "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r7 expand 步骤"
 )
 
+# R8b：IRQ 通知去重表 ``interrupt_records`` 由同一入口的 r8 expand 步骤建立
+# （CREATE TABLE）。仅在显式 flag 下写通知；缺表时不能静默放行 —— 否则开启
+# durable IRQ 的生产进程会在首次通知写库时炸。并列新增一项只读存在性检查，
+# 不改既有 execution_ledger / approval_ledger 的 required_tables 与迁移指引。
+READY_INTERRUPT_TABLES = ("interrupt_records",)
+READY_R8_EXPAND_HINT = (
+    "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r8 expand 步骤"
+)
+
 # schema_version 由 T20（独立版本迁移）落地。T20a 后这里读 services.schema_version
 # 的 SCHEMA_VERSION / CRITICAL_COLUMNS 作单一权威；表尚未落地时仍是**可选**检查：
 # /ready 会如实报告 version_state="absent"，结构（关键表/关键列）仍然判定。
@@ -763,6 +772,17 @@ def _check_approval_ledger(engine) -> dict:
     )
 
 
+def _check_interrupt_ledger(engine) -> dict:
+    """R8b：IRQ 通知去重表 ``interrupt_records`` 的轻量只读存在性检查。
+
+    与 ``_check_execution_ledger`` / ``_check_approval_ledger`` 并列、同样只在 DB
+    可达时执行；缺表 ⇒ 503，``hint`` 明确写 r8 expand 步骤。绝不建表/修库。
+    """
+    return _check_optional_tables(
+        engine, READY_INTERRUPT_TABLES, READY_R8_EXPAND_HINT,
+    )
+
+
 def _storage_backend_name() -> str:
     mode = str(getattr(settings, "STORAGE_MODE", "auto") or "auto").lower()
     if mode in ("local", "cos"):
@@ -828,6 +848,10 @@ def collect_readiness() -> dict:
     }
     # R8a：R7 审批权威表存在性（并列一项；缺表 ⇒ 503 + r7 expand 指引）
     checks["approval_ledger"] = _check_approval_ledger(engine) if checks["database"]["ok"] else {
+        "ok": False, "skipped": True, "reason": "database-unavailable",
+    }
+    # R8b：IRQ 通知去重表存在性（并列一项；缺表 ⇒ 503 + r8 expand 指引）
+    checks["interrupt_ledger"] = _check_interrupt_ledger(engine) if checks["database"]["ok"] else {
         "ok": False, "skipped": True, "reason": "database-unavailable",
     }
     checks["storage"] = _check_storage()

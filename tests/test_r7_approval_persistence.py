@@ -304,13 +304,17 @@ async def test_sensitive_payload_only_stored_as_digest(env):
 
 
 # ── ⑤ 新表注册 + 显式 expand 迁移（不改 SCHEMA_VERSION / SCHEMA_STEPS）──────
+#
+# R8b 冻结基线更新：主 Base 新增 ``interrupt_records``（IRQ 通知去重）→ 41 张变 42
+# 张。与 ``tests/test_orm_purity.py::_BASELINE_TABLES`` 同类：只更新冻结的表数量，
+# 断言语句（len(...) == N 与关键列契约）逐字不变、未弱化、未 xfail。
 
-def test_model_is_registered_and_table_set_is_41(env):
+def test_model_is_registered_and_table_set_is_42(env):
     from models.approval_record import ApprovalRecord
 
     assert ApprovalRecord.__tablename__ == "approval_records"
     assert "approval_records" in Base.metadata.tables
-    assert len(Base.metadata.tables) == 41
+    assert len(Base.metadata.tables) == 42
     # 关键列契约（T08 / §6.1）
     cols = {c.name for c in Base.metadata.tables["approval_records"].columns}
     required = {

@@ -324,6 +324,12 @@ class Settings(BaseSettings):
     # claim 的 lease 秒数（单 claim + 终态 fencing 的租约窗口）。
     FECLAW_RUNNER_LEASE_SECONDS: float = 60.0
 
+    # ─── Durable IRQ（R8b）───────────────────────────────────────────────
+    # 开启后：审批/中断通知先落 ``interrupt_records``（pending）再入队/唤醒；
+    # 同一 ``(run_id, approval_id, outcome)`` 的重复通知按唯一键抑制。
+    # **缺省关闭 = 现有进程内通知路径逐字不变**（环境变量同名优先）。
+    FECLAW_DURABLE_IRQ: bool = False
+
     # 日志配置
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"

@@ -576,3 +576,47 @@ def apply_r7_expand(engine: Engine) -> Dict[str, Any]:
         Base.metadata.tables[table].create(bind=engine, checkfirst=True)
         result["tables_created"].append(table)
     return result
+
+
+# ── R8b IRQ 去重 expand（独立于 SCHEMA_STEPS / SCHEMA_VERSION）───────────────
+#
+# 同 R4 / R7 理由：create_table 不能塞进 SCHEMA_STEPS（kind 断言与
+# "current_version: 1" 的 CLI 断言都被现有测试冻结），因此 R8b 的通知去重表走
+# 独立的 r8_expand_plan / apply_r8_expand，由同一个显式迁移入口
+# scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动：
+# --plan 只读、--apply 仅 CREATE 缺失表，绝不 DROP、不回填。
+R8_INTERRUPT_TABLES: Tuple[str, ...] = ("interrupt_records",)
+
+
+def r8_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
+    """R8b expand 只读预览：IRQ 去重表当前状态 + 将执行的 DDL。不写库、不 import models。"""
+    rows: List[Dict[str, Any]] = []
+    for table in R8_INTERRUPT_TABLES:
+        present = table_columns(engine, table) is not None
+        rows.append({
+            "name": f"create_table.{table}",
+            "table": table,
+            "column": "",
+            "kind": "create_table",
+            "state": "present" if present else "pending",
+            "ddl": (f"CREATE TABLE {_q(table)} (...)  -- from models.interrupt_record, "
+                    f"create_all(checkfirst=True)"),
+            "note": ("R8b expand-only IRQ 通知去重表；只建缺失表，不动既有表、"
+                     "不存消息正文"),
+        })
+    return rows
+
+
+def apply_r8_expand(engine: Engine) -> Dict[str, Any]:
+    """R8b expand 执行：只创建缺失的 ``interrupt_records`` 表（幂等、expand-only）。"""
+    result: Dict[str, Any] = {"tables_created": []}
+    missing = [t for t in R8_INTERRUPT_TABLES if table_columns(engine, t) is None]
+    if not missing:
+        return result
+
+    from models.orm import Base, load_all_models
+    load_all_models(strict=True)
+    for table in missing:
+        Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+        result["tables_created"].append(table)
+    return result

@@ -535,6 +535,10 @@ EXECUTION_LEDGER_MODULES = ("agent_execution",)
 # （6 个必需模块的精确集合断言），但同样以 strict 语义注册，缺模块即抛。
 APPROVAL_RECORD_MODULES = ("approval_record",)
 
+# R8b：IRQ 通知去重（models.interrupt_record）的独立**严格**注册元组。
+# 同 R4/R7：不扩写冻结的 REQUIRED_MODEL_MODULES，以 strict 语义注册、缺模块即抛。
+INTERRUPT_RECORD_MODULES = ("interrupt_record",)
+
 
 def load_all_modules(strict: bool = True) -> None:
     """把所有 model 模块 import 一遍，确保 ``Base.metadata`` 里的 FK 目标表齐全。
@@ -551,7 +555,12 @@ def load_all_modules(strict: bool = True) -> None:
     """
     import importlib
 
-    for name in REQUIRED_MODEL_MODULES + EXECUTION_LEDGER_MODULES + APPROVAL_RECORD_MODULES:
+    for name in (
+        REQUIRED_MODEL_MODULES
+        + EXECUTION_LEDGER_MODULES
+        + APPROVAL_RECORD_MODULES
+        + INTERRUPT_RECORD_MODULES
+    ):
         try:
             importlib.import_module(f"models.{name}")
         except Exception as exc:
