@@ -421,60 +421,6 @@ def _get_buffer(agent_hash: str) -> Optional[AgentBuffer]:
         db.close()
 
 
-def _create_buffer_row(agent_hash: str) -> AgentBuffer:
-    """创建初始空 buffer 行"""
-    db = SessionLocal()
-    try:
-        buf = AgentBuffer(
-            agent_hash=agent_hash,
-            content="",
-            attachments=[],
-            version=0,
-        )
-        db.add(buf)
-        db.commit()
-        db.refresh(buf)
-        return buf
-    finally:
-        db.close()
-
-
-def _save_buffer(
-    agent_hash: str,
-    content: str,
-    attachments: List[Dict[str, Any]],
-    bump_version: bool = True,
-) -> AgentBuffer:
-    """写入或更新 buffer 行。bump_version=True 时 version 自增。"""
-    db = SessionLocal()
-    try:
-        buf = (
-            db.query(AgentBuffer)
-            .filter(AgentBuffer.agent_hash == agent_hash)
-            .with_for_update()
-            .first()
-        )
-        if not buf:
-            buf = AgentBuffer(
-                agent_hash=agent_hash,
-                content="",
-                attachments=[],
-                version=0,
-            )
-            db.add(buf)
-            db.flush()
-        buf.content = content
-        buf.attachments = attachments or []
-        if bump_version:
-            buf.version = (buf.version or 0) + 1
-        buf.updated_at = datetime.utcnow()
-        db.commit()
-        db.refresh(buf)
-        return buf
-    finally:
-        db.close()
-
-
 def _clear_buffer(agent_hash: str) -> None:
     """清空 buffer 内容（保留行）"""
     db = SessionLocal()
