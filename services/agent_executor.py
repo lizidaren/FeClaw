@@ -7,6 +7,7 @@ import json
 import time
 import logging
 import asyncio
+import contextlib
 import contextvars
 from dataclasses import dataclass
 from enum import Enum
@@ -700,6 +701,16 @@ class AgentExecutor:
             # 剩余预算。不能只在第一轮压缩，也不能超预算静默继续。
             if _ledger is not None:
                 try:
+                    # T07：取消请求在轮次边界生效。请求 ≠ 已停止：只有账本确认
+                    # 所有可管理 child 都停止时才输出 cancelled，否则 unknown。
+                    if _ledger.compute_cancel_outcome() is not None:
+                        _cancel_outcome = _ledger.mark_cancelled()
+                        yield _make_terminal_step(
+                            _cancel_outcome, "cancel_requested",
+                            "任务已收到取消请求并停止执行。",
+                        )
+                        return
+                    _ledger.check_deadline()
                     total_tokens = self._estimate_tokens(working_messages)
                     if total_tokens > CONTEXT_LIMIT and not self._skip_compact:
                         working_messages = await self._compact_context(working_messages)
@@ -749,39 +760,60 @@ class AgentExecutor:
                     return
             _usage_seen = None
 
+            # T07：在途模型调用也受 deadline 约束（不是只在轮次边界检查）。
+            # `asyncio.timeout` 取消的是 HTTP 流读取协程；上游是否已计费无法确认，
+            # 因此终态 metadata 标 effect_state=unknown，不宣称“已停止/未计费”。
+            _inflight_remaining = _ledger.seconds_remaining() if _ledger is not None else None
+            _timeout_cm = (
+                asyncio.timeout(_inflight_remaining)
+                if _inflight_remaining is not None else contextlib.nullcontext()
+            )
             try:
-                async for event in llm_service.chat_with_tools_stream(
-                    messages=working_messages,
-                    provider=actual_provider,
-                    model=actual_model,
-                    tools=tool_definitions,
-                    reasoning_effort=actual_reasoning,
-                    budget_ledger=_ledger,
-                    budget_reservation=_reservation,
-                ):
-                    if event["type"] == "token":
-                        # 流式输出文本片段
-                        full_content += event["content"]
-                        _emitted_text = True
-                        yield Step(step_type="token", content=event["content"])
+                async with _timeout_cm:
+                    async for event in llm_service.chat_with_tools_stream(
+                        messages=working_messages,
+                        provider=actual_provider,
+                        model=actual_model,
+                        tools=tool_definitions,
+                        reasoning_effort=actual_reasoning,
+                        budget_ledger=_ledger,
+                        budget_reservation=_reservation,
+                    ):
+                        if event["type"] == "token":
+                            # 流式输出文本片段
+                            full_content += event["content"]
+                            _emitted_text = True
+                            yield Step(step_type="token", content=event["content"])
 
-                    elif event["type"] == "reasoning":
-                        # 深度思考推理过程
-                        yield Step(step_type="reasoning", content=event["content"])
+                        elif event["type"] == "reasoning":
+                            # 深度思考推理过程
+                            yield Step(step_type="reasoning", content=event["content"])
 
-                    elif event["type"] == "tool_call_arg":
-                        # 工具调用参数流（Gen 2 IM Agent 灰度字用）
-                        yield Step(
-                            step_type="tool_call_arg",
-                            content=event.get("content", ""),
-                            tool_name=event.get("tool_name") or "",
-                        )
+                        elif event["type"] == "tool_call_arg":
+                            # 工具调用参数流（Gen 2 IM Agent 灰度字用）
+                            yield Step(
+                                step_type="tool_call_arg",
+                                content=event.get("content", ""),
+                                tool_name=event.get("tool_name") or "",
+                            )
 
-                    elif event["type"] == "done":
-                        # 流结束，获取完整信息
-                        tool_calls = event.get("tool_calls")
-                        full_content = event.get("content", full_content)
-                        _usage_seen = event.get("usage")
+                        elif event["type"] == "done":
+                            # 流结束，获取完整信息
+                            tool_calls = event.get("tool_calls")
+                            full_content = event.get("content", full_content)
+                            _usage_seen = event.get("usage")
+            except TimeoutError:
+                # 到点：明确 deadline 终态；在途请求可能已产生上游副作用。
+                if _ledger is not None:
+                    _ledger.mark_exhausted("seconds")
+                _deadline_step = self._budget_terminal(
+                    _ledger, "seconds", emitted=_emitted_text,
+                    detail="运行已超过截止时间（deadline），在途模型调用被中止；"
+                           "上游是否已计费无法确认。",
+                )
+                _deadline_step.metadata["effect_state"] = "unknown"
+                yield _deadline_step
+                return
             except BudgetExceeded as _be:
                 # 预留/结算阶段的预算异常：明确终态，不吞成 llm_error。
                 logger.warning(
@@ -893,6 +925,7 @@ class AgentExecutor:
                 # T07：工具次数预算在真正 dispatch 之前扣，超预算不再产生副作用。
                 if _ledger is not None:
                     try:
+                        _ledger.check_deadline()
                         _ledger.consume_tool_call()
                     except BudgetExceeded as _be:
                         logger.warning(
@@ -921,6 +954,25 @@ class AgentExecutor:
                 tool_result = None
                 try:
                     while True:
+                        # T07：工具执行期间同样受 deadline 约束。取消 tool_task 只对
+                        # 协程有效；同步工具在线程池里可能继续跑，因此标 effect_state
+                        # unknown（不可确认停止），不宣称“已安全停止”。
+                        if _ledger is not None:
+                            try:
+                                _ledger.check_deadline()
+                            except BudgetExceeded:
+                                tool_task.cancel()
+                                if _ledger is not None:
+                                    _ledger.mark_exhausted("seconds")
+                                    _ledger.notes.append("deadline_during_tool")
+                                _deadline_step = self._budget_terminal(
+                                    _ledger, "seconds", emitted=_emitted_text,
+                                    detail=(f"工具 {func_name} 执行期间超过 deadline，"
+                                            f"已中止；该工具是否能确认停止未知。"),
+                                )
+                                _deadline_step.metadata["effect_state"] = "unknown"
+                                yield _deadline_step
+                                return
                         # 先非阻塞读取流式进度
                         try:
                             chunk = _tool_progress_queue.get_nowait()

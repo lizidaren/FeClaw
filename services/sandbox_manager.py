@@ -66,6 +66,139 @@ logger = logging.getLogger(__name__)
 
 
 # ============================================================================
+# T07 / R6：受管理进程登记（取消后必须能证明“没有残留写进程”）
+# ============================================================================
+#
+# 只用于**能确认停止**的进程（后台 python 任务等 Popen 句柄）。同步
+# `subprocess.run`（前台沙箱执行）不可取消：它在线程里阻塞，取消线程 ≠ 停止进程，
+# 这种路径**不登记**，调用方只能标 unknown，不得宣称 cancelled。
+#
+# 归属：进程登记时默认取当前 run 账本的 run_id（contextvar），保证取消父 run 时
+# 能找到它；没有 run 上下文时 run_id=None，只能由显式 task_id 停止。
+
+class ManagedProcessRegistry:
+    """按 run_id 登记/终止受管理进程，终止结果区分 confirmed / unknown。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries: Dict[str, dict] = {}
+
+    def register(self, process, *, run_id=None, label: str = "") -> str:
+        handle = uuid.uuid4().hex[:12]
+        if run_id is None:
+            try:
+                from services.execution_policy import current_budget_ledger
+                ledger = current_budget_ledger()
+                run_id = ledger.run_id if ledger is not None else None
+            except Exception:
+                run_id = None
+        entry = {
+            "handle": handle,
+            "process": process,
+            "run_id": run_id,
+            "label": label,
+            "started_at": time.time(),
+        }
+        with self._lock:
+            self._entries[handle] = entry
+        try:
+            setattr(process, "_feclaw_managed_handle", handle)
+        except Exception:
+            pass
+        return handle
+
+    def unregister(self, handle: str) -> bool:
+        with self._lock:
+            return self._entries.pop(handle, None) is not None
+
+    def unregister_process(self, process) -> bool:
+        with self._lock:
+            for handle, entry in list(self._entries.items()):
+                if entry["process"] is process:
+                    self._entries.pop(handle, None)
+                    return True
+        return False
+
+    def terminate_for_run(self, run_id, *, timeout: float = 5.0) -> dict:
+        """终止归属 run_id 的受管理进程，逐个确认；确认不了就报 unknown。"""
+        if run_id is None:
+            return {
+                "run_id": None, "confirmed": [], "unknown": [],
+                "confirmed_count": 0, "unknown_count": 0,
+                "outcome": "unknown", "reason": "missing_run_id",
+            }
+        with self._lock:
+            entries = [e for e in self._entries.values() if e["run_id"] == run_id]
+        confirmed, unknown = [], []
+        for entry in entries:
+            process = entry["process"]
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        try:
+                            process.wait(timeout=timeout)
+                        except subprocess.TimeoutExpired:
+                            unknown.append(entry["handle"])
+                            continue
+                confirmed.append(entry["handle"])
+                self.unregister(entry["handle"])
+            except Exception:
+                # 终止失败：只有 poll() 明确非 None 才算确认停止
+                try:
+                    if process.poll() is not None:
+                        confirmed.append(entry["handle"])
+                        self.unregister(entry["handle"])
+                    else:
+                        unknown.append(entry["handle"])
+                except Exception:
+                    unknown.append(entry["handle"])
+        return {
+            "run_id": run_id,
+            "confirmed": confirmed,
+            "unknown": unknown,
+            "confirmed_count": len(confirmed),
+            "unknown_count": len(unknown),
+            "outcome": "cancelled" if not unknown else "unknown",
+        }
+
+    def snapshot(self) -> List[dict]:
+        with self._lock:
+            return [
+                {
+                    "handle": entry["handle"],
+                    "run_id": entry["run_id"],
+                    "label": entry["label"],
+                    "started_at": entry["started_at"],
+                }
+                for entry in self._entries.values()
+            ]
+
+
+_managed_processes = ManagedProcessRegistry()
+
+
+def register_managed_process(process, *, run_id=None, label: str = "") -> str:
+    return _managed_processes.register(process, run_id=run_id, label=label)
+
+
+def unregister_managed_process(handle: str) -> bool:
+    return _managed_processes.unregister(handle)
+
+
+def terminate_managed_processes_for_run(run_id, *, timeout: float = 5.0) -> dict:
+    """R6 取消清理入口：返回 confirmed/unknown，调用方据此决定 cancelled/unknown。"""
+    return _managed_processes.terminate_for_run(run_id, timeout=timeout)
+
+
+def managed_process_snapshot() -> List[dict]:
+    return _managed_processes.snapshot()
+
+
+# ============================================================================
 # SandboxManager
 # ============================================================================
 
@@ -866,6 +999,13 @@ class SandboxManager:
             )
 
             task = BackgroundTask(id=task_id, name=name, process=process, port=port, sandbox_token=sandbox_token)
+            # T07：登记受管理进程（归属当前 run），取消父任务时可确认终止。
+            try:
+                task._managed_handle = register_managed_process(
+                    process, label=f"background:{task_id}")
+            except Exception as _me:  # 登记失败不得阻断启动
+                task._managed_handle = ""
+                logger.warning("[Sandbox] managed process register failed: %s", _me)
 
             # 启动输出读取线程
             def _read_output(stream, buffer, prefix=""):
@@ -914,6 +1054,7 @@ class SandboxManager:
         t = self._background_tasks.get(task_id)
         if t is not None and t.process is process:
             t.status = "exited"
+            _managed_processes.unregister_process(process)
             self._release_background_slot(task_id, t)
             logger.info(f"[Sandbox] Background task {task_id} exited, slot released")
 
@@ -953,6 +1094,7 @@ class SandboxManager:
                     task.process.wait()
 
             del self._background_tasks[task_id]
+            _managed_processes.unregister_process(task.process)
             self._release_background_slot(task_id, task)
             logger.info(f"[Sandbox] Stopped background task {task_id}")
             return True

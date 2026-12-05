@@ -430,6 +430,9 @@ class AIToolsMixin(AgentToolsServiceBase):
         _child_ledger = None
         _child_budget = None
         if _parent_ledger is not None:
+            if _parent_ledger.compute_cancel_outcome() is not None:
+                # 父任务已请求取消：不再启动新的可写 child（取消不得扩散成新工作）。
+                return "Error: 父任务已请求取消，子助手未启动"
             try:
                 _parent_ledger.reserve_child_run()
             except BudgetExceeded as exc:
@@ -600,6 +603,10 @@ class AIToolsMixin(AgentToolsServiceBase):
         result_content = None
         for attempt in range(max_retries + 1):
             try:
+                # T07：不用 `with ThreadPoolExecutor(...)`。future timeout ≠ 停止，
+                # 而 `__exit__` 会 shutdown(wait=True) 把超时变成“一直等线程跑完”，
+                # 既掩盖了不可取消，又可能在取消后继续阻塞。这里 wait=False，
+                # 超时由外层记 unknown，绝不宣称 cancelled。
                 executor = ThreadPoolExecutor(max_workers=1)
                 try:
                     # B3: 子线程内 asyncio.run(_run()) → AgentExecutor →
@@ -609,7 +616,7 @@ class AIToolsMixin(AgentToolsServiceBase):
                     )
                     result_content = future.result(timeout=actual_timeout + 10).strip()
                 finally:
-                    executor.shutdown(wait=True)
+                    executor.shutdown(wait=False)
                 elapsed_time = time.time() - start_time
                 logger.info(f"[spawn_subagent] SUCCESS - call_id={call_id}, elapsed={elapsed_time:.2f}s, output_len={len(result_content)}, attempts={attempt + 1}")
 
@@ -675,6 +682,31 @@ class AIToolsMixin(AgentToolsServiceBase):
             except Exception as e:
                 last_error = e
                 error_type = type(e).__name__
+
+                # T07：超时/预算耗尽都不重试 —— 线程可能仍在写；重试只会放大副作用。
+                if "Timeout" in error_type or "timeout" in str(e).lower():
+                    if _child_ledger is not None:
+                        _child_ledger.mark_cancel_unconfirmed(
+                            "subagent_thread_not_stoppable")
+                    elapsed_time = time.time() - start_time
+                    logger.error(
+                        f"[SPAWN_SUBAGENT] TIMEOUT - call_id={call_id}, "
+                        f"elapsed={elapsed_time:.2f}s, thread not stoppable")
+                    return (
+                        f"Error: 子助手执行超时（{actual_timeout}秒）。执行线程无法确认"
+                        f"停止，状态 unknown（不是 cancelled，也不代表没有副作用）。"
+                        f"请勿对同一写操作直接重试。"
+                    )
+                if _child_ledger is not None and _child_ledger.state == "exhausted":
+                    elapsed_time = time.time() - start_time
+                    logger.error(
+                        f"[SPAWN_SUBAGENT] BUDGET EXHAUSTED - call_id={call_id}, "
+                        f"dim={_child_ledger.exhausted_dimension}")
+                    return (
+                        f"Error: 子助手预算已耗尽"
+                        f"（{_child_ledger.exhausted_dimension}），已停止；"
+                        f"不是成功结果。"
+                    )
 
                 should_retry = (
                     max_retries > 0 and

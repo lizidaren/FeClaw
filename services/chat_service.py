@@ -19,6 +19,7 @@
 import asyncio
 import json
 import logging
+import sys
 import time
 import uuid
 import warnings
@@ -72,6 +73,24 @@ class PersistenceOutcome:
     history_persisted: bool
     error_code: Optional[str] = None
     error_message: Optional[str] = None
+
+
+def _stop_managed_processes_for_run(ledger) -> Optional[Dict[str, Any]]:
+    """T07 取消清理：终止归属本 run 的受管理进程，返回 confirmed/unknown 证据。
+
+    只有登记过的受管理进程（后台 Popen 等）能被确认停止；同步 subprocess.run
+    线程不可取消，调用方必须把这种情况标 unknown，不得宣称 cancelled。
+    """
+    try:
+        from services.sandbox_manager import terminate_managed_processes_for_run
+        result = terminate_managed_processes_for_run(getattr(ledger, "run_id", None))
+    except Exception as exc:  # noqa: BLE001 - 清理失败必须留痕，不能静默
+        ledger.notes.append(f"managed_process_cleanup_error:{exc}")
+        return None
+    ledger.notes.append(
+        "managed_process_cleanup:confirmed={0},unknown={1}".format(
+            result.get("confirmed_count", 0), result.get("unknown_count", 0)))
+    return result
 
 
 def _terminal_outcome_from_step(step) -> Optional[Dict[str, Any]]:
@@ -644,9 +663,25 @@ class ChatService:
                           "retryable": True, "terminal": True}
             )
         finally:
-            if _ledger is not None and not _ledger.closed:
-                # 没有走到终止 DONE（异常/静默终止）时不得假装成功。
-                _ledger.close(outcome=_run_outcome or "unknown")
+            if _ledger is not None:
+                # T07：消费者断开/任务被取消 ≠ 已停止。先请求取消，再尽力终止
+                # 受管理进程；确认不了的一律标 unknown，绝不宣称 cancelled。
+                _exc_type = sys.exc_info()[0]
+                _consumer_closed = _exc_type is not None and issubclass(
+                    _exc_type, (GeneratorExit, asyncio.CancelledError))
+                if _consumer_closed and not _ledger.closed:
+                    _ledger.request_cancel("consumer_closed")
+                    _cleanup = _stop_managed_processes_for_run(_ledger)
+                    if _cleanup is not None and _cleanup.get("unknown_count"):
+                        _ledger.mark_cancel_unconfirmed(
+                            "managed_process_not_confirmed_stopped")
+                    _ledger.close(outcome=_ledger.mark_cancelled())
+                elif not _ledger.closed:
+                    # 没有走到终止 DONE（异常/静默终止）时不得假装成功。
+                    _ledger.close(outcome=_run_outcome or "unknown")
+                elif _consumer_closed:
+                    # DONE 之后才断开：已经结清，只记录事实，不改终态。
+                    _ledger.notes.append("consumer_closed_after_done")
             if _cv_token is not None:
                 reset_current_budget_ledger(_cv_token)
             track_end(_req_id)

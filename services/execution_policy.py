@@ -651,6 +651,9 @@ class RunBudgetLedger:
                            label: str = "model_call") -> "Reservation":
         """模型调用前预留。输入按调用方给的保守估计，输出按
         `output_reserve_tokens`（不超过 output 余额）。超预算抛 BudgetExceeded。"""
+        # deadline 也是一道预算：到点后任何新的模型调用（含后台记忆/提炼、child、
+        # 供应商重试）都不得再开始，避免“过了截止时间还在花钱”。
+        self.check_deadline()
         req_in = int(input_tokens or 0)
         if output_tokens is None:
             out_rem = self.effective_remaining("output_tokens")
