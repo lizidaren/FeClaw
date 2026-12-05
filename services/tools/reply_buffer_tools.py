@@ -95,6 +95,26 @@ def _delivery_target_ref(channel: str, *, group_id: Optional[str] = None,
     return f"{channel}:{user_id if user_id is not None else '-'}"
 
 
+def _desktop_target_ref(*, user_id: Optional[int] = None,
+                        session_id: Optional[str] = None,
+                        msg_id: Optional[str] = None,
+                        agent_hash: Optional[str] = None) -> str:
+    """desktop 投递的**稳定** target_ref（R10c）：``desktop:{client_id}``。
+
+    WS 房间按 ``(user_id, session_id)`` 隔离，但没有单列 client_id；这里按
+    「平台 user_id → session_id → msg_id → agent_hash」取第一个稳定标识。
+    **不含时间/随机数**：同一次逻辑投递在重试、重启后仍是同一个 target，
+    第二次才会被唯一索引抑制。
+    """
+    if user_id is not None:
+        return f"desktop:{user_id}"
+    if session_id:
+        return f"desktop:{session_id}"
+    if msg_id:
+        return f"desktop:{msg_id}"
+    return f"desktop:agent:{agent_hash or '-'}"
+
+
 def _stable_delivery_key(*, channel: str, target_ref: str, content: str,
                          attachments: Optional[List[Dict[str, Any]]] = None,
                          source_ref: Optional[str] = None,
@@ -749,6 +769,7 @@ async def _push_direct_response(
     msg_id: Optional[str] = None,
     session_id: Optional[str] = None,
     delivery_key: Optional[str] = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
 ) -> bool:
     """将 Agent 私聊响应推回原渠道（IM Agent 统一 buffer 路径的终端）。
 
@@ -760,7 +781,15 @@ async def _push_direct_response(
     是 flush 边界派生好的稳定幂等键（无则用 session_id / msg_id / agent_hash
     这些稳定标识现场派生），传给 ``send_message`` 后由它在真实发送边界完成
     「``pending`` → 发送 → ``delivered``/``failed``」。同一次逻辑投递重试得到
-    同一个 key，因此不会重复发一条。web/desktop 的投递账本属 R10c，未启用。
+    同一个 key，因此不会重复发一条。
+
+    R10c：desktop 的 WS 推送同样是外部副作用，形态与微信一致（**不是** DB
+    事务）：在推送边界走 ``dispatch_once``「先落 ``pending`` → WS 推送 →
+    ``delivered``/``failed``」。target 用 ``desktop:{client_id}``（user_id /
+    session_id / msg_id / agent_hash 中稳定者），origin 用 ``session:{id}`` /
+    ``msg:{id}`` / ``agent:{hash}``；key 稳定 ⇒ 同一次投递重试不会重复推送。
+    ``attachments`` 只参与 digest（WS 事件本身仍只承载正文），使 flush 边界与
+    本函数派生同一个 key。web 分支保持旧行为（投递账本由 flush 外层负责）。
 
     静默降级契约（graceful degradation contract）：
         本函数**绝不抛异常**给 LLM。任何推送失败（WS 未连接 / 发送过程中断 /
@@ -830,21 +859,80 @@ async def _push_direct_response(
         ts = _dt.utcnow().isoformat() + "Z"
 
         if channel == "desktop":
-            # desktop: chat_reply + chat_event(done) 事件序列
-            await _ws_manager.send({
-                "type": "chat_reply",
-                "id": msg_id or "",
-                "text": content,
-                "agent": agent_hash,
-                "timestamp": ts,
-            })
-            await _ws_manager.send({
-                "type": "chat_event",
-                "id": msg_id or "",
-                "kind": "done",
-                "data": {"session_id": session_id or ""},
-                "timestamp": ts,
-            })
+            # R10c：desktop 推送是**外部副作用**，不能塞进 DB 事务。正确形态是
+            # 在发送边界「先落 pending → WS 推送 → 终态」，key 来自稳定来源
+            # （session / msg / agent），同一次投递重试不会重复推送。
+            target_ref = _desktop_target_ref(
+                user_id=user_id, session_id=session_id, msg_id=msg_id,
+                agent_hash=agent_hash,
+            )
+            key = delivery_key
+            if not key:
+                origin = (
+                    f"session:{session_id}" if session_id
+                    else f"msg:{msg_id}" if msg_id
+                    else f"agent:{agent_hash}"
+                )
+                key, _digest = _stable_delivery_key(
+                    channel="desktop",
+                    target_ref=target_ref,
+                    content=content,
+                    attachments=attachments,
+                    source_ref=origin,
+                )
+
+            async def _send_desktop_events() -> bool:
+                """真实 WS 推送：协议逐字不变（chat_reply + chat_event done）。"""
+                await _ws_manager.send({
+                    "type": "chat_reply",
+                    "id": msg_id or "",
+                    "text": content,
+                    "agent": agent_hash,
+                    "timestamp": ts,
+                })
+                await _ws_manager.send({
+                    "type": "chat_event",
+                    "id": msg_id or "",
+                    "kind": "done",
+                    "data": {"session_id": session_id or ""},
+                    "timestamp": ts,
+                })
+                return True
+
+            try:
+                from services.reply_delivery import dispatch_once
+            except Exception:  # pragma: no cover - 投递模块不可用时保持旧路径
+                return bool(await _send_desktop_events())
+
+            delivery = await dispatch_once(
+                channel="desktop",
+                target_ref=target_ref,
+                content=content,
+                attachments=attachments,
+                idempotency_key=key,
+                sender=_send_desktop_events,
+                payload_meta={
+                    "channel": "desktop",
+                    "agent_hash": agent_hash,
+                    "user_id": user_id,
+                    "session_id": session_id,
+                    "msg_id": msg_id,
+                    "content_len": len(content or ""),
+                    "attachment_count": len(attachments or []),
+                },
+            )
+            if delivery.get("deduplicated"):
+                logger.info(
+                    f"[PushResponse] desktop 幂等命中 agent={agent_hash} "
+                    f"key={str(delivery.get('idempotency_key'))[:48]}"
+                )
+                # 此前已投递：不再推送，但对调用方仍算「已送达」。
+                return True
+            logger.info(
+                f"[PushResponse] desktop sent={delivery.get('sent')} "
+                f"agent={agent_hash} session={session_id or '-'}"
+            )
+            return bool(delivery.get("sent"))
         else:
             # web: direct_message_reply 事件
             await _ws_manager.send({
@@ -1248,19 +1336,31 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
             # R10b：微信发送是外部副作用，key 在 flush 边界派生后一路传进
             # ``send_message`` 的真实发送边界；两边共用同一 key ⇒ 一条 delivery
             # 行、pending → 发送 → 终态，不会因为「flush 一条 + 发送一条」双记。
-            # web/desktop 的投递账本属 R10c，这里保持旧行为（direct_key=None）。
-            target_ref = _delivery_target_ref(
-                channel, to_user_id=to_user_id, user_id=user_id, msg_id=msg_id)
+            # R10c：desktop 同理（WS 推送是外部副作用），flush 边界派生的 key
+            # 同时传给外层 ``_dispatch_flush`` 与 ``_push_direct_response`` 内的
+            # 真实推送边界，一条消息只留一条 delivery 行。web 仍由外层负责。
+            if channel == "desktop":
+                target_ref = _desktop_target_ref(
+                    user_id=user_id,
+                    session_id=session_id,
+                    msg_id=msg_id,
+                    agent_hash=self.agent_hash,
+                )
+            else:
+                target_ref = _delivery_target_ref(
+                    channel, to_user_id=to_user_id, user_id=user_id,
+                    msg_id=msg_id)
             direct_key = None
             direct_digest = None
-            if channel == "wechat":
+            if channel in ("wechat", "desktop"):
                 direct_key, direct_digest = _stable_delivery_key(
-                    channel="wechat",
+                    channel=channel,
                     target_ref=target_ref,
                     content=buf.content,
-                    # 微信只发正文，附件不参与发送；digest 必须与
-                    # ``send_message`` 边界一致（否则同 key 异 digest 会冲突）。
-                    attachments=None,
+                    # 微信只发正文；desktop 的 WS 事件同样只承载正文（附件不参与
+                    # 实际推送）。digest 必须与真实发送边界一致，否则同 key 异
+                    # digest 会冲突。
+                    attachments=None if channel == "wechat" else buf.attachments,
                     source_ref=source_ref,
                 )
 
@@ -1274,6 +1374,7 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
                     msg_id=msg_id,
                     session_id=session_id,
                     delivery_key=direct_key,
+                    attachments=buf.attachments,
                 )
 
             delivery = await _dispatch_flush(
