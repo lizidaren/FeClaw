@@ -263,6 +263,47 @@ class AgentExecutor:
         }
         return step
 
+    async def _approval_gate(self, tool_name: str, arguments, call_id: str,
+                             ledger):
+        """R7 / T08：dispatch 前的审批门禁（显式 flag，缺省关闭）。
+
+        返回 ``DispatchDecision``；门禁未开启时返回 ``None`` —— 调用方据此保持
+        旧行为逐字不变（不建审批记录、不等待、不写 waiting_approval）。
+
+        拦截位置在 ToolInvocation 写入之后、dispatch 之前：门禁自己先把本次调用
+        登记进副作用 ledger，再决定是否需要人审批；等待审批**不占**本次运行的
+        token/工具次数预留（R6 交接），放行后仍由下面的预算块统一扣费。
+        """
+        try:
+            from services.approval_service import (
+                ApprovalService,
+                DispatchDecision,
+                approval_gate_enabled,
+            )
+        except Exception:  # pragma: no cover - 模块不可用时保持旧路径
+            logger.debug("[AgentExecutor] approval gate unavailable", exc_info=True)
+            return None
+        if not approval_gate_enabled():
+            return None
+        try:
+            return await ApprovalService.instance().guard_tool_dispatch(
+                tool_name=tool_name,
+                arguments=arguments,
+                agent_hash=self.agent_hash,
+                run_id=getattr(ledger, "run_id", None),
+                logical_call_id=call_id or None,
+                ledger=ledger,
+            )
+        except Exception as exc:  # fail closed：门禁自身出错不得放行副作用
+            logger.error(
+                "[AgentExecutor] approval gate error (fail closed) hash=%s "
+                "tool=%s: %s", self.agent_hash, tool_name, exc, exc_info=True,
+            )
+            return DispatchDecision(
+                False, "gate_error",
+                "审批门禁执行失败，本次操作未执行。",
+            )
+
     @staticmethod
     def _denial_message(decision: AuthorizationDecision) -> str:
         """把稳定 reason 映射成给用户看的短句（不回显参数，不暴露内部细节）。"""
@@ -918,6 +959,33 @@ class AgentExecutor:
                         "tool_call_id": tc["id"],
                         "name": func_name,
                         "content": error_msg
+                    })
+                    continue
+
+                # R7 / T08：审批拦截点 —— ToolInvocation 写入之后、真正 dispatch 之前。
+                # 只在显式 flag（FECLAW_APPROVAL_GATE）开启时生效；缺省关闭时
+                # _approval_gate 返回 None，旧行为（不建记录、不等待、不占预留）逐字不变。
+                _approval = await self._approval_gate(
+                    func_name, args, tc.get("id", "") or "", _ledger)
+                if _approval is not None and not _approval.allowed:
+                    logger.warning(
+                        "[AgentExecutor] approval gate blocked hash=%s tool=%s "
+                        "outcome=%s request=%s",
+                        self.agent_hash, func_name, _approval.outcome,
+                        _approval.request_id,
+                    )
+                    _gate_msg = f"Error: {_approval.message}"
+                    _gate_msg = await self.tools._truncate_tool_result(
+                        result=_gate_msg,
+                        tool_name=func_name,
+                        tool_args={},
+                        call_id=tc.get("id", ""),
+                    )
+                    working_messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": func_name,
+                        "content": _gate_msg,
                     })
                     continue
 

@@ -67,10 +67,15 @@ class _Env:
 
     def service(self, *, clock=None, session_factory=None):
         """每次调用都构造**独立实例**，等同一次「进程重启」。"""
-        return ApprovalService(
+        svc = ApprovalService(
             session_factory=session_factory or self.session_factory,
             clock=clock or self.clock,
         )
+        # 过期清理是每小时一次的后台任务，与本文件的 DB 权威断言无关；这里只禁用
+        # 后台循环（避免测试事件循环关闭时留下 pending task），仍会显式调用
+        # expire_due() 验证过期写库。
+        svc.start_cleanup_loop = lambda: None
+        return svc
 
     def row(self, approval_id):
         with self.engine.connect() as conn:

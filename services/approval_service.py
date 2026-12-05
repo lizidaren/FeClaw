@@ -31,12 +31,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from sqlalchemy import update
 
@@ -83,6 +84,48 @@ TERMINAL_STATES = (
 _IMMUTABLE_STATE_VALUES = frozenset(s.value for s in TERMINAL_STATES)
 
 _DEFAULT_TTL_SECONDS = 86400.0
+
+# ── R7 commit2：dispatch 前的审批门禁（显式开关，**缺省关闭 = 旧行为不变**）──
+APPROVAL_GATE_ENV = "FECLAW_APPROVAL_GATE"
+APPROVAL_GATE_TOOLS_ENV = "FECLAW_APPROVAL_GATE_TOOLS"
+DEFAULT_GATED_TOOLS: tuple = ("file_write", "edit")
+
+
+def approval_gate_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """审批门禁是否开启。缺省关闭：生产旧路径行为逐字不变。"""
+    env = os.environ if environ is None else environ
+    raw = (env.get(APPROVAL_GATE_ENV) or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def gated_tool_names(environ: Optional[Mapping[str, str]] = None) -> frozenset:
+    """需要审批的工具集合（默认 file_write / edit；资源仍须是群 .share 路径）。"""
+    env = os.environ if environ is None else environ
+    raw = env.get(APPROVAL_GATE_TOOLS_ENV)
+    if raw is None or not raw.strip():
+        return frozenset(DEFAULT_GATED_TOOLS)
+    return frozenset(x.strip() for x in raw.split(",") if x.strip())
+
+
+def approval_target_for_path(path: Optional[str]) -> Optional[str]:
+    """从群共享路径推导审批者范围：/mnt/group/{gid}/.share/... → 'group:{gid}'。"""
+    if not is_group_shared_path(path or ""):
+        return None
+    parts = (path or "").strip("/").split("/")
+    # parts = ["mnt", "group", "{gid}", ".share", ...]
+    if len(parts) < 4 or not parts[2]:
+        return None
+    return f"group:{parts[2]}"
+
+
+def _gate_outcome_message(status: str) -> str:
+    """把终态映射成给模型/用户看的短句（不回显参数、不暴露内部细节）。"""
+    return {
+        ApprovalStatus.DENIED.value: "用户拒绝了本次操作，文件未修改。",
+        ApprovalStatus.EXPIRED.value: "审批已过期（未获批准），操作未执行。",
+        ApprovalStatus.CANCELLED.value: "审批已取消，操作未执行。",
+        ApprovalStatus.CONFLICT.value: "审批处于冲突状态（内容已变化或执行失败），不可执行。",
+    }.get(status, f"审批状态 {status}，操作未执行。")
 
 
 def _utcnow() -> datetime:
@@ -171,6 +214,21 @@ class ApprovalRequest:
             "decided_by": self.decided_by,
             "error": self.error,
         }
+
+
+@dataclass
+class DispatchDecision:
+    """一次 dispatch 前审批门禁的结论（R7 commit2）。
+
+    ``outcome``：not_required | granted | denied | expired | cancelled | unknown |
+    approval_unbound | invocation_unrecorded | gate_error
+    """
+
+    allowed: bool
+    outcome: str
+    message: str = ""
+    request_id: Optional[str] = None
+    request: Optional[ApprovalRequest] = None
 
 
 # ========== ApprovalService 单例 ==========
@@ -297,7 +355,8 @@ class ApprovalService:
 
     # ---------- CAS（唯一决策入口） ----------
 
-    def _cas(self, approval_id: str, *, from_states, values: Dict[str, Any]) -> bool:
+    def _cas(self, approval_id: str, *, from_states, values: Dict[str, Any],
+             require_unconsumed: bool = False) -> bool:
         """条件 UPDATE：只有当前 state ∈ from_states 才写入，并 version+1。
 
         返回 True = 本次调用赢得决策（单写者证据）；False = 状态已被别人改过。
@@ -312,6 +371,8 @@ class ApprovalService:
                 .where(model.state.in_(tuple(from_states)))
                 .values(version=model.version + 1, **values)
             )
+            if require_unconsumed:
+                stmt = stmt.where(model.consumed_at.is_(None))
             result = session.execute(stmt)
             session.commit()
             return bool(result.rowcount)
@@ -707,6 +768,308 @@ class ApprovalService:
             self._notify_agent(r, "expired")
         return expired
 
+    # ---------- 一次性消费 / 取消 / 期限（R7 commit2） ----------
+
+    def consume(self, request_id: str) -> ApprovalRequest:
+        """把 granted 审批**唯一一次**消费掉（``consumed_at`` 原子 CAS）。
+
+        第二次调用、或状态不是 granted（denied/expired/cancelled/conflict/pending）
+        一律失败。这是「approval 不是万能授权」的最后一环：谁先消费谁执行，另一个
+        执行者必须失败，不能各写一次。
+        """
+        req = self._load_required(request_id)
+        if req.status != ApprovalStatus.GRANTED.value:
+            raise ValueError(
+                f"request {request_id} status={req.status}, cannot consume"
+            )
+        if not self._claim_consumption(request_id):
+            raise ValueError(
+                f"request {request_id} 已被消费（grant 只能生效一次）"
+            )
+        self._forget(request_id)
+        return self._load_request(request_id) or req
+
+    def expire_pending(self, request_id: str, *,
+                       reason: str = "expired") -> Optional[ApprovalRequest]:
+        """把仍是 pending 的记录 CAS 成 expired（期限到点 / deadline / 等待超时）。"""
+        req = self._load_request(request_id)
+        if req is None or req.status != ApprovalStatus.PENDING.value:
+            return None
+        changed = self._cas(
+            request_id,
+            from_states=(ApprovalStatus.PENDING.value,),
+            values={
+                "state": ApprovalStatus.EXPIRED.value,
+                "decided_at": _epoch_to_dt(self._now()),
+                "reason": str(reason)[:255],
+            },
+        )
+        self._forget(request_id)
+        if not changed:
+            return None
+        current = self._load_request(request_id) or req
+        self._notify_agent(current, "expired")
+        return current
+
+    def cancel(self, request_id: str, *,
+               reason: str = "cancelled") -> Optional[ApprovalRequest]:
+        """取消一条未消费的审批（pending 或 granted-unconsumed）。
+
+        - ``granted`` 且**已消费**：不能取消（副作用可能已发生），抛 ValueError，
+          由调用方按 unknown 处理，绝不假装撤销。
+        - 已 denied/expired/cancelled/conflict：抛 ValueError（终态不可再变）。
+        """
+        req = self._load_required(request_id)
+        if req.status == ApprovalStatus.PENDING.value:
+            states = (ApprovalStatus.PENDING.value,)
+            require_unconsumed = False
+        elif req.status == ApprovalStatus.GRANTED.value:
+            states = (ApprovalStatus.GRANTED.value,)
+            require_unconsumed = True
+        else:
+            raise ValueError(
+                f"request {request_id} status={req.status}, cannot cancel"
+            )
+        changed = self._cas(
+            request_id,
+            from_states=states,
+            require_unconsumed=require_unconsumed,
+            values={
+                "state": ApprovalStatus.CANCELLED.value,
+                "decided_at": _epoch_to_dt(self._now()),
+                "reason": str(reason)[:255],
+            },
+        )
+        if not changed:
+            current = self._load_request(request_id)
+            status = getattr(current, "status", "unknown") if current else "unknown"
+            raise ValueError(
+                f"request {request_id} status={status}, cannot cancel"
+            )
+        self._forget(request_id)
+        current = self._load_request(request_id) or req
+        logger.info(
+            "[ApprovalService] cancelled id=%s reason=%s", request_id, reason)
+        return current
+
+    def cancel_for_run(self, run_id: str, *,
+                       reason: str = "run_cancelled") -> List[ApprovalRequest]:
+        """run 取消时作废它尚未消费的审批（pending + granted-unconsumed）。
+
+        已消费的 granted 记录不能被撤销（外部副作用可能已发生）；它们不会出现在
+        返回值里，调用方应把对应运行标 unknown，而不是宣称已停止。
+        """
+        if not run_id:
+            return []
+        model = self._model()
+        session = self._factory()()
+        try:
+            rows = (
+                session.query(model)
+                .filter(
+                    model.run_id == run_id,
+                    model.state.in_(
+                        (ApprovalStatus.PENDING.value,
+                         ApprovalStatus.GRANTED.value)
+                    ),
+                )
+                .all()
+            )
+            candidates = [self._to_request(r) for r in rows]
+        finally:
+            session.close()
+
+        cancelled: List[ApprovalRequest] = []
+        for req in candidates:
+            try:
+                updated = self.cancel(req.id, reason=reason)
+            except (KeyError, ValueError) as exc:
+                logger.info(
+                    "[ApprovalService] cancel_for_run skip id=%s: %s", req.id, exc)
+                continue
+            if updated is not None:
+                cancelled.append(updated)
+        return cancelled
+
+    # ---------- dispatch 前审批门禁（默认关闭） ----------
+
+    def _record_dispatch_invocation(self, *, run_id: str,
+                                    logical_call_id: Optional[str],
+                                    tool_name: str,
+                                    arguments: Dict[str, Any]) -> Optional[str]:
+        """ToolInvocation 必须在审批等待**之前**落库（R5c / R7 交接的拦截位置）。
+
+        返回 invocation_id；同一 (run, logical_call_id, attempt) 已存在时返回 None
+        （幂等重放，不重复写）。硬失败向上抛，由门禁 fail closed。
+        """
+        from services.execution_store import DuplicateInvocation, ExecutionStore
+
+        store = ExecutionStore(self._factory())
+        try:
+            rec = store.record_invocation(
+                run_id=run_id,
+                logical_call_id=logical_call_id or f"approval:{uuid.uuid4().hex}",
+                attempt=1,
+                tool_name=tool_name,
+                arguments_hash=payload_digest(arguments),
+                status="approval_pending",
+            )
+            return rec.invocation_id
+        except DuplicateInvocation:
+            return None
+
+    async def guard_tool_dispatch(
+        self,
+        *,
+        tool_name: str,
+        arguments: Optional[Mapping[str, Any]],
+        agent_hash: str,
+        run_id: Optional[str],
+        logical_call_id: Optional[str] = None,
+        ledger: Any = None,
+        expires_in: Optional[float] = None,
+        poll_interval: float = 0.05,
+        max_wait: Optional[float] = None,
+    ) -> DispatchDecision:
+        """dispatch 前的审批门禁：只在显式开关开启时生效，缺省直接放行（旧行为）。
+
+        只在「被门禁工具 + 群 .share 路径」时要求审批；等待期间**不 reserve 任何
+        预算**（R6 交接：恢复执行时按剩余预算重新 reserve），并在每个轮询点检查：
+
+        * ``ledger.check_deadline()`` 到点 → 审批 ``expired``（reason=deadline_exceeded）
+        * ``ledger.cancel_requested`` → 审批作废；不可确认停止时 outcome=unknown
+        * pending 过期（``expires_at``）→ ``expired``
+        * 决定为 ``granted`` → 先 CAS 消费（唯一一次）再放行，重复消费必败
+
+        旧路径（无 ``run_id``）不伪造 ``waiting_approval``：直接 fail closed。
+        """
+        if not approval_gate_enabled():
+            return DispatchDecision(True, "not_required")
+        if tool_name not in gated_tool_names():
+            return DispatchDecision(True, "not_required")
+
+        args: Dict[str, Any] = dict(arguments) if isinstance(arguments, Mapping) else {}
+        path = str(args.get("path") or "")
+        if (not is_group_shared_path(path)
+                or get_group_shared_scope(path) != ".share"):
+            return DispatchDecision(True, "not_required")
+
+        target = approval_target_for_path(path)
+        if not target:
+            return DispatchDecision(
+                False, "approval_unbound",
+                "无法从资源确定审批者范围，操作未执行。",
+            )
+        if not run_id:
+            return DispatchDecision(
+                False, "approval_unbound",
+                "审批门禁需要持久 run_id；旧路径不得伪造 waiting_approval，"
+                "本次操作未执行。",
+            )
+
+        try:
+            invocation_id = self._record_dispatch_invocation(
+                run_id=run_id,
+                logical_call_id=logical_call_id,
+                tool_name=tool_name,
+                arguments=args,
+            )
+        except Exception as exc:  # 副作用 ledger 写不进去 → 不执行
+            logger.error(
+                "[ApprovalService] ToolInvocation write failed, gate fail-closed: %s",
+                exc,
+            )
+            return DispatchDecision(
+                False, "invocation_unrecorded",
+                "无法登记本次工具调用的副作用账本，操作未执行。",
+            )
+
+        req = await self.create_request(
+            agent_hash=agent_hash,
+            action=tool_name,
+            target=target,
+            intent=f"{tool_name} {path}"[:512],
+            arguments=args,
+            file_path=path,
+            file_cos_key="",
+            file_scope=".share",
+            checksum_at_request="",
+            run_id=run_id,
+            invocation_id=invocation_id,
+            logical_call_id=logical_call_id,
+            tool_name=tool_name,
+            expires_in=expires_in,
+        )
+        logger.info(
+            "[ApprovalService] waiting_approval request=%s run=%s tool=%s",
+            req.id, run_id, tool_name,
+        )
+
+        started = time.monotonic()
+        while True:
+            current = self._load_request(req.id)
+            if current is None:
+                return DispatchDecision(
+                    False, "unknown", "审批记录不可读，操作未执行。", req.id)
+
+            if current.status == ApprovalStatus.GRANTED.value:
+                try:
+                    self.consume(req.id)
+                except ValueError as exc:
+                    # 另一个执行者（例如既有 grant_and_execute 通道）已经消费过：
+                    # 本次绝不重复执行。
+                    return DispatchDecision(
+                        False, "unknown",
+                        f"审批已被其他执行者消费，本次未重复执行: {exc}", req.id)
+                return DispatchDecision(True, "granted", "", req.id, current)
+
+            if current.status in (
+                ApprovalStatus.DENIED.value,
+                ApprovalStatus.EXPIRED.value,
+                ApprovalStatus.CANCELLED.value,
+                ApprovalStatus.CONFLICT.value,
+            ):
+                return DispatchDecision(
+                    False, current.status,
+                    _gate_outcome_message(current.status), req.id, current,
+                )
+
+            # pending：过期检查（服务时钟，测试可注入）
+            if current.expires_at and current.expires_at < self._now():
+                self.expire_pending(req.id, reason="expired")
+                continue
+            # deadline：审批等待同样受本次 run 的截止时间约束
+            if ledger is not None:
+                try:
+                    ledger.check_deadline()
+                except Exception as exc:
+                    from services.execution_policy import BudgetExceeded
+                    if not isinstance(exc, BudgetExceeded):
+                        raise
+                    self.expire_pending(req.id, reason="deadline_exceeded")
+                    return DispatchDecision(
+                        False, "expired",
+                        "审批等待超过本次运行 deadline，操作未执行。", req.id)
+                if getattr(ledger, "cancel_requested", False):
+                    unknown = bool(getattr(ledger, "cancellation_unknown", False))
+                    try:
+                        self.cancel(req.id, reason="run_cancelled")
+                    except ValueError:
+                        pass
+                    if unknown:
+                        return DispatchDecision(
+                            False, "unknown",
+                            "运行已取消但外部操作是否停止无法确认；本次未执行。",
+                            req.id)
+                    return DispatchDecision(
+                        False, "cancelled", "运行已取消，审批作废，操作未执行。",
+                        req.id)
+            if max_wait is not None and (time.monotonic() - started) >= max_wait:
+                self.expire_pending(req.id, reason="wait_timeout")
+                return DispatchDecision(
+                    False, "expired", "审批等待超时，操作未执行。", req.id)
+            await asyncio.sleep(max(0.0, float(poll_interval)))
+
     @staticmethod
     def recompute_checksum(content: Optional[bytes]) -> str:
         """重算目标文件的 sha256。content=None 表示文件不存在。"""
@@ -896,6 +1259,10 @@ __all__ = [
     "ApprovalStatus",
     "ApprovalRequest",
     "ApprovalService",
+    "DispatchDecision",
+    "approval_gate_enabled",
+    "gated_tool_names",
+    "approval_target_for_path",
     "CONSUMABLE_STATES",
     "TERMINAL_STATES",
     "payload_digest",
