@@ -513,6 +513,16 @@ READY_REQUIRED_TABLES = (
     "scheduled_tasks",
 )
 
+# R5a / A.9.1：R4 执行账本的两张新表由 scripts/migrate_learning_runtime.py
+# --apply 的 r4 expand 步骤建立（CREATE TABLE）。若生产库跑了旧迁移但没跑
+# r4 expand，这两张表不存在时 /ready 仍会返回 ready，R5b 一旦接流量就会在运行时炸
+# —— 这是接流量前的「静默失效」缺口。这里只补一个**轻量只读存在性检查**，
+# 不改路由表/顺序/进程补丁/lifespan，也不改既有 DB / schema / 存储检查。
+READY_EXECUTION_LEDGER_TABLES = ("agent_runs", "tool_invocations")
+READY_R4_EXPAND_HINT = (
+    "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r4 expand 步骤"
+)
+
 # schema_version 由 T20（独立版本迁移）落地。T20a 后这里读 services.schema_version
 # 的 SCHEMA_VERSION / CRITICAL_COLUMNS 作单一权威；表尚未落地时仍是**可选**检查：
 # /ready 会如实报告 version_state="absent"，结构（关键表/关键列）仍然判定。
@@ -657,6 +667,35 @@ def _check_schema(engine) -> dict:
     return report
 
 
+def _check_execution_ledger(engine) -> dict:
+    """R5a / A.9.1：R4 执行账本表存在性的轻量只读检查。
+
+    只用 SQLAlchemy inspector 读表名；缺任一张 ⇒ 不 ready（503），并在 JSON 里给出
+    明确迁移指引。绝不建表/修库，异常只回**类名**，不回显 DSN/口令/堆栈/异常文本。
+    与 B2 的 ``runtime.db.engine`` 语义一致：engine 由 ``collect_readiness`` 解析后传入。
+    """
+    from sqlalchemy import inspect as _sa_inspect
+
+    report: dict = {
+        "ok": False,
+        "required_tables": list(READY_EXECUTION_LEDGER_TABLES),
+    }
+    try:
+        insp = _sa_inspect(engine)
+        tables = set(insp.get_table_names())
+    except Exception as exc:  # noqa: BLE001 —— 只回类名，不回显异常文本/凭证
+        report["error"] = type(exc).__name__
+        report["hint"] = READY_R4_EXPAND_HINT
+        return report
+    missing = [t for t in READY_EXECUTION_LEDGER_TABLES if t not in tables]
+    report["missing_tables"] = missing
+    if missing:
+        report["hint"] = READY_R4_EXPAND_HINT
+        return report
+    report["ok"] = True
+    return report
+
+
 def _storage_backend_name() -> str:
     mode = str(getattr(settings, "STORAGE_MODE", "auto") or "auto").lower()
     if mode in ("local", "cos"):
@@ -715,6 +754,10 @@ def collect_readiness() -> dict:
     checks["schema"] = _check_schema(engine) if checks["database"]["ok"] else {
         "ok": False, "version_state": "unknown", "skipped": True,
         "reason": "database-unavailable",
+    }
+    # R5a / A.9.1：R4 账本表存在性（同样只在 DB 可达时检查；失败只回类名/迁移指引）
+    checks["execution_ledger"] = _check_execution_ledger(engine) if checks["database"]["ok"] else {
+        "ok": False, "skipped": True, "reason": "database-unavailable",
     }
     checks["storage"] = _check_storage()
     return checks
