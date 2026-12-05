@@ -522,127 +522,111 @@
             }, 1500);
         }
 
-        async function loadDashboard() {
+        // === S7：首屏只读一个聚合端点 ===
+        // 用户摘要 / KPI / Agent 卡片全部来自 GET /api/ui/dashboard（一次请求）。
+        // 本页不再分别请求 /api/console/status、/api/oauth/me、/api/console/agents，
+        // 也不再做本地推导：状态文案只读 status_label（服务端已映射好
+        // 「运行中 / 已暂停 / 待初始化」），URL 只读服务端给的 chat_url/settings_url，
+        // KPI 数值只读 kpi.cards[].value（失败时是 null，不是 0）。
+        function renderUserSummary(user) {
+            const name = user && (user.display_name || user.username);
+            if (!name) return;
+            const el = document.getElementById('welcome-username');
+            if (el) el.textContent = name;
+            const avatar = document.getElementById('avatar-initials');
+            if (avatar) avatar.textContent = String(name).charAt(0).toUpperCase();
+        }
+
+        function renderKpi(kpi) {
             const convEl = document.getElementById('stat-conversations');
             const convHintEl = document.getElementById('stat-conversations-hint');
-            try {
-                const resp = await fetch('/api/console/status');
-                if (!resp.ok) throw new Error('HTTP ' + resp.status);
-                const data = await resp.json();
-                // Q5：模板只保留「总对话」卡片；tokens/agents/storage 卡片已移除，
-                // 这里不再引用不存在的元素，避免 null.textContent 抛 TypeError（此前静默失败）。
-                if (convEl) convEl.textContent = data.conversations ?? '--';
-                if (convHintEl) {
-                    convHintEl.textContent = data.conversations_monthly ? '本月: ' + data.conversations_monthly : '';
-                }
-            } catch(e) {
-                // 失败可见兜底：不再静默 console.log
+            const cards = (kpi && Array.isArray(kpi.cards)) ? kpi.cards : [];
+            const card = cards.find(c => c && c.id === 'conversations') || null;
+            // 失败可见兜底：value 为 null / ok=false 时显示「—」而不是一个绿色的 0。
+            if (!card || !card.ok || card.value == null) {
                 if (convEl) convEl.textContent = '—';
                 if (convHintEl) convHintEl.textContent = '统计加载失败';
-                console.error('Dashboard stats load failed:', e);
+                return;
+            }
+            if (convEl) convEl.textContent = String(card.value);
+            if (convHintEl) convHintEl.textContent = '';
+        }
+
+        function renderAgents(agents) {
+            const container = document.getElementById('agent-cards');
+            if (!container) return;
+            if (!Array.isArray(agents)) {
+                container.innerHTML = '<p class="text-muted" style="grid-column:1/-1;text-align:center;padding:2rem;">Agent 数据加载失败</p>';
+                return;
+            }
+            // Remove loading text, keep create-new card
+            const createCard = container.querySelector('.glass-card-transparent');
+            container.innerHTML = '';
+            if (agents.length === 0) {
+                container.innerHTML = '<p class="text-muted" style="grid-column:1/-1;text-align:center;padding:2rem;">暂无 Agent，点击下方创建</p>';
+            }
+            agents.forEach(agent => {
+                const card = document.createElement('div');
+                card.className = 'glass-card hover-lift';
+                const initials = (agent.name || 'AG').substring(0, 2).toUpperCase();
+                // S3：文案与色调全部读服务端派生字段，页面不做 status → label 的映射。
+                const statusClass = agent.status_tone === 'ok' ? 'glass-badge-green' : '';
+                card.innerHTML = `
+                    <div class="flex justify-between items-start mb-md">
+                        <div class="flex items-center gap-md">
+                            <div class="avatar avatar-sm bg-gradient-blue-purple">${escapeHtml(initials)}</div>
+                            <div>
+                                <h4 class="text-primary mb-xs">${escapeHtml(agent.name || '未命名')}</h4>
+                                <p class="text-muted" style="font-size: var(--text-xs);">${escapeHtml(agent.hash || '')}</p>
+                            </div>
+                        </div>
+                        <div class="glass-badge ${statusClass}">${escapeHtml(agent.status_label || '')}</div>
+                    </div>
+                    <p class="text-secondary mb-md" style="font-size: var(--text-sm);">${escapeHtml(agent.description || '')}</p>
+                    <div class="flex justify-between items-center">
+                        <div class="flex gap-sm">
+                            <span class="tag">Agent</span>
+                        </div>
+                        <div class="flex gap-sm">
+                            <a href="${escapeHtml(agent.chat_url || '')}" class="glass-button glass-button-sm">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                                </svg>
+                                对话
+                            </a>
+                            <a href="${escapeHtml(agent.settings_url || '')}" class="glass-button btn-icon btn-icon-sm" title="配置">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <circle cx="12" cy="12" r="1"/>
+                                    <circle cx="19" cy="12" r="1"/>
+                                    <circle cx="5" cy="12" r="1"/>
+                                </svg>
+                            </a>
+                        </div>
+                    </div>`;
+                container.appendChild(card);
+            });
+            if (createCard) container.appendChild(createCard);
+        }
+
+        async function loadDashboard() {
+            try {
+                const resp = await fetch('/api/ui/dashboard', { credentials: 'same-origin' });
+                if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                const data = await resp.json();
+                renderUserSummary(data.user);
+                renderKpi(data.kpi);
+                renderAgents(data.agents);
+                if (data.ok === false) {
+                    console.warn('Dashboard aggregate partial failure:', data.errors);
+                }
+            } catch (e) {
+                // 失败可见兜底：不再静默 console.log
+                renderKpi(null);
+                renderAgents(null);
+                console.error('Dashboard aggregate load failed:', e);
             }
         }
         loadDashboard();
-
-        // 用户名/头像首字母：唯一来源是服务端会话（GET /api/oauth/me，cookie 自动携带）。
-        // 不再解 localStorage 里的 JWT —— T18a 起前端不持有令牌，解码只会永远拿到 null
-        // 而把占位符「用户」当成真实值。探测失败就保持占位符，不显示猜测值。
-        async function loadSessionUser() {
-            if (typeof Auth === 'undefined' || typeof Auth.checkSession !== 'function') return;
-            try {
-                const session = await Auth.checkSession();
-                const payload = session && session.loggedIn ? session.user : null;
-                const u = payload && payload.user ? payload.user : null;
-                const name = u && (u.username || u.display_name);
-                if (!name) return;
-                const el = document.getElementById('welcome-username');
-                if (el) el.textContent = name;
-                const avatar = document.getElementById('avatar-initials');
-                if (avatar) avatar.textContent = name.charAt(0).toUpperCase();
-            } catch (e) {
-                console.error('会话探测失败:', e);
-            }
-        }
-        loadSessionUser();
-
-
-        // S3：服务端 status_label/status_tone 缺失时的兼容回退。
-        // 只按 status 三值映射（pending/initialized/suspended），**不再**用
-        // configured_at 推断「运行中」——历史 bug 就是 suspended + configured_at
-        // 非空被显示成「运行中」。
-        function agentStatusFallbackLabel(status) {
-            if (status === 'suspended') return '已暂停';
-            if (status === 'initialized') return '运行中';
-            if (status === 'pending') return '待初始化';
-            return '未知状态';
-        }
-        function agentStatusFallbackTone(status) {
-            if (status === 'suspended') return 'warn';
-            if (status === 'initialized') return 'ok';
-            return 'muted';
-        }
-
-        async function loadAgents() {
-            const container = document.getElementById('agent-cards');
-            try {
-                const resp = await fetch('/api/console/agents');
-                const data = await resp.json();
-                const agents = data.agents || [];
-                // Remove loading text, keep create-new card
-                const createCard = container.querySelector('.glass-card-transparent');
-                container.innerHTML = '';
-                if (agents.length === 0) {
-                    container.innerHTML = '<p class="text-muted" style="grid-column:1/-1;text-align:center;padding:2rem;">暂无 Agent，点击下方创建</p>';
-                }
-                agents.forEach(agent => {
-                    const card = document.createElement('div');
-                    card.className = 'glass-card hover-lift';
-                    const initials = (agent.name || 'AG').substring(0, 2).toUpperCase();
-                    // S3：优先渲染服务端派生值；旧字段缺失时按 status 三值回退。
-                    const statusText = agent.status_label || agentStatusFallbackLabel(agent.status);
-                    const statusTone = agent.status_tone || agentStatusFallbackTone(agent.status);
-                    const statusClass = statusTone === 'ok' ? 'glass-badge-green' : '';
-                    card.innerHTML = `
-                        <div class="flex justify-between items-start mb-md">
-                            <div class="flex items-center gap-md">
-                                <div class="avatar avatar-sm bg-gradient-blue-purple">${initials}</div>
-                                <div>
-                                    <h4 class="text-primary mb-xs">${escapeHtml(agent.name || '未命名')}</h4>
-                                    <p class="text-muted" style="font-size: var(--text-xs);">${agent.hash || ''}</p>
-                                </div>
-                            </div>
-                            <div class="glass-badge ${statusClass}">${statusText}</div>
-                        </div>
-                        <p class="text-secondary mb-md" style="font-size: var(--text-sm);">${escapeHtml(agent.description || '')}</p>
-                        <div class="flex justify-between items-center">
-                            <div class="flex gap-sm">
-                                <span class="tag">Agent</span>
-                            </div>
-                            <div class="flex gap-sm">
-                                <a href="/chat?agent=${agent.id}" class="glass-button glass-button-sm">
-                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
-                                    </svg>
-                                    对话
-                                </a>
-                                <a href="/agent/${agent.hash}/settings" class="glass-button btn-icon btn-icon-sm" title="配置">
-                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                        <circle cx="12" cy="12" r="1"/>
-                                        <circle cx="19" cy="12" r="1"/>
-                                        <circle cx="5" cy="12" r="1"/>
-                                    </svg>
-                                </a>
-                            </div>
-                        </div>`;
-                    container.appendChild(card);
-                });
-                if (createCard) container.appendChild(createCard);
-            } catch(e) {
-                container.innerHTML = '<p class="text-muted" style="grid-column:1/-1;text-align:center;padding:2rem;">Agent 数据加载失败</p>';
-            }
-        }
-
-        loadAgents();
     </script>
 </body>
 </html>

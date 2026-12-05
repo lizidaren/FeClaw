@@ -11,7 +11,8 @@ Commit 1（Runtime + 委托 shim + create_app 接线 + kaoxiang 路径合并）�
   * 迟到模块（模块级绑定 SessionLocal）首次 import 后写库不回连真实 MySQL；
     负对照：绕过 shim 直接用 _default_db.session_factory() 被门禁捕获；无上下文
     时委托回落生产默认同样被门禁捕获。
-  * 路由指纹 normal 285 / cold 17 与基线逐字节一致；user_middleware==3；
+  * 路由指纹 normal 286 / cold 17（S7 有意新增 GET /api/ui/dashboard）；
+    user_middleware==3；
     纯 ASGI context middleware 不在 routes 里；TOOL_REGISTRY==63。
   * TaskSupervisor.spawn 自动 copy_context（子任务继承 Runtime），可枚举，
     shutdown cancel+await。
@@ -34,9 +35,11 @@ import sys
 import pytest
 
 # R1a 冻结基线（eb6ebd7 / wave1.md 实测），逐字节对照，防止 B2 改路由顺序。
-_NORMAL_ROUTE_COUNT = 285
+# S7 有意新增 GET /api/ui/dashboard ⇒ normal 285 → 286；cold 仍 17（指纹不变）。
+# 这里固定的是**精确新值**，不是「任意数量都通过」。
+_NORMAL_ROUTE_COUNT = 286
 _COLD_ROUTE_COUNT = 17
-_NORMAL_FINGERPRINT = "4a52316fd4e8a272b3f3e97ce918b6b7b04a5ce6e8bb2447f12d7cc915d1ded4"
+_NORMAL_FINGERPRINT = "4d6627b9019844b47564142b59ab65366225f95bbd35857fc3893f11ddd83f65"
 _COLD_FINGERPRINT = "52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f"
 _EXPECTED_TOOL_COUNT = 63
 
