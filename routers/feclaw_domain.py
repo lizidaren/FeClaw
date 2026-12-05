@@ -430,18 +430,14 @@ def _format_display_time(raw, backend: str = "cos") -> str:
     if not text:
         return ""
     try:
-        if backend == "local":
-            # LocalStorage.list_objects 的 LastModified 是**本地墙钟**
-            # （services/local_storage.py 用 datetime.fromtimestamp() 生成却又拼了 Z）。
-            # 为不改旧字段、也不越界改 services/，这里按 +08:00 解释裸时间，
-            # 展示值才与磁盘 mtime 的墙钟一致；不能当 UTC 再 +8h（会错 8 小时）。
-            moment = datetime.fromisoformat(text.replace("Z", "")).replace(tzinfo=_CST)
-        else:
-            # COS LastModified 是真 UTC（ISO8601 带 Z）。
-            iso = text[:-1] + "+00:00" if text.endswith("Z") else text
-            moment = datetime.fromisoformat(iso)
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
+        # 2026-12-06：LocalStorage 已改为返回真实 UTC（`datetime.fromtimestamp(ts, tz=utc)`，
+        # 见 services/local_storage.py），与 COS 的 ISO8601+Z 口径一致；
+        # 原先按「本地墙钟」特判 local 的分支已无必要，且会造成两个后端不一致。
+        # 统一按 UTC 解析再转 +08:00。
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        moment = datetime.fromisoformat(iso)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
         return moment.astimezone(_CST).strftime("%Y-%m-%d %H:%M:%S") + " (UTC+08:00)"
     except (TypeError, ValueError):
         return text
