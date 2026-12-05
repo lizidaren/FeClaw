@@ -523,6 +523,17 @@ READY_R4_EXPAND_HINT = (
     "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r4 expand 步骤"
 )
 
+# R8a：R7 的审批权威表 ``approval_records`` 由同一个显式迁移入口的 r7 expand
+# 步骤建立（CREATE TABLE）。R7 已把 DB 记录立为审批权威，但 /ready 此前只检查
+# R4 的两张账本表：生产库跑了旧迁移却没跑 r7 expand 时 /ready 仍返回 ready，
+# R7 审批路径一接流量就会在运行时炸 —— 与 A.9.1 同类的静默失效缺口。
+# 这里并列新增一项**轻量只读存在性检查**，不改既有 execution_ledger 的
+# required_tables / 迁移指引，也不改路由表/顺序/进程补丁/lifespan。
+READY_APPROVAL_TABLES = ("approval_records",)
+READY_R7_EXPAND_HINT = (
+    "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r7 expand 步骤"
+)
+
 # schema_version 由 T20（独立版本迁移）落地。T20a 后这里读 services.schema_version
 # 的 SCHEMA_VERSION / CRITICAL_COLUMNS 作单一权威；表尚未落地时仍是**可选**检查：
 # /ready 会如实报告 version_state="absent"，结构（关键表/关键列）仍然判定。
@@ -674,26 +685,52 @@ def _check_execution_ledger(engine) -> dict:
     明确迁移指引。绝不建表/修库，异常只回**类名**，不回显 DSN/口令/堆栈/异常文本。
     与 B2 的 ``runtime.db.engine`` 语义一致：engine 由 ``collect_readiness`` 解析后传入。
     """
+    return _check_optional_tables(
+        engine, READY_EXECUTION_LEDGER_TABLES, READY_R4_EXPAND_HINT,
+    )
+
+
+def _check_optional_tables(engine, required_tables, hint: str) -> dict:
+    """只读表存在性检查（R5a 账本 / R8a 审批表共用）。
+
+    * 只用 inspector 读表名，不建表、不修库、不写数据；
+    * 缺任一张 ⇒ ``ok=False`` 并带上该迁移步骤的 ``hint``；
+    * inspector 失败只回异常**类名**，绝不回显 DSN/口令/堆栈/异常文本。
+
+    保持既有 ``execution_ledger`` 报告的字段形状（``ok`` / ``required_tables`` /
+    ``missing_tables`` / 失败时 ``hint``），语义逐字不变。
+    """
     from sqlalchemy import inspect as _sa_inspect
 
     report: dict = {
         "ok": False,
-        "required_tables": list(READY_EXECUTION_LEDGER_TABLES),
+        "required_tables": list(required_tables),
     }
     try:
         insp = _sa_inspect(engine)
         tables = set(insp.get_table_names())
     except Exception as exc:  # noqa: BLE001 —— 只回类名，不回显异常文本/凭证
         report["error"] = type(exc).__name__
-        report["hint"] = READY_R4_EXPAND_HINT
+        report["hint"] = hint
         return report
-    missing = [t for t in READY_EXECUTION_LEDGER_TABLES if t not in tables]
+    missing = [t for t in required_tables if t not in tables]
     report["missing_tables"] = missing
     if missing:
-        report["hint"] = READY_R4_EXPAND_HINT
+        report["hint"] = hint
         return report
     report["ok"] = True
     return report
+
+
+def _check_approval_ledger(engine) -> dict:
+    """R8a：R7 审批权威表 ``approval_records`` 的轻量只读存在性检查。
+
+    与 ``_check_execution_ledger`` 并列、同样只在 DB 可达时执行；缺表 ⇒ 503，
+    ``hint`` 明确写 r7 expand 步骤。绝不建表/修库，异常只回类名。
+    """
+    return _check_optional_tables(
+        engine, READY_APPROVAL_TABLES, READY_R7_EXPAND_HINT,
+    )
 
 
 def _storage_backend_name() -> str:
@@ -757,6 +794,10 @@ def collect_readiness() -> dict:
     }
     # R5a / A.9.1：R4 账本表存在性（同样只在 DB 可达时检查；失败只回类名/迁移指引）
     checks["execution_ledger"] = _check_execution_ledger(engine) if checks["database"]["ok"] else {
+        "ok": False, "skipped": True, "reason": "database-unavailable",
+    }
+    # R8a：R7 审批权威表存在性（并列一项；缺表 ⇒ 503 + r7 expand 指引）
+    checks["approval_ledger"] = _check_approval_ledger(engine) if checks["database"]["ok"] else {
         "ok": False, "skipped": True, "reason": "database-unavailable",
     }
     checks["storage"] = _check_storage()
