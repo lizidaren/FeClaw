@@ -539,6 +539,12 @@ APPROVAL_RECORD_MODULES = ("approval_record",)
 # 同 R4/R7：不扩写冻结的 REQUIRED_MODEL_MODULES，以 strict 语义注册、缺模块即抛。
 INTERRUPT_RECORD_MODULES = ("interrupt_record",)
 
+# R9 / T09：外部投递账本（models.reply_delivery）的独立**严格**注册元组。
+# 同 R4/R7/R8b：不扩写冻结的 REQUIRED_MODEL_MODULES（6 个必需模块的精确集合断言），
+# 以 strict 语义注册、缺模块即抛。新的投递表与 interrupt_records（只做 IRQ 去重）
+# 刻意分开：通知去重 ≠ 投递存储。
+REPLY_DELIVERY_MODULES = ("reply_delivery",)
+
 
 def load_all_modules(strict: bool = True) -> None:
     """把所有 model 模块 import 一遍，确保 ``Base.metadata`` 里的 FK 目标表齐全。
@@ -560,6 +566,7 @@ def load_all_modules(strict: bool = True) -> None:
         + EXECUTION_LEDGER_MODULES
         + APPROVAL_RECORD_MODULES
         + INTERRUPT_RECORD_MODULES
+        + REPLY_DELIVERY_MODULES
     ):
         try:
             importlib.import_module(f"models.{name}")

@@ -27,6 +27,8 @@ _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 # R7 审批持久化新增 1 张（approval_records）→ 41 张；
 # R8b IRQ 去重新增 1 张（interrupt_records）→ 42 张。此处只更新冻结基线数据，
 # 断言语句（set(...) == _BASELINE_TABLES）逐字不变。
+# R9 外部投递账本新增 1 张（reply_deliveries）→ 43 张。此处只更新冻结基线数据，
+# 断言语句（set(...) == _BASELINE_TABLES）逐字不变。
 _BASELINE_TABLES = frozenset({
     "agent_buffers", "agent_config", "agent_profiles", "agent_runs", "agent_templates",
     "agent_usage_log", "app_data", "approval_records", "chat_history",
@@ -34,7 +36,7 @@ _BASELINE_TABLES = frozenset({
     "fe_publishes", "file_permissions", "group_members", "group_messages",
     "group_moments", "groups", "interrupt_records", "llm_stats", "organizations",
     "sandbox_tokens",
-    "scheduled_tasks", "schema_version", "share_mappings", "share_references",
+    "reply_deliveries", "scheduled_tasks", "schema_version", "share_mappings", "share_references",
     "static_site_usage", "static_site_visit_logs", "static_sites",
     "system_config", "uploaded_files", "user_links", "user_points",
     "tool_invocations", "user_workspace", "users", "vocabulary_words", "wechat_binding",

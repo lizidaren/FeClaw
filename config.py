@@ -334,6 +334,13 @@ class Settings(BaseSettings):
     # **缺省关闭**；启用前必须由 R9 提供 run 的 claim/finish（否则留下 queued 孤儿）。
     FECLAW_IM_DURABLE_ACCEPT: bool = False
 
+    # ─── ReplyDelivery 外部投递账本（R9 / T09）────────────────────────────
+    # 开启后：外部 push（群/微信/Web/Desktop/cron）在**发送前**先落
+    # ``reply_deliveries``（pending），发送后落 delivered/failed/unknown；同一
+    # ``idempotency_key`` 的第二次入队被抑制、不重复发送。
+    # **缺省关闭 = 现有发送路径逐字不变**（不写库、不多一次 DB 往返）。
+    FECLAW_REPLY_DELIVERY: bool = False
+
     # 日志配置
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"

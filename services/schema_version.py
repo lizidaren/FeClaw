@@ -620,3 +620,50 @@ def apply_r8_expand(engine: Engine) -> Dict[str, Any]:
         Base.metadata.tables[table].create(bind=engine, checkfirst=True)
         result["tables_created"].append(table)
     return result
+
+
+# ── R9 / T09 外部投递 expand（独立于 SCHEMA_STEPS / SCHEMA_VERSION）──────────
+#
+# 同 R4 / R7 / R8b 理由：create_table 不能塞进 SCHEMA_STEPS（kind 断言与
+# "current_version: 1" 的 CLI 断言都被现有测试冻结），因此 R9 的投递账本表走
+# 独立的 r9_expand_plan / apply_r9_expand，由同一个显式迁移入口
+# scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动：
+# --plan 只读、--apply 仅 CREATE 缺失表，绝不 DROP、不回填、不改旧表。
+#
+# 与 R8b 的分工：``interrupt_records`` 只做 IRQ 通知去重；``reply_deliveries``
+# 才是外部 push 的投递存储（幂等键 + pending/delivered/failed/unknown）。
+R9_DELIVERY_TABLES: Tuple[str, ...] = ("reply_deliveries",)
+
+
+def r9_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
+    """R9 expand 只读预览：投递账本表当前状态 + 将执行的 DDL。不写库、不 import models。"""
+    rows: List[Dict[str, Any]] = []
+    for table in R9_DELIVERY_TABLES:
+        present = table_columns(engine, table) is not None
+        rows.append({
+            "name": f"create_table.{table}",
+            "table": table,
+            "column": "",
+            "kind": "create_table",
+            "state": "present" if present else "pending",
+            "ddl": (f"CREATE TABLE {_q(table)} (...)  -- from models.reply_delivery, "
+                    f"create_all(checkfirst=True)"),
+            "note": ("R9 expand-only 外部投递账本表；只建缺失表，不动既有表、"
+                     "不存消息正文（只存 payload_digest + 白名单 metadata）"),
+        })
+    return rows
+
+
+def apply_r9_expand(engine: Engine) -> Dict[str, Any]:
+    """R9 expand 执行：只创建缺失的 ``reply_deliveries`` 表（幂等、expand-only）。"""
+    result: Dict[str, Any] = {"tables_created": []}
+    missing = [t for t in R9_DELIVERY_TABLES if table_columns(engine, t) is None]
+    if not missing:
+        return result
+
+    from models.orm import Base, load_all_models
+    load_all_models(strict=True)
+    for table in missing:
+        Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+        result["tables_created"].append(table)
+    return result

@@ -33,6 +33,60 @@ from models.database import SessionLocal
 logger = logging.getLogger(__name__)
 
 
+# ============== 投递边界（R9 / T09） ==============
+
+def _delivery_target_ref(channel: str, *, group_id: Optional[str] = None,
+                         to_user_id: Optional[str] = None,
+                         user_id: Optional[int] = None,
+                         msg_id: Optional[str] = None) -> str:
+    """把 flush 的目标解析成**稳定**的 target_ref（不含正文、不含时间）。
+
+    idempotency key 里的 target 部分必须与「同一目标」一一对应，否则重试会被
+    误判成一次新投递；这里只用渠道 + 平台侧标识。
+    """
+    if channel == "group":
+        return f"group:{group_id or '-'}"
+    if channel == "wechat":
+        return f"wechat:{to_user_id or '-'}"
+    if channel == "desktop":
+        return f"desktop:{user_id if user_id is not None else (msg_id or '-')}"
+    return f"{channel}:{user_id if user_id is not None else '-'}"
+
+
+async def _dispatch_flush(
+    *,
+    channel: str,
+    target_ref: str,
+    content: str,
+    attachments: Optional[List[Dict[str, Any]]],
+    source_ref: str,
+    sender,
+    payload_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """在**发送边界**上套 ReplyDelivery：先落 pending → 发送 → 落终态。
+
+    flag（``FECLAW_REPLY_DELIVERY``）关闭时 ``dispatch_once`` 直接调用 sender，
+    不写库 —— 现有行为逐字不变。账本自身故障（缺表 / 库不可用）由
+    ``dispatch_once`` 自己降级成直接发送（``enabled=False``），因此这里**不再**
+    重试 sender：发送异常必须原样抛给 flush 的 except 分支，否则同一次 flush 会
+    真的发两遍。
+    """
+    try:
+        from services.reply_delivery import dispatch_once
+    except Exception:  # pragma: no cover - 模块不可用时保持旧路径
+        return {"enabled": False, "sent": bool(await sender())}
+
+    return await dispatch_once(
+        channel=channel,
+        target_ref=target_ref,
+        content=content,
+        attachments=attachments,
+        source_ref=source_ref,
+        payload_meta=payload_meta,
+        sender=sender,
+    )
+
+
 # ============== 内部辅助函数 ==============
 
 def _get_buffer(agent_hash: str) -> Optional[AgentBuffer]:
@@ -601,37 +655,95 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
             lines.append("  3. 直接再次 reply_buffer_flush() 忽略新消息强行发送（第二次不再检查）")
             return "\n".join(lines)
 
-        # 执行发送：按渠道路由
+        # 执行发送：按渠道路由（R9：发送边界套 ReplyDelivery —— 先落 pending、再发送、
+        # 发送后落终态）。幂等键里的 draft 版本 = buffer.version：同一次草稿的重试得到
+        # 同一个 key（失败可重试、不会重复投递）；新的 write 必然 bump version，
+        # 因此两条内容相同的独立消息不会被误判成重复。
+        source_ref = f"buf:{self.agent_hash}:v{buf.version or 0}"
+        meta = {
+            "channel": channel,
+            "agent_hash": self.agent_hash,
+            "content_len": len(buf.content or ""),
+            "attachment_count": len(buf.attachments or []),
+        }
         try:
             if channel == "group":
                 if not group_id:
                     return "Error: channel=group 时必须提供 group_id"
-                msg_id_out = await _send_to_group(
-                    group_id=group_id,
-                    sender_hash=self.agent_hash,
+                sent_holder = {"msg_id": ""}
+
+                async def _group_sender() -> bool:
+                    sent_holder["msg_id"] = await _send_to_group(
+                        group_id=group_id,
+                        sender_hash=self.agent_hash,
+                        content=buf.content,
+                        attachments=buf.attachments,
+                    )
+                    return bool(sent_holder["msg_id"])
+
+                delivery = await _dispatch_flush(
+                    channel="group",
+                    target_ref=_delivery_target_ref("group", group_id=group_id),
                     content=buf.content,
                     attachments=buf.attachments,
+                    source_ref=source_ref,
+                    sender=_group_sender,
+                    payload_meta={**meta, "group_id": group_id},
                 )
+                if delivery.get("deduplicated"):
+                    _clear_buffer(self.agent_hash)
+                    return (
+                        f"✅ 这条消息此前已投递过（幂等键命中，本次未重复发送）| "
+                        f"群 #{group_id} | delivery={str(delivery.get('delivery_id'))[:8]}"
+                    )
+                if not delivery.get("sent"):
+                    return (
+                        "⚠️ 群消息发送未确认（已记录为可重试的投递失败，buffer 保留）\n"
+                        "可以稍后再次 reply_buffer_flush() 重试"
+                    )
                 _clear_buffer(self.agent_hash)
                 # ✅ flush 成功后触发回链（异步，不阻塞 flush 返回）
                 _trigger_re_dispatch(self.agent_hash, group_id, buf.content)
                 target = f"群 #{group_id}"
-                return f"✅ 消息已发送到 {target}（msg_id={msg_id_out}）"
+                return f"✅ 消息已发送到 {target}（msg_id={sent_holder['msg_id']}）"
 
             # channel ∈ {web, wechat, desktop}：推回原渠道
             # ChatHistory 由 ChatService 在 chat() 末尾写入，无需在此重复保存
-            ok = await _push_direct_response(
+
+            async def _direct_sender() -> bool:
+                return await _push_direct_response(
+                    channel=channel,
+                    agent_hash=self.agent_hash,
+                    content=buf.content,
+                    user_id=user_id,
+                    to_user_id=to_user_id,
+                    msg_id=msg_id,
+                    session_id=session_id,
+                )
+
+            delivery = await _dispatch_flush(
                 channel=channel,
-                agent_hash=self.agent_hash,
+                target_ref=_delivery_target_ref(
+                    channel, to_user_id=to_user_id, user_id=user_id, msg_id=msg_id),
                 content=buf.content,
-                user_id=user_id,
-                to_user_id=to_user_id,
-                msg_id=msg_id,
-                session_id=session_id,
+                attachments=buf.attachments,
+                source_ref=source_ref,
+                sender=_direct_sender,
+                payload_meta={
+                    **meta,
+                    "user_id": user_id,
+                    "session_id": session_id,
+                    "msg_id": msg_id,
+                },
             )
             _clear_buffer(self.agent_hash)
             preview = buf.content[:80] + ("..." if len(buf.content) > 80 else "")
-            if ok:
+            if delivery.get("deduplicated"):
+                return (
+                    f"✅ 这条消息此前已投递过（幂等键命中，本次未重复发送）| {channel} | "
+                    f"delivery={str(delivery.get('delivery_id'))[:8]}\n内容预览：{preview}"
+                )
+            if delivery.get("sent"):
                 target_desc = to or (
                     f"微信用户 {to_user_id[:12]}..." if to_user_id
                     else f"用户 #{user_id}" if user_id
