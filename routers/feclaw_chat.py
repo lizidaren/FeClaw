@@ -27,6 +27,7 @@ from services.web_channel_service import (
     AgentOwnershipError,
     SessionNotFoundError,
     WebChannelService,
+    subscribe_run_events,
 )
 from utils.agent_access import (
     get_agent_scoped_user_id,
@@ -281,6 +282,82 @@ def idempotent_hit_stream(run: Dict[str, Any]):
     return _gen()
 
 
+# ── R5c：单进程 Runner 的路由 seam（flag 缺省关闭 → 下面的旧路径逐字不变）──
+
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+def _runner_enabled() -> bool:
+    from services.run_supervisor import runner_enabled
+
+    return runner_enabled()
+
+
+def _get_run_supervisor():
+    """从**本 app 的** Runtime 取 supervisor（per-app；无则 None）。"""
+    from services.run_supervisor import get_supervisor
+
+    return get_supervisor()
+
+
+def _build_runner_factory(
+    *,
+    user_id: int,
+    agent_hash: str,
+    channel: str,
+    content: str,
+    session_id: Optional[str],
+    image_url: Optional[str],
+    file_path: Optional[str],
+    file_name: Optional[str],
+    message_store_flag: Optional[str],
+    accepted: Dict[str, Any],
+    budget_ledger: Any = None,
+):
+    """构造 run task 的执行入口：**自己开会话**，绝不复用请求作用域 session。
+
+    接受事务已把 run 绑定到 ``session_id``；这里只按同一 ``session_id`` 重新解析
+    会话并驱动既有 ``WebChannelService.chat_stream``（不复制第二个执行循环）。
+    下载/OCR/附件 staging 因此都归属 run，而不是藏在 HTTP 响应生成器里。
+    """
+
+    def _factory():
+        async def _gen():
+            # §A.7：走模块级 ``SessionLocal`` 的当前绑定（real_db / runtime 委托都生效）。
+            from models import database as _database
+
+            db = _database.SessionLocal()
+            try:
+                service = WebChannelService(
+                    db,
+                    user_id=user_id,
+                    agent_hash=agent_hash,
+                    channel=channel,
+                    message_store=message_store_flag,
+                )
+                async for chunk in service.chat_stream(
+                    content,
+                    session_id=session_id,
+                    image_url=image_url,
+                    file_path=file_path,
+                    file_name=file_name,
+                    channel=channel,
+                    accepted=accepted,
+                    budget_ledger=budget_ledger,
+                ):
+                    yield chunk
+            finally:
+                db.close()
+
+        return _gen()
+
+    return _factory
+
+
 def serialize_session(session, agent=None) -> SessionResponse:
     """序列化会话列表项，并携带 Agent 绑定元数据。"""
     messages = _parse_session_messages(session)
@@ -506,6 +583,48 @@ async def chat_stream(
         else request.session_id
     )
 
+    # ── R5c：runner flag 打开且本次已接受出持久 run → 执行权交给 supervisor ──
+    # 只有 accept_chat_request 真正建了 run（client_request_id 路径）才有可 claim
+    # 的 run；旧客户端无 ID 时继续走下面的旧路径（明确无自动重试去重保障）。
+    if accepted_run is not None and _runner_enabled():
+        supervisor = _get_run_supervisor()
+        if supervisor is None:
+            # 已接受但本进程没有执行者：明确失败，不留孤儿 run（§A.10 守卫）。
+            raise HTTPException(
+                status_code=503,
+                detail="本次请求已接受但执行器未就绪；请稍后用同一 client_request_id 重试",
+            )
+        factory = _build_runner_factory(
+            user_id=user_id,
+            agent_hash=target_hash,
+            channel=request.channel,
+            content=request.content,
+            session_id=effective_session_id,
+            image_url=request.image_url,
+            file_path=request.file_path,
+            file_name=request.file_name,
+            message_store_flag=req.headers.get("x-feclaw-message-store"),
+            accepted=accepted_run,
+        )
+        started = supervisor.start(
+            accepted_run["run_id"], factory=factory, expected_version=1,
+        )
+        if not started.started:
+            # 已有执行者（并发/重放）：明确冲突，绝不双跑。
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "该请求的运行已被认领，未重复执行；可凭 client_request_id 查询状态"
+                ),
+            )
+        # SSE 只订阅：断开=退订，不会取消上面的 run task。
+        return StreamingResponse(
+            subscribe_run_events(accepted_run["run_id"]),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
+
+    # 旧路径（runner 关闭 / 无 client_request_id）：逐字不变。
     return StreamingResponse(
         chat_service.chat_stream(
             request.content,

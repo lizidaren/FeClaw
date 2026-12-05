@@ -69,6 +69,34 @@ def compose_history_persisted(
     return bool(user_persisted) and from_done
 
 
+# ── R5c：per-run 事件总线的唯一订阅入口（SSE/WS 只订阅，不驱动执行）──────────
+#
+# 总线实现只有一份：``services.run_supervisor.RunEventBus``（进程内 asyncio
+# pub/sub）。本函数是 Web 渠道侧的公开 seam：
+#   * 只从当前 app 的 RunSupervisor 订阅 ``run_id`` 的事件；
+#   * 客户端断开 = 关闭这个 async generator = 退订；它**没有** cancel run 的路径，
+#     所以断连不会杀掉独立执行 task（执行归属见 RunSupervisor）。
+#   * supervisor 未接线（flag 关闭 / 非 runner 路径）时明确返回不可用，绝不伪装执行。
+def subscribe_run_events(run_id: str):
+    """返回订阅 ``run_id`` 事件的 async iterator（SSE 事件字符串）。"""
+    from services.run_supervisor import get_supervisor, sse_event
+
+    supervisor = get_supervisor()
+    if supervisor is None:
+        async def _unavailable():
+            yield sse_event("done", {
+                "run_id": run_id,
+                "outcome": "unknown",
+                "error_code": "runner_unavailable",
+                "history_persisted": None,
+                "usage": {},
+                "missing": True,
+            })
+
+        return _unavailable()
+    return supervisor.subscribe(run_id)
+
+
 class AgentNotSpecifiedError(ValueError):
     """请求没有显式指定 Agent。"""
 
@@ -218,6 +246,7 @@ class WebChannelService:
         file_name: Optional[str] = None,
         channel: Optional[str] = None,
         accepted: Optional[Dict[str, Any]] = None,
+        budget_ledger: Any = None,
     ) -> AsyncGenerator[str, None]:
         """
         流式聊天 - 调用统一的 ChatService
@@ -604,6 +633,13 @@ class WebChannelService:
             message_store=_ms_enabled,
             message_store_session=(self.db if _ms_active else None),
         )
+
+        # R5c / R6 接线：Runner 注入的 RunBudgetLedger 由 supervisor 持有并在结束时
+        # 先 close 再 finish_run；ChatService 复用**同一本账**（不重复分配预算），
+        # 这样模型/工具/child/后台任务的花费都归到本次 run。
+        if budget_ledger is not None:
+            chat_service._run_budget_ledger = budget_ledger
+            chat_service.run_id = (accepted or {}).get("run_id")
 
         # 从 ConversationSession 加载“本轮之前”的历史消息并注入 ChatContext。
         if session_messages:

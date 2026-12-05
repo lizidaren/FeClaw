@@ -315,6 +315,15 @@ class Settings(BaseSettings):
     RUN_BUDGET_SUBAGENT_MAX_TOOL_CALLS: int = 8
     RUN_BUDGET_SUBAGENT_MAX_OUTPUT_TOKENS: int = 4096
 
+    # ─── 单进程 Runner（R5c）────────────────────────────────────────────
+    # 开启后：classic Web 的 accept 成功请求由 RunSupervisor claim，并在**独立
+    # asyncio task** 里执行；SSE/WS 只订阅事件（客户端断开只退订，不取消 run）。
+    # **缺省关闭 = 生产行为逐字不变**；与 client_request_id 同时开放才是幂等前提
+    # （方案 §A.10 硬约束）。
+    FECLAW_RUNNER: bool = False
+    # claim 的 lease 秒数（单 claim + 终态 fencing 的租约窗口）。
+    FECLAW_RUNNER_LEASE_SECONDS: float = 60.0
+
     # 日志配置
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"

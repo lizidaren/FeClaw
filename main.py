@@ -409,9 +409,39 @@ async def lifespan(app: FastAPI):
     runtime.tasks.spawn(periodic_share_ref_cleanup())
     runtime.tasks.spawn(periodic_tool_log_cleanup())
 
+    # R5c：单进程 Runner（缺省关闭）。开启后，accept 出的持久 run 由**本 app 的**
+    # RunSupervisor claim，并在独立 asyncio task 里执行；SSE/WS 只订阅事件
+    # （客户端断开只退订，不取消 run）。supervisor 挂在 runtime.config 里（per-app，
+    # 不新增 Runtime 字段、不改 ContextVar/委托/中间件）。
+    try:
+        from services.run_supervisor import attach_supervisor, runner_enabled
+
+        if runner_enabled():
+            supervisor = attach_supervisor(runtime)
+            logger.info(
+                "[Runner] 单进程 RunSupervisor 已启用 owner=%s",
+                supervisor.owner_id,
+            )
+        else:
+            logger.info(
+                "[Runner] FECLAW_RUNNER 未启用；执行仍走旧 SSE 生成器路径"
+            )
+    except Exception as _runner_exc:  # flag 开启但初始化失败时明确记录（请求将 503）
+        logger.error("[Runner] supervisor 初始化失败: %s", _runner_exc)
+
     try:
         yield
     finally:
+        # R5c：先取消/结清本 app 的 run task（未确认完成一律 unknown），
+        # 再关闭其余后台任务；顺序保证 run task 不会在 supervisor 之外被先杀掉。
+        try:
+            from services.run_supervisor import shutdown_supervisor
+
+            if await shutdown_supervisor(runtime):
+                logger.info("[Runner] run supervisor shut down")
+        except Exception as _runner_exc:
+            logger.error("[Runner] shutdown 失败: %s", _runner_exc)
+
         # B2：cancel + await 本 app 监管的全部后台任务（两个 cleanup 协程），
         # 替代上面两个裸任务的手工取消；关闭一个 app 不影响另一个 app 的任务。
         await runtime.tasks.shutdown()
