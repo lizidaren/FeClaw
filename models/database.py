@@ -160,13 +160,40 @@ def _resolve_db():
     return db if db is not None else _default_db
 
 
-def SessionLocal():
+def SessionLocal(*_args, **_kwargs):
     """**稳定的薄委托 callable**：调用时解析当前 app 的 ``session_factory()``。
 
     模块级绑定的 ``SessionLocal``、函数内 import、迟到模块、``models.SessionLocal``
     惰性再导出，拿到的都是这个函数对象；只有真正调用时才读 ContextVar，因此不会
     回连真实 MySQL。返回的是新 Session（与旧 ``sessionmaker()`` 行为一致）。
+
+    形状兼容（B2 第二类回归修复）：这里刻意保留为**普通函数**，以满足 B2 契约
+    ``tests/test_runtime_injection.py`` 的 ``isinstance(SessionLocal, FunctionType)``
+    断言；同时用 ``*_args, **_kwargs`` 容忍「作为类属性、经实例访问」时 descriptor
+    绑定注入的那个多余 ``self`` 位置参数。pre-B2 的 ``SessionLocal`` 是
+    ``sessionmaker`` **实例**（不是 function descriptor），既有的 unittest 经典写法
+    ``cls.SessionLocal = SessionLocal; self.SessionLocal()`` 不会绑定；B2 把它换成
+    0 参数 def 函数后，``self.SessionLocal()`` 变成 bound method 传入 self，抛
+    ``TypeError: SessionLocal() takes 0 positional arguments but 1 was given``
+    （完整默认层里 ``test_static_site.py`` 6 例失败，与 get_db 两库分裂无关）。
+
+    **fail-loud 闸**：只容忍 0 个位置参数（生产 ``SessionLocal()`` / ``get_db()`` /
+    ``real_db`` patch 后调用）或 1 个位置参数（即 unittest 把 SessionLocal 存成类
+    属性后 descriptor 注入的那一个 self）。``**_kwargs`` 非空或位置参数 >1 一律抛
+    ``TypeError``，绝不静默吞参数 —— 否则 ``SessionLocal(bind=...)`` /
+    ``SessionLocal(a, b)`` 会连错库还不吭声。静态全仓 AST 扫描已确认：223 个
+    ``SessionLocal(...)`` 调用点全部 0 显式参数，此闸不会打到任何真实调用。
+
+    委托语义不变：合法形状下忽略入参，调用时解析 runtime 返回新 Session。
     """
+    # 只容忍 unittest descriptor 注入的那一个 self；其余形状响亮报错。
+    if _kwargs or len(_args) > 1:
+        raise TypeError(
+            "SessionLocal() tolerates only the single positional 'self' injected "
+            "when stored as a unittest.TestCase class attribute (or no args); "
+            f"got {len(_args)} positional / {len(_kwargs)} keyword arguments. "
+            "No caller may pass bind= or extra args (would silently hit the wrong DB)."
+        )
     return _resolve_db().session_factory()
 
 
@@ -175,8 +202,28 @@ _SESSIONLOCAL_DELEGATE = SessionLocal
 
 
 def get_db():
-    """请求会话依赖：委托当前 app 的 ``Database.get_db()``（yield + close）。"""
-    yield from _resolve_db().get_db()
+    """请求会话依赖：走**模块级 ``SessionLocal`` 名字的当前绑定**（yield + close）。
+
+    B2 回归修复：B2 初版这里写的是 ``yield from _resolve_db().get_db()``，它直接取
+    ``Runtime.db.session_factory``，**绕过** ``tests/conftest.py::real_db`` 对模块级
+    ``SessionLocal`` 的 ``patch.object`` 扫描 —— fixture 把用户写进 in-memory SQLite，
+    而 ``Depends(get_db)`` 的请求落到 app runtime 的（文件）库，两库分裂，登录查不到
+    用户（全量 54 个 AssertionError）。改为按名字解析模块级当前绑定后：
+
+    * ``real_db`` patch 了 ``models.database.SessionLocal`` → 测试工厂 → in-memory，
+      与 fixture 同库；
+    * 未 patch、有显式 runtime → ``SessionLocal()`` 薄委托仍解析 ``runtime.db``
+      （B2 的隔离测试 / 路由指纹不退化）；
+    * 未 patch、无 runtime → 薄委托回落 ``_default_db``（生产/CLI 等价）。
+
+    语义与 ``Database.get_db()`` 一致（yield + finally close），仅会话来源改为模块级
+    当前绑定；``init_db()`` 的兼容分支（``_SESSIONLOCAL_DELEGATE`` 检测）保持不变。
+    """
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
 def init_db() -> None:
