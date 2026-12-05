@@ -1272,12 +1272,13 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
             
             container.innerHTML = sessions.map(session => {
-                const preview = session.last_message || session.topic || '新对话';
+                // S6（§3.16）：渠道前缀不是正文，标题/预览都只渲染服务端拆好的 topic_display
+                const preview = session.last_message || session.topic_display || '新对话';
                 const isActive = session.session_id === currentSessionId;
                 return `<div class="session-item ${isActive ? 'active' : ''}" data-session-id="${session.session_id}" onclick="loadSessionAndClose('${session.session_id}')">
                     <div class="session-avatar">💬</div>
                     <div class="session-info">
-                        <div class="session-title">${escapeHtml(session.topic || '对话')}</div>
+                        <div class="session-title">${escapeHtml(session.topic_display || '对话')}</div>
                         <div class="session-preview">${escapeHtml(preview.slice(0, 50))}</div>
                         <div class="session-time">${formatDate(session.updated_at)}</div>
                     </div>
@@ -1296,8 +1297,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 const session = await response.json();
                 currentSessionId = session.session_id;
                 
-                // 更新标题
-                document.getElementById('chatTitle').textContent = session.topic || '对话';
+                // 更新标题（S6：只渲染服务端派生的 topic_display，不再出现 `[web]`）
+                document.getElementById('chatTitle').textContent = session.topic_display || '对话';
                 
                 // 解析消息（后端存的是 JSON 字符串）
                 let messages = session.messages;

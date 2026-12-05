@@ -77,6 +77,9 @@ class SessionResponse(BaseModel):
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     topic: Optional[str] = None
+    # S6（§3.16 / §5.2）：渠道与正文由服务端拆好，前端不再把 `[web]/[mobile]` 当前正文。
+    channel: Optional[str] = None
+    topic_display: Optional[str] = None
     last_message: Optional[str] = None
     agent_id: Optional[str] = None
     agent_name: Optional[str] = None
@@ -118,6 +121,9 @@ class SessionDetailResponse(BaseModel):
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     topic: Optional[str] = None
+    # S6（§3.16 / §5.2）：同列表项，渠道与正文由服务端派生。
+    channel: Optional[str] = None
+    topic_display: Optional[str] = None
     agent_id: Optional[str] = None
     agent_name: Optional[str] = None
     type: str = "private"
@@ -590,6 +596,27 @@ def _runner_reconnect_response(
     )
 
 
+# S6（§3.16 / §5.2）：classic 会话把渠道标记写成 `topic` 前缀（`[web]` / `[mobile]`）。
+# 前缀**不是**话题正文：展示值必须由服务端拆分，前端不再自己截/猜。
+# 注意：只读 `topic`，不碰 `session.channel` 列（IM 专用），也不改 R5b 的
+# accept / 幂等 / web_channel_service 的 `f"[{channel}]"` 写入契约。
+_TOPIC_CHANNEL_PREFIX = re.compile(r"^\s*\[(web|mobile)\]\s*", re.IGNORECASE)
+
+
+def split_topic_channel(topic: Optional[str]):
+    """``topic`` → ``(channel, topic_display)``。
+
+    - 有前缀：``channel`` 为 ``web`` / ``mobile``，``topic_display`` 为去掉前缀
+      并 trim 后的正文；
+    - 无前缀：``channel`` 为 ``None``，``topic_display`` 为原文（原样，不截断）。
+    """
+    raw = topic or ""
+    match = _TOPIC_CHANNEL_PREFIX.match(raw)
+    if match:
+        return match.group(1).lower(), raw[match.end():].strip()
+    return None, raw
+
+
 def serialize_session(session, agent=None) -> SessionResponse:
     """序列化会话列表项，并携带 Agent 绑定元数据。"""
     messages = _parse_session_messages(session)
@@ -598,12 +625,15 @@ def serialize_session(session, agent=None) -> SessionResponse:
         last = messages[-1] if isinstance(messages[-1], dict) else {}
         last_message = _message_content_as_text(last.get("content"))[:50]
     agent_hash = session.agent_hash
+    channel, topic_display = split_topic_channel(session.topic)
     return SessionResponse(
         session_id=session.session_id,
         message_count=session.message_count or 0,
         created_at=session.created_at,
         updated_at=session.updated_at,
         topic=session.topic or "[web]",
+        channel=channel,
+        topic_display=topic_display,
         last_message=last_message,
         agent_id=agent_hash,
         agent_name=(agent.name if agent else None),
@@ -618,12 +648,15 @@ def serialize_session_detail(session, agent=None) -> SessionDetailResponse:
     """序列化会话详情，保留附件和工具调用字段。"""
     messages = _parse_session_messages(session)
     agent_hash = session.agent_hash
+    channel, topic_display = split_topic_channel(session.topic)
     return SessionDetailResponse(
         session_id=session.session_id,
         message_count=session.message_count or 0,
         created_at=session.created_at,
         updated_at=session.updated_at,
         topic=session.topic or "[web]",
+        channel=channel,
+        topic_display=topic_display,
         agent_id=agent_hash,
         agent_name=(agent.name if agent else None),
         type="private",
