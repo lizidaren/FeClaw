@@ -14,6 +14,11 @@
     # 只看版本表
     python scripts/migrate_learning_runtime.py --status
 
+R4 expand-only 执行账本（agent_runs / tool_invocations）与 ConversationSession
+可空列同样由 --plan（只读预览）/ --apply（仅加目标结构）驱动，独立于
+SCHEMA_STEPS；--plan 不写库、--apply 只 CREATE 缺失表 / ADD 可空列，不 DROP、
+不改旧结构、不回填数据。
+
 退出码：0 = 没有 pending/blocked；2 = 仍有 blocked（重复数据需人工批准去重）
 或执行后仍有 pending；1 = 运行错误（连不上库等）。
 
@@ -138,22 +143,30 @@ def main(argv=None) -> int:
             return 1
 
     plan_rows = sv.plan(engine, selected)
+    # R4 expand-only 执行账本 / ConversationSession 可空列：--plan 只读预览、--apply 仅加
+    # 目标结构。独立于 SCHEMA_STEPS（既有步骤语义、版本、「current_version: 1」逐字不变）。
+    r4_rows = sv.r4_expand_plan(engine)
+    combined = list(plan_rows) + list(r4_rows)
     if not args.apply:
         if args.json:
-            print(json.dumps(plan_rows, ensure_ascii=False, default=str, indent=2))
+            print(json.dumps(combined, ensure_ascii=False, default=str, indent=2))
         else:
             _print_plan(plan_rows)
-            counts = sv.summarize(plan_rows)
+            print("\n# R4 execution-ledger expand (read-only):")
+            _print_plan(r4_rows)
+            counts = sv.summarize(combined)
             print(f"\nsummary: {counts}")
-        pending = [r for r in plan_rows if r["state"] in ("pending", "blocked")]
+        pending = [r for r in combined if r["state"] in ("pending", "blocked")]
         return 2 if any(r["state"] == "blocked" for r in pending) else 0
 
     result = sv.apply(engine, selected, only=only or None)
+    r4_result = sv.apply_r4_expand(engine)
     after = sv.plan(engine, selected)
-    counts = sv.summarize(after)
+    r4_after = sv.r4_expand_plan(engine)
+    counts = sv.summarize(list(after) + list(r4_after))
 
     if args.json:
-        print(json.dumps({"applied": result, "state": counts,
+        print(json.dumps({"applied": result, "r4_expand": r4_result, "state": counts,
                           "current_version": sv.current_version(engine)},
                          ensure_ascii=False, default=str, indent=2))
     else:
@@ -166,6 +179,8 @@ def main(argv=None) -> int:
             print(f"unsupported on {engine.dialect.name}: {result['unsupported']}")
         if result["missing_table"]:
             print(f"missing table (先跑 init_db): {result['missing_table']}")
+        print(f"r4 expand: tables_created={r4_result['tables_created'] or '-'} "
+              f"columns_added={r4_result['columns_added'] or '-'}")
         print(f"current_version: {sv.current_version(engine)}")
         print(f"summary: {counts}")
 

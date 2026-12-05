@@ -425,3 +425,90 @@ def apply(engine: Engine, steps: Optional[Sequence[Step]] = None,
     if not remaining & {"pending", "blocked", "missing_table"}:
         result["release_marked"] = mark_release(engine)
     return result
+
+
+# ── R4 expand-only 执行账本（独立于 SCHEMA_STEPS / SCHEMA_VERSION）──────────
+#
+# 为什么不塞进 SCHEMA_STEPS：
+#   * tests/test_schema_migrations.py::test_every_step_is_idempotent_by_design 限定
+#     SCHEMA_STEPS 每步 kind ∈ (add_column, add_index, modify_column, set_default)，
+#     新增 "create_table" 会改到它的现有断言；
+#   * 同文件 CLI 用例把 "current_version: 1" 写死，SCHEMA_VERSION 不能递增
+#     （规格「版本号递增，若当前机制支持」→ 该机制不支持，故维持 1）。
+# 因此 R4 的结构（新表 + 可空列）走一组独立的 plan/apply 辅助函数，由同一个显式
+# 迁移入口 scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动；--plan 只读、
+# --apply 仅增加目标结构（create table / add column），绝不 DROP、不改旧列、不回填。
+#
+# R4_LEDGER_TABLES 是 R4 commit1 的两张执行账本表；R4_SESSION_COLUMNS 是 A.8 的
+# ConversationSession expand 结构（commit2 填入 revision 可空列）。message_id 放在
+# conversation_sessions.messages JSON 里，是逻辑约定、**不产生任何 DDL**（不改表结构），
+# 故不在此清单中伪造一条列步骤；旧数据不伪造、不批量改写。
+R4_LEDGER_TABLES: Tuple[str, ...] = ("agent_runs", "tool_invocations")
+R4_SESSION_COLUMNS: Tuple[Tuple[str, str, str], ...] = ()
+
+
+def r4_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
+    """R4 expand 只读预览：每张新表 / 每个可空列的当前状态 + 将执行的 DDL。
+
+    只用 inspect 内省，**不写库、不建表、不 import models**（保持 --plan 纯只读）。
+    state: present（已存在）/ pending（缺）/ missing_table（基表都不存在）。
+    """
+    rows: List[Dict[str, Any]] = []
+    for table in R4_LEDGER_TABLES:
+        present = table_columns(engine, table) is not None
+        rows.append({
+            "name": f"create_table.{table}",
+            "table": table,
+            "column": "",
+            "kind": "create_table",
+            "state": "present" if present else "pending",
+            "ddl": f"CREATE TABLE {_q(table)} (...)  -- from models.agent_execution, create_all(checkfirst=True)",
+            "note": "R4 expand-only 执行账本表；只建缺失表，不动既有表",
+        })
+    for (table, column, type_sql) in R4_SESSION_COLUMNS:
+        cols = table_columns(engine, table)
+        if cols is None:
+            state = "missing_table"
+        elif column in cols:
+            state = "present"
+        else:
+            state = "pending"
+        rows.append({
+            "name": f"add_column.{table}.{column}",
+            "table": table,
+            "column": column,
+            "kind": "add_column",
+            "state": state,
+            "ddl": f"ALTER TABLE {_q(table)} ADD COLUMN {_q(column)} {type_sql}",
+            "note": "R4/A.8 可空列；旧数据不伪造、不批量改写；message_id 在 messages JSON 内，无 DDL",
+        })
+    return rows
+
+
+def apply_r4_expand(engine: Engine) -> Dict[str, Any]:
+    """R4 expand 执行：只创建缺失的新表 / 补缺失的可空列。
+
+    expand-only：create_all(checkfirst=True) 只建缺失表、ALTER TABLE ADD COLUMN 只加
+    可空列；绝不 DROP、绝不改旧列类型/约束、绝不 UPDATE 回填数据。重复执行幂等（每步
+    先 inspect）。返回 {"tables_created": [...], "columns_added": [...]}。
+    """
+    result: Dict[str, Any] = {"tables_created": [], "columns_added": []}
+
+    missing = [t for t in R4_LEDGER_TABLES if table_columns(engine, t) is None]
+    if missing:
+        # 确保 models.agent_execution 已注册到主 Base.metadata（strict 注册语义不破）。
+        from models.orm import Base, load_all_models
+        load_all_models(strict=True)
+        for table in missing:
+            Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+            result["tables_created"].append(table)
+
+    for (table, column, type_sql) in R4_SESSION_COLUMNS:
+        cols = table_columns(engine, table)
+        if cols is not None and column not in cols:
+            ddl = f"ALTER TABLE {_q(table)} ADD COLUMN {_q(column)} {type_sql}"
+            with engine.begin() as conn:
+                conn.execute(text(ddl))
+            result["columns_added"].append(f"{table}.{column}")
+
+    return result

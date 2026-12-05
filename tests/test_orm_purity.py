@@ -23,15 +23,17 @@ import pytest
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # 12f36c5 主 Base 在 load_all_models() 后的表集合（38 张），冻结为契约。
+# R4 expand-only 账本新增 2 张（agent_runs / tool_invocations）→ 40 张；此处只更新
+# 冻结基线数据，断言语句（set(...) == _BASELINE_TABLES）逐字不变。
 _BASELINE_TABLES = frozenset({
-    "agent_buffers", "agent_config", "agent_profiles", "agent_templates",
+    "agent_buffers", "agent_config", "agent_profiles", "agent_runs", "agent_templates",
     "agent_usage_log", "app_data", "chat_history", "conversation_sessions",
     "fe_publishes", "file_permissions", "group_members", "group_messages",
     "group_moments", "groups", "llm_stats", "organizations", "sandbox_tokens",
     "scheduled_tasks", "schema_version", "share_mappings", "share_references",
     "static_site_usage", "static_site_visit_logs", "static_sites",
     "system_config", "uploaded_files", "user_links", "user_points",
-    "user_workspace", "users", "vocabulary_words", "wechat_binding",
+    "tool_invocations", "user_workspace", "users", "vocabulary_words", "wechat_binding",
     "wechat_messages", "zentrim_blocks", "zentrim_entries", "zentrim_references",
     "zentrim_timeline_entries", "zentrim_timelines",
 })

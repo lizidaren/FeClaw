@@ -523,6 +523,13 @@ SIDE_EFFECT_MODULES = ("kaoxiang_models",)
 # 会顺带 import 一遍，这里保留为 best-effort 兼容（不改变 Base.metadata）。
 PURE_DATACLASS_MODULES = ("chat", "chat_input")
 
+# R4：持久执行账本（models.agent_execution）的独立**严格**注册元组。
+# 刻意不塞进 REQUIRED_MODEL_MODULES —— 那是 tests/test_orm_purity.py 冻结的「6 个
+# 必需模块」契约，扩写会改到它的现有断言。这里单独声明，并以同样的 strict 语义
+# 追加进 load_all_modules 的注册循环：load_all_models(strict=True) 能注册新模块，
+# B1 的 strict 语义（必需模块 import 失败即抛）不破；24 个 ORM 类定义一字不改。
+EXECUTION_LEDGER_MODULES = ("agent_execution",)
+
 
 def load_all_modules(strict: bool = True) -> None:
     """把所有 model 模块 import 一遍，确保 ``Base.metadata`` 里的 FK 目标表齐全。
@@ -530,15 +537,16 @@ def load_all_modules(strict: bool = True) -> None:
     ``create_all`` 只认识已经注册到 Base 的表；收敛旧 ``database.py`` 里手工逐个
     import 的职责，供 ``init_db()``、迁移脚本与测试复用。
 
-    * ``strict=True``（默认）：``REQUIRED_MODEL_MODULES`` 任一 import 失败**立即抛异常**，
-      不再像旧实现那样 ``except Exception: logger.debug`` 静默吞掉；避免缺表问题
-      到 ``create_all`` 才以 ``NoReferencedTableError`` 暴露，或迟到模块静默回连默认库。
+    * ``strict=True``（默认）：``REQUIRED_MODEL_MODULES`` / ``EXECUTION_LEDGER_MODULES``
+      任一 import 失败**立即抛异常**，不再像旧实现那样 ``except Exception: logger.debug``
+      静默吞掉；避免缺表问题到 ``create_all`` 才以 ``NoReferencedTableError`` 暴露，
+      或迟到模块静默回连默认库。
     * ``strict=False``：兼容入口，复刻旧「可选模型缺失不阻塞启动」语义。仅作过渡，
       新代码与所有默认路径一律使用 ``strict=True``。
     """
     import importlib
 
-    for name in REQUIRED_MODEL_MODULES:
+    for name in REQUIRED_MODEL_MODULES + EXECUTION_LEDGER_MODULES:
         try:
             importlib.import_module(f"models.{name}")
         except Exception as exc:
