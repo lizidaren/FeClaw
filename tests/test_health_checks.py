@@ -476,6 +476,11 @@ def _build_sqlite_db(tmpdir, schema_version=None, drop_tables=(), drop_columns=(
                  "models.fehub", "models.zentrim", "models.organization"):
         _load(name)
 
+    # R5b：单独跑本文件时也要建出**全部**模型表（含 R4 的 agent_runs /
+    # tool_invocations）；否则 /ready 的账本表检查会以「表不存在」误红。
+    # 只补 helper 的模型注册，不改任何断言。
+    models_db.load_all_models(strict=True)
+
     engine = create_engine(f"sqlite:///{tmpdir}/feclaw.db")
     models_db.Base.metadata.create_all(bind=engine)
     for table in drop_tables:

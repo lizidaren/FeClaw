@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 import warnings
 from dataclasses import dataclass
 from typing import AsyncGenerator, Optional, List, Dict, Any, Callable, Awaitable
@@ -37,6 +38,13 @@ from services.message_compactor import estimate_tokens
 from services.workspace_service import get_agent_workspace_root
 from services.active_tracker import track_start, track_end
 from models.database import SessionLocal, AgentProfile, ChatHistory
+from services.message_store import (
+    MessageRecord,
+    MessageStore,
+    MessageStoreConflictExhausted,
+    RevisionConflict,
+    message_store_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +149,49 @@ def _has_meaningful_content(text: str) -> bool:
     return len(content_lines) > 0
 
 
+def _aggregate_tool_calls(structured_events: Optional[List[Dict[str, Any]]]):
+    """把结构化事件聚合成权威消息里的 ``tool_calls``（R5b 新路径用）。
+
+    形状必须与 classic Web 旧路径（``web_channel_service`` 依据 SSE 事件构造的
+    ``tool_calls``）逐字段一致：``{id, name, args, status, result}``，id 用 R3b 已
+    贯通的来源 logical call id，不再另造 UUID。工具结果按 id 精确回填；旧流无 id 时
+    退回「最近一个未完成的同类调用」，与旧路径的匹配规则相同。
+    """
+    if not structured_events:
+        return None
+    calls: List[Dict[str, Any]] = []
+    for ev in structured_events:
+        role = ev.get("role")
+        call_id = ev.get("tool_call_id") or ""
+        if role == "assistant" and (ev.get("tool_name") or call_id):
+            calls.append({
+                "id": call_id or f"legacy-{len(calls)}",
+                "name": ev.get("tool_name") or "",
+                "args": ev.get("tool_args"),
+                "status": "pending",
+            })
+        elif role == "tool" and (call_id or ev.get("tool_name")):
+            matched = next((c for c in calls if call_id and c["id"] == call_id), None)
+            if matched is None:
+                matched = next(
+                    (c for c in reversed(calls)
+                     if c["status"] == "pending"
+                     and (not ev.get("tool_name") or c["name"] == ev.get("tool_name"))),
+                    None,
+                )
+            if matched is None:
+                matched = {
+                    "id": call_id or f"legacy-{len(calls)}",
+                    "name": ev.get("tool_name") or "",
+                    "args": None,
+                    "status": "pending",
+                }
+                calls.append(matched)
+            matched["result"] = ev.get("content") or ""
+            matched["status"] = "done"
+    return calls or None
+
+
 class NoReplyError(Exception):
     """群聊模式专用：Agent 决定本轮不回复（NO_REPLY）
 
@@ -163,6 +214,9 @@ class ChatService:
         session_reset_at: Optional[datetime] = None,
         pre_process_hook: Optional[Callable[[str, Dict, str], Awaitable[Optional[str]]]] = None,
         group_id: Optional[str] = None,
+        message_store: Any = None,
+        message_store_session: Any = None,
+        message_store_session_factory: Optional[Callable[[], Any]] = None,
     ):
         """
         初始化聊天服务
@@ -175,6 +229,11 @@ class ChatService:
             pre_process_hook: 前置钩子 async (channel, meta, text) -> str|None
                               None=继续, ""=静默终止, "文本"=回复并跳过LLM
             group_id: 群组 ID（V2 群聊模式；设置后从 GroupMessage 拉上下文，回复双写）
+            message_store: R5b 按请求/channel flag。None=读环境默认（缺省关闭，
+                          生产行为不变）；True/False=本次请求显式二选一。
+            message_store_session: **请求 session**（由 web 传入）。R5b 新路径在同一
+                          事务内写权威 + 投影，不再自建 ``get_session()``。
+            message_store_session_factory: 没有请求 session 时的工厂（Runner/内部调用）。
         """
         self.agent_hash = agent_hash
         self.channel = channel
@@ -184,6 +243,26 @@ class ChatService:
         self.group_id = group_id
         self._agent_status = None
         self._user_id = None
+
+        # R5b：单写入边界（flag 二选一；缺省关闭 → 生产默认走旧路径，逐字不变）。
+        # 只有在「enabled 且确实拿到请求 session/工厂」时才启用新路径，避免出现
+        # 「打开了 flag 却没注入 session」时静默退回旧的跨 session 双写。
+        self._message_store_enabled = message_store_enabled(
+            channel=channel, request_flag=message_store,
+        )
+        self._message_store_session = message_store_session
+        self._message_store_session_factory = message_store_session_factory
+        self._message_store_active = bool(
+            self._message_store_enabled
+            and (message_store_session is not None
+                 or message_store_session_factory is not None)
+        )
+        self._message_store = MessageStore() if self._message_store_active else None
+        if self._message_store_enabled and not self._message_store_active:
+            logger.warning(
+                "[ChatService] message_store 已开启但未注入 session/factory；"
+                "本实例保持旧持久化路径（绝不双写）"
+            )
 
         # 内部组件（group_id 注入到 tools 以支持 /mnt/group/ 路径解析）
         if group_id:
@@ -1476,6 +1555,14 @@ class ChatService:
                 error_message=None if _group_ok else "群聊模式双写失败",
             )
 
+        # R5b：classic Web 新路径 —— 同一请求 session 内、经唯一 MessageStore 边界写
+        # assistant 批的「权威聚合一条 + 逐事件必要投影」，不再自建 get_session()。
+        # 群聊已在上面返回（R5 范围明确排除群），故此处只会是单聊。
+        if getattr(self, "_message_store_active", False):
+            return self._save_conversation_message_store(
+                user_input, response, structured_events, meta,
+            )
+
         # 单聊模式：保存到数据库（ChatHistory 表）
         try:
             with get_session() as db:
@@ -1535,6 +1622,95 @@ class ChatService:
                 error_code="history_write_failed",
                 error_message=str(e),
             )
+
+    def _save_conversation_message_store(
+        self,
+        user_input: str,
+        response: str,
+        structured_events: Optional[List[Dict[str, Any]]],
+        meta: Optional[Dict],
+    ) -> PersistenceOutcome:
+        """R5b：assistant 批经唯一 MessageStore 边界落库（请求 session、单一事务）。
+
+        * **权威**（``ConversationSession.messages``）：仍是**聚合一条** assistant 消息
+          （content=本轮完整回复，tool_calls 由结构化事件聚合），形状与旧路径一致。
+        * **必要投影**（``ChatHistory``）：逐结构化事件一行（assistant 文本 / 工具调用 /
+          工具结果），字段语义与旧 ``_save_conversation`` 完全一致；用户行由 web 在
+          流开始前写，**这里不再写第二行**（否则就是双写）。
+        * 失败不伪装成功：CAS 耗尽→``revision_conflict``；投影/提交失败→
+          ``history_write_failed``，两者都 ``history_persisted=False`` 且整笔回滚。
+        """
+        assistant_message_id = str(uuid.uuid4())
+        authority = [
+            MessageRecord(
+                role="assistant",
+                content=response or "",
+                tool_calls=_aggregate_tool_calls(structured_events),
+                message_id=assistant_message_id,   # 稳定 id，冲突重试复用同一 ID
+            )
+        ]
+        projections = [
+            MessageRecord(
+                role=ev.get("role", "assistant"),
+                content=ev.get("content", "") or "",
+                tool_call_id=ev.get("tool_call_id") or None,
+                tool_name=ev.get("tool_name") or None,
+                tool_args=ev.get("tool_args") or None,
+                meta=meta,
+            )
+            for ev in (structured_events or [])
+        ]
+        if not projections:
+            # 兼容旧调用：无结构化事件时，投影为「单条 assistant 行」（含工具标记文本）。
+            # 附件在旧路径挂在 user 行上（由 web 写），assistant 行不带附件 —— 保持一致。
+            projections = [
+                MessageRecord(
+                    role="assistant",
+                    content=response or "",
+                    meta=meta,
+                )
+            ]
+
+        try:
+            result = self._message_store.append_with_retry(
+                self._message_store_session_factory,
+                session=self._message_store_session,
+                session_id=self.session_id,
+                authority=authority,
+                projections=projections,
+                # 投影渠道用本渠道（classic 会话 channel 列为空，渠道在 topic 前缀）。
+                channel=self.channel,
+                max_attempts=int(getattr(self, "_message_store_max_attempts", 5)),
+            )
+        except (RevisionConflict, MessageStoreConflictExhausted) as exc:
+            # 409 领域信号：不静默覆盖，也不宣称已保存。
+            logger.warning(f"[ChatService] 会话追加 revision 冲突（未保存）: {type(exc).__name__}")
+            return PersistenceOutcome(
+                history_persisted=False,
+                error_code="revision_conflict",
+                error_message=type(exc).__name__,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 不吞成成功（含 MessageStoreError）
+            logger.warning(
+                f"[ChatService] MessageStore 写入失败（history_persisted=false）: "
+                f"{type(exc).__name__}"
+            )
+            return PersistenceOutcome(
+                history_persisted=False,
+                error_code="history_write_failed",
+                error_message=type(exc).__name__,   # 只回类名，不回显异常文本 / 凭证
+            )
+
+        logger.debug(
+            f"[ChatService] MessageStore saved: user_id={self.user_id}, "
+            f"agent_hash={self.agent_hash}, projections={len(projections)}, "
+            f"attempts={result.attempts}"
+        )
+        return PersistenceOutcome(
+            history_persisted=bool(result.history_persisted),
+            error_code=result.error_code,
+            error_message=result.error_message,
+        )
 
     def _save_conversation_group_mode(
         self,

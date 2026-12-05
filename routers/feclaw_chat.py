@@ -247,6 +247,9 @@ async def chat_stream(
         db,
         user_id=user_id,
         channel=request.channel,
+        # R5b：按请求 flag（缺省读环境默认；两边都缺省时保持旧路径，行为不变）。
+        # 只是可选请求头，不改请求体/路由/鉴权，也不改变缺省语义。
+        message_store=req.headers.get("x-feclaw-message-store"),
     )
     try:
         target_agent = await chat_service.resolve_agent(

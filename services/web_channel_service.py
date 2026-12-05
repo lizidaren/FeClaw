@@ -26,6 +26,12 @@ from services.chat_service import ChatService
 from models.chat_input import ChatInput, Attachment
 from services.storage_service import StorageService
 from services.vfs_image_dedup import VFSImageDeduplicationService
+from services.message_store import (
+    MessageRecord,
+    MessageStore,
+    MessageStoreConflictExhausted,
+    message_store_enabled,
+)
 from utils.url_validation import validate_public_http_url
 
 # 渠道定义
@@ -40,6 +46,27 @@ CHANNEL_MOBILE = "mobile"
 _FAILED_OUTCOMES = {"failed", "partial", "cancelled", "unknown"}
 
 logger = logging.getLogger(__name__)
+
+
+def compose_history_persisted(
+    *,
+    known_failure: Optional[Dict[str, Any]],
+    done_meta: Optional[Dict[str, Any]],
+    user_persisted: Optional[bool],
+) -> bool:
+    """合成终止 DONE 的 ``history_persisted``（跨事件边界覆盖 ChatService 的 DONE）。
+
+    * 已知失败（failed/partial/cancelled/unknown）一律 False —— 不得宣称已保存。
+    * 旧路径（``user_persisted is None``）沿用 R3b 语义：只信 DONE 的 metadata。
+    * 新路径（MessageStore）：本请求的**权威消息 + 必要投影**要全部达契约才 True，
+      即「用户消息批」与「assistant 批」都 ``history_persisted=True``。
+    """
+    if known_failure is not None:
+        return False
+    from_done = bool((done_meta or {}).get("history_persisted", False))
+    if user_persisted is None:
+        return from_done
+    return bool(user_persisted) and from_done
 
 
 class AgentNotSpecifiedError(ValueError):
@@ -129,12 +156,21 @@ class WebChannelService:
         user_id: int,
         agent_hash: Optional[str] = None,
         channel: str = CHANNEL_WEB,
+        message_store: Any = None,
     ):
         self.db = db
         self.user_id = user_id
         self._agent_hash = agent_hash.strip() if agent_hash else None
         self.channel = channel
         self._agent = None
+
+        # R5b：按请求/channel 二选一（flag 缺省关闭 → 生产默认行为逐字不变）。
+        # ``message_store`` 是**按请求**的覆盖值（路由从请求头透传）；None 时读环境默认。
+        self._message_store_enabled = message_store_enabled(
+            channel=channel, request_flag=message_store,
+        )
+        self._message_store = MessageStore() if self._message_store_enabled else None
+        self._message_store_active = self._message_store_enabled
 
     def _get_owned_agent(self):
         """解析并缓存当前用户拥有的 Agent；绝不回退到默认 Agent。"""
@@ -525,15 +561,35 @@ class WebChannelService:
                 user_input,
                 images=persisted_images,
                 files=persisted_files,
+                # R5 范围明确排除 IM：即使 flag 开启也保持旧路径（只写权威，
+                # 投影由 WorkLoop/IM 渠道自己的契约负责，R8 再迁移）。
+                use_message_store=False,
             )
             yield self._build_queued_sse(actual_user_input, session, effective_channel)
             return
+
+        # R5b：附件在**写用户消息之前**构建（新路径要把它作为用户消息的必要投影字段，
+        # 与 ChatService 旧路径稍后写入的 ``ChatHistory.attachments`` 逐字段一致）。
+        chat_attachments = []
+        if image_url and vfs_path:
+            chat_attachments.append(Attachment(type="image", url=vfs_path, image_data_url=_image_data_url))
+
+        # R5b：同一请求只走一条路（flag 二选一）—— 开启时把**请求 session** 注入
+        # ChatService，由它用同一个 MessageStore 写 assistant 批的权威 + 投影，
+        # 不再自建 ``get_session()`` 造成「同一请求两个事务各写一半」。
+        _ms_active = getattr(self, "_message_store_active", False)
+
+        # 把**已解析**的 flag 原样下传（不让 ChatService 再读环境变量，避免两边
+        # 解析出不同结论而变成「web 走旧路径 + ChatService 走新路径」的双写）。
+        _ms_enabled = bool(getattr(self, "_message_store_enabled", False))
 
         # 调用统一的 ChatService，并把请求 channel/session 原样透传。
         chat_service = ChatService(
             agent_hash=self.agent_hash,
             channel=effective_channel,
             session_id=session.session_id,
+            message_store=_ms_enabled,
+            message_store_session=(self.db if _ms_active else None),
         )
 
         # 从 ConversationSession 加载“本轮之前”的历史消息并注入 ChatContext。
@@ -549,13 +605,40 @@ class WebChannelService:
         logger.info(f"[FeClaw] history_loaded_from_session=True (session={session.session_id}, messages={len(session_messages)})")
 
         # 历史装载完成后才持久化当前用户消息，确保模型只接收一次本轮输入。
-        self.add_message(
-            session,
-            "user",
-            user_input,
-            images=persisted_images,
-            files=persisted_files,
-        )
+        # 新路径返回 AppendResult（权威 + 投影的真实结果），旧路径返回 None。
+        try:
+            user_result = self.add_message(
+                session,
+                "user",
+                user_input,
+                images=persisted_images,
+                files=persisted_files,
+                projection_attachments=(chat_attachments if _ms_active else None),
+            )
+        except MessageStoreConflictExhausted:
+            # 409 领域信号：用户消息没有写入（整笔回滚），**不进模型**，
+            # 但仍按 T05 契约给出「一个 error + 恰好一个终止 DONE」，
+            # 绝不静默继续到下载/OCR/模型。
+            _conflict_payload = {
+                "code": "REVISION_CONFLICT",
+                "message": "会话正在被并发写入，本次请求未保存，可重试。",
+                "error_code": "revision_conflict",
+                "retryable": True,
+            }
+            yield f"event: error\ndata: {json.dumps(_conflict_payload, ensure_ascii=False)}\n\n"
+            yield (
+                "event: done\ndata: "
+                + json.dumps({
+                    "session_id": session.session_id,
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                    "outcome": "failed",
+                    "error_code": "revision_conflict",
+                    "retryable": True,
+                    "history_persisted": False,
+                }, ensure_ascii=False)
+                + "\n\n"
+            )
+            return
 
         full_response = ""
         usage = {"input_tokens": 0, "output_tokens": 0}
@@ -570,11 +653,6 @@ class WebChannelService:
         known_failure: Optional[Dict[str, Any]] = None   # 首个失败 ERROR 的终态
         final_done_meta: Optional[Dict[str, Any]] = None  # 第一个 DONE 的 metadata
         saw_done = False
-
-        # 构建 ChatInput（新签名，含附件信息）
-        chat_attachments = []
-        if image_url and vfs_path:
-            chat_attachments.append(Attachment(type="image", url=vfs_path, image_data_url=_image_data_url))
 
         async for event in chat_service.chat(input=ChatInput(text=actual_user_input, attachments=chat_attachments)):
             _evt_meta = event.metadata or {}
@@ -703,12 +781,17 @@ class WebChannelService:
 
         # 保存 AI 回复及结构化工具调用，供 session detail 完整恢复。
         # 失败/部分完成时不删除已聚合的 full_response（保留部分回答）。
-        self.add_message(
-            session,
-            "assistant",
-            full_response,
-            tool_calls=tool_calls or None,
-        )
+        #
+        # R5b：新路径下 assistant 批的**权威 + 投影**已由 ChatService 用同一个
+        # MessageStore / 请求 session 写过（见 chat_service._save_conversation），
+        # 这里**绝不再写一次**（否则就是双写、并在权威里留下重复 assistant）。
+        if not _ms_active:
+            self.add_message(
+                session,
+                "assistant",
+                full_response,
+                tool_calls=tool_calls or None,
+            )
 
         # 统一的唯一终止 DONE：新增字段只追加，不删旧字段（session_id/usage）。
         # 即便 ChatService 因早期失败（如配额耗尽）未发 DONE，也在这里补一个，
@@ -719,9 +802,14 @@ class WebChannelService:
             "usage": usage,
             "outcome": (known_failure["outcome"] if known_failure
                         else dm.get("outcome", "succeeded")),
-            # 已知失败时绝不宣称已保存；否则按 DONE 的真实 metadata。
-            "history_persisted": (False if known_failure
-                                  else bool(dm.get("history_persisted", False))),
+            # 已知失败时绝不宣称已保存；否则按真实持久化结果合成：
+            # 新路径要求「用户消息批」与「assistant 批」都达契约（覆盖 DONE 边界）。
+            "history_persisted": compose_history_persisted(
+                known_failure=known_failure,
+                done_meta=dm,
+                user_persisted=(getattr(user_result, "history_persisted", None)
+                                if _ms_active else None),
+            ),
         }
         _error_code = (known_failure or {}).get("error_code") or dm.get("error_code")
         if _error_code is not None:
@@ -863,8 +951,23 @@ class WebChannelService:
         images: Optional[List[Dict[str, Any]]] = None,
         files: Optional[List[Dict[str, Any]]] = None,
         tool_calls: Optional[List[Dict[str, Any]]] = None,
-    ) -> None:
-        """添加消息，并完整保留附件与工具调用等结构化字段。"""
+        projection_attachments: Optional[List[Any]] = None,
+        projection_meta: Optional[Dict[str, Any]] = None,
+        use_message_store: Optional[bool] = None,
+    ) -> Any:
+        """添加消息，并完整保留附件与工具调用等结构化字段。
+
+        返回：旧路径返回 ``None``（逐字保持既有行为，调用方无需改）；新路径
+        （``_message_store_active``）返回 :class:`services.message_store.AppendResult`，
+        其中 ``history_persisted`` 是权威 + 必要投影的真实持久化结果。
+
+        两条路径**同一请求只能走一条**（flag 二选一），绝不双写：
+
+        * 旧路径：只把消息追加进 ``ConversationSession.messages``（权威），投影仍由
+          ``ChatService._save_conversation`` 用自己的 session 写（R5b 之前的行为）。
+        * 新路径：同一个请求 ``self.db`` 事务内写权威 + 必要投影（``ChatHistory``），
+          用 ``revision`` CAS 防丢；冲突抛 ``MessageStoreConflictExhausted``（路由可 409）。
+        """
         if isinstance(message_or_role, dict):
             source = message_or_role
             message: Dict[str, Any] = {
@@ -888,12 +991,36 @@ class WebChannelService:
             if tool_calls is not None:
                 message["tool_calls"] = tool_calls
 
+        _active = (getattr(self, "_message_store_active", False)
+                   if use_message_store is None else bool(use_message_store))
+        if _active:
+            record = MessageRecord(
+                role=message["role"],
+                content=message["content"],
+                timestamp=message.get("timestamp"),
+                images=message.get("images"),
+                files=message.get("files"),
+                tool_calls=message.get("tool_calls"),
+                meta=projection_meta,
+                attachments=projection_attachments,
+            )
+            return self._message_store.append_with_retry(
+                session=self.db,
+                session_id=session.session_id,
+                records=[record],
+                # classic 会话的 channel 列刻意留空（渠道在 topic 前缀），
+                # 投影渠道必须用请求渠道，否则历史行会从 web 静默变成 NULL。
+                channel=self.channel,
+                max_attempts=5,
+            )
+
         messages = self._parse_messages(session.messages)
         messages.append(message)
         session.messages = json.dumps(messages, ensure_ascii=False)
         session.message_count = len(messages)
         session.updated_at = datetime.utcnow()
         self.db.commit()
+        return None
 
     # ========== IM Agent IRQ 路由 ==========
 

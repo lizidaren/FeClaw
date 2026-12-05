@@ -1,10 +1,18 @@
-r"""R5a MessageStore —— 消息持久化的**单写入边界**（逻辑模块，不接生产调用方）。
+r"""MessageStore —— 消息持久化的**单写入边界**（R5a 建边界；R5b 接经典 Web 两写者）。
 
 对应方案 §5.1（消息正文、投影与来源引用）、§6 R3 #3/#4、附录 A.8 / A.9，规格 C3。
-本轮 R5a **只建立可独立验证的边界**：``services/message_store.py`` 只由
-``tests/test_message_store.py`` 调用；旧双写（web ``add_message`` / chat_service
-``_save_conversation``）一行不改、原样保留。接线、按请求 flag 二选一、``accept_run``
-幂等预订、首个 Runner、ToolInvocation dispatch 全部留给 R5b。
+R5a 只建立可独立验证的边界；**R5b 把边界接进真实请求**：classic Web 的两个写者
+（``web_channel_service.add_message`` 写权威 + ``chat_service._save_conversation``
+写投影）**按请求/channel flag 二选一**地改走本模块，且 ChatService 接受注入的请求
+session（不再自建 ``get_session()``）。flag 缺省 **关闭**，生产默认行为不变。
+
+R5b 追加的能力（R5a 的 ``append_messages`` 语义逐字不变）：
+* :meth:`MessageStore.append_turn` —— 一次事务里写「权威记录」与「必要投影记录」，
+  两者**可以是不同的记录集**（classic Web 的权威是「聚合一条 assistant」、投影是
+  「逐结构化事件一行」，形状与旧路径逐字段一致）。
+* :meth:`MessageStore.append_with_retry` 支持 ``session=<请求 session>``：在调用方
+  拥有的同一个 DB session 上重试 CAS，**不另开事务、不关闭该 session**。
+* :func:`message_store_enabled` —— 按请求/channel 解析 flag（缺省 False）。
 
 设计红线
 --------
@@ -26,10 +34,9 @@ r"""R5a MessageStore —— 消息持久化的**单写入边界**（逻辑模块
   回滚，不把某一条日志写成功当成功。
 * **无外部副作用**：不调用模型、不下载、不产生任何外部 push / 积分 / VFS 写入。
 * ``revision`` 是 ``apply_r4_expand`` 用 ``ALTER TABLE ADD COLUMN`` 加的物理可空列，
-  ORM 类刻意**未映射**（A.9 决策 4，顺延）。因此本模块用 ``text()`` 原始条件 UPDATE
-  直接引用物理列名做 CAS —— 这使 CAS **不依赖 commit3 的 ORM 映射**，
-  也避免与 ``tests/test_execution_store.py`` 冻结的
-  ``assert "revision" not in cols0`` 冲突。
+  ORM 类**刻意未映射**（R4 冻结断言要求「全新库 create_all 不得自带 revision」，
+  结构只能由显式 ``--apply`` 补）。因此本模块用 ``text()`` 原始条件 UPDATE
+  直接引用物理列名做 CAS —— CAS **不依赖 ORM 映射**，也不改任何既有断言。
 
 MySQL 行锁 / 真并发唯一约束属 ``-m mysql`` 层，本模块/本轮只给 SQLite 条件 UPDATE
 证据，**不宣称 MySQL 已验**。
@@ -38,6 +45,7 @@ MySQL 行锁 / 真并发唯一约束属 ``-m mysql`` 层，本模块/本轮只�
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -73,6 +81,53 @@ class DuplicateMessageId(MessageStoreError):
 
 class MessageStoreConflictExhausted(MessageStoreError):
     """CAS 重试次数耗尽仍冲突（真并发持续争用）。"""
+
+
+# ── flag 解析（按请求 / channel 二选一；缺省关闭，生产默认行为不变）──────────
+
+_FLAG_TRUE = frozenset({"1", "true", "on", "yes", "enable", "enabled"})
+_FLAG_FALSE = frozenset({"", "0", "false", "off", "no", "disable", "disabled"})
+
+
+def _parse_flag(value: Any) -> Optional[bool]:
+    """把布尔/字符串 flag 解析成 True/False；无法判定时返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    raw = str(value).strip().lower()
+    if raw in _FLAG_TRUE:
+        return True
+    if raw in _FLAG_FALSE:
+        return False
+    return None
+
+
+def message_store_enabled(*, channel: Optional[str] = None,
+                          request_flag: Any = None) -> bool:
+    """是否对本次写入启用 MessageStore 新路径（**缺省 False**）。
+
+    优先级：显式按请求 flag > 环境变量 ``FECLAW_MESSAGE_STORE`` > False。
+    环境变量可写 ``on/1/true``（全渠道）、``off/0/false``（全关）或**渠道白名单**
+    （如 ``web,mobile``）—— 只有列出的 channel 走新路径。同一请求只会命中一条
+    路径（调用方据此二选一，绝不双写）。
+    """
+    decided = _parse_flag(request_flag)
+    if decided is not None:
+        return decided
+
+    raw = os.environ.get("FECLAW_MESSAGE_STORE")
+    decided = _parse_flag(raw)
+    if decided is not None:
+        return decided
+    if not raw:
+        return False
+
+    allowed = {part.strip().lower() for part in raw.split(",") if part.strip()}
+    if not allowed or channel is None:
+        # 白名单模式但渠道未知：保守走旧路径。
+        return False
+    return channel.strip().lower() in allowed
 
 
 # ── 输入 / 结果（只读快照 / 命令结果，不是第二套进程内真相）──────────────────
@@ -169,15 +224,53 @@ class MessageStore:
         records: Sequence[MessageRecord],
         expected_revision: int,
     ) -> AppendResult:
+        """（R5a API 逐字保留）一条消息 = 一条权威记录 + 一条必要投影。
+
+        等价于 ``append_turn(authority=records, projections=None)``：权威 JSON 与
+        ``ChatHistory`` 行按 1:1 派生，行为与 R5a 完全一致。
+        """
+        return self.append_turn(
+            session,
+            session_id=session_id,
+            authority=records,
+            expected_revision=expected_revision,
+            projections=None,
+        )
+
+    def append_turn(
+        self,
+        session,
+        *,
+        session_id: str,
+        authority: Sequence[MessageRecord],
+        expected_revision: int,
+        projections: Optional[Sequence[MessageRecord]] = None,
+        channel: Optional[str] = None,
+    ) -> AppendResult:
         """在一个事务里原子地追加权威消息 + 必要投影（乐观锁 / CAS）。
 
         顺序：读当前权威快照与 scope → 生成 message_id → **条件 UPDATE**（CAS）→
         投影 flush → 同一事务 commit。冲突抛 :class:`RevisionConflict`（409，不覆盖）；
         投影/提交失败返回 ``history_persisted=False`` 且整笔回滚。
+
+        ``projections is None`` 时按 R5a 语义 1:1 派生投影（classic Web 的 user 消息）。
+        ``projections`` 显式给出时（classic Web 的 assistant 轮）权威与投影**可以是
+        不同的记录集**：权威是「聚合一条 assistant」，投影是「逐结构化事件一行」，
+        形状与旧路径逐字段一致。投影行的 ``meta["message_id"]`` 缺省引用其归属的
+        权威 message_id（调用方显式给出的稳定 id 原样保留）。
+
+        ``channel``：投影的渠道作用域覆盖值。classic Web 的会话**刻意不写 ``channel``
+        列**（该列受 IM Agent 唯一约束，渠道只存在于 ``topic`` 前缀），而旧路径的
+        ``ChatHistory.channel`` 用的是调用方的 ``self.channel`` —— 因此调用方必须显式
+        传入，否则投影渠道会从 ``web`` 静默变成 ``NULL``（桌面同步/统计/搜索的读方
+        会因此漏行）。缺省 None 时才回落到会话行的 ``channel``。
         """
-        records = list(records)
-        if not records:
+        authority = list(authority)
+        if not authority:
             raise MessageStoreError("records 不能为空（至少追加一条消息）")
+        explicit_projections = None if projections is None else list(projections)
+        if explicit_projections is not None and not explicit_projections:
+            raise MessageStoreError("projections 不能为空列表（None 表示 1:1 派生）")
 
         # ① 读当前权威快照（单条只读 SELECT）。旧消息无 message_id 原样保留为 legacy。
         row = session.execute(
@@ -189,7 +282,8 @@ class MessageStore:
         ).fetchone()
         if row is None:
             raise MessageStoreError(f"会话不存在: {session_id}")
-        raw_messages, _rev_now, user_id, agent_hash, channel = row
+        raw_messages, _rev_now, user_id, agent_hash, row_channel = row
+        effective_channel = channel if channel is not None else row_channel
         try:
             messages = json.loads(raw_messages or "[]")
         except (ValueError, TypeError):
@@ -206,7 +300,7 @@ class MessageStore:
         new_messages: List[dict] = []
         projection_rows: List[ChatHistory] = []
         message_ids: List[str] = []
-        for rec in records:
+        for rec in authority:
             # 稳定 message_id：调用方给了就用（幂等接缝），否则本边界生成安全 uuid4。
             mid = rec.message_id or str(uuid.uuid4())
             if not isinstance(mid, str) or not mid:
@@ -228,25 +322,21 @@ class MessageStore:
             new_messages.append(msg)
 
             # 必要投影（按 _save_conversation 字段语义，一条消息一行）
-            meta = dict(rec.meta) if rec.meta else {}
-            wx = rec.wechat_msg_id
-            if wx is None and isinstance(meta.get("wechat_metadata"), dict):
-                wx = meta["wechat_metadata"].get("msg_id")
-            meta.setdefault("message_id", mid)  # 来源可追溯：投影能反查权威 message_id
-            projection_rows.append(ChatHistory(
-                user_id=int(user_id),
-                agent_hash=agent_hash,
-                role=rec.role,
-                content=rec.content or "",
-                tool_call_id=rec.tool_call_id or None,
-                tool_name=rec.tool_name or None,
-                tool_args=dict(rec.tool_args) if rec.tool_args else None,
-                channel=channel,
-                session_id=session_id,
-                meta=meta,
-                attachments=list(rec.attachments) if rec.attachments else None,
-                wechat_msg_id=wx,
-            ))
+            if explicit_projections is None:
+                projection_rows.append(self._projection_row(
+                    rec, user_id=user_id, agent_hash=agent_hash, channel=effective_channel,
+                    session_id=session_id, default_message_id=mid,
+                ))
+
+        if explicit_projections is not None:
+            # 显式投影集：全部归属于本次唯一的权威记录（assistant 聚合消息）。
+            # 多条权威记录时退化为各自独立（缺省 message_id 由调用方给出或新生成）。
+            link_mid = message_ids[0] if len(message_ids) == 1 else None
+            for proj in explicit_projections:
+                projection_rows.append(self._projection_row(
+                    proj, user_id=user_id, agent_hash=agent_hash, channel=effective_channel,
+                    session_id=session_id, default_message_id=link_mid,
+                ))
 
         combined = messages + new_messages
         new_json = json.dumps(combined, ensure_ascii=False)
@@ -311,47 +401,125 @@ class MessageStore:
             history_persisted=True,
         )
 
+    @staticmethod
+    def _projection_row(
+        rec: MessageRecord,
+        *,
+        user_id,
+        agent_hash,
+        channel,
+        session_id: str,
+        default_message_id: Optional[str],
+    ) -> ChatHistory:
+        """把一条记录映射成 ``ChatHistory`` 必要投影行（字段语义与旧路径一致）。"""
+        meta = dict(rec.meta) if rec.meta else {}
+        wx = rec.wechat_msg_id
+        if wx is None and isinstance(meta.get("wechat_metadata"), dict):
+            wx = meta["wechat_metadata"].get("msg_id")
+        if default_message_id:
+            # 来源可追溯：投影能反查所属权威 message_id（不覆盖调用方显式值）。
+            meta.setdefault("message_id", default_message_id)
+        return ChatHistory(
+            user_id=int(user_id),
+            agent_hash=agent_hash,
+            role=rec.role,
+            content=rec.content or "",
+            tool_call_id=rec.tool_call_id or None,
+            tool_name=rec.tool_name or None,
+            tool_args=dict(rec.tool_args) if rec.tool_args else None,
+            channel=channel,
+            session_id=session_id,
+            meta=meta or None,
+            attachments=list(rec.attachments) if rec.attachments else None,
+            wechat_msg_id=wx,
+        )
+
     # ── ② 并发生产者便利方法：409 → 重读 revision → 携带稳定 ID 重试 ───────────
 
     def append_with_retry(
         self,
-        session_factory: Callable[[], Any],
+        session_factory: Optional[Callable[[], Any]] = None,
         *,
+        session=None,
         session_id: str,
-        records: Sequence[MessageRecord],
+        records: Optional[Sequence[MessageRecord]] = None,
+        authority: Optional[Sequence[MessageRecord]] = None,
+        projections: Optional[Sequence[MessageRecord]] = None,
+        channel: Optional[str] = None,
         max_attempts: int = 20,
     ) -> AppendResult:
         """不同 message_id 并发追加「不丢消息」的编排（单次边界 + 显式重试）。
 
-        每次尝试用**独立 session**（提交/回滚互不影响，契合真线程）：先读当前 revision，
-        再调 :class:`append_messages`；遇 :class:`RevisionConflict`（409）重读 revision
-        重试。因为冲突尝试已整笔回滚，重试是「首次成功持久化」，不会重复追加。
-        ``records`` 应携带**稳定** ``message_id``（R5b 幂等），重试复用同一 ID。
+        两种 session 归属，**同一请求只会用其中一种**：
+
+        * ``session=<请求 session>``（R5b：classic Web 的真实请求）—— 在调用方拥有的
+          同一个 DB session 上重试；**不另开事务、不关闭该 session**。冲突时
+          :meth:`append_turn` 已整笔回滚，故重读 revision 重试是「首次成功持久化」，
+          不会重复追加。注意：重试回滚会丢弃该 session 上**本方法之外**未提交的写入，
+          调用方须在无其他待提交写操作时调用。
+        * ``session_factory=<工厂>``（R5a 编排 / 独立生产者）—— 每次尝试用独立 session，
+          提交/回滚互不影响，契合真线程。
+
+        ``records`` 与 ``authority`` 二选一（前者是 R5a 兼容名，等价 1:1 派生投影）；
+        ``projections`` 显式给出时权威与投影可是不同记录集。记录应携带**稳定**
+        ``message_id``（R5b 幂等），重试复用同一 ID。
         """
+        authority_records = list(authority if authority is not None else (records or []))
+        if not authority_records:
+            raise MessageStoreError("records/authority 不能为空（至少追加一条消息）")
+        if session is None and session_factory is None:
+            raise MessageStoreError("需要 session（请求 session）或 session_factory 之一")
+        if session is not None and session_factory is not None:
+            raise MessageStoreError("session 与 session_factory 只能提供一个（同一请求二选一）")
+
+        attempts = max(1, int(max_attempts))
+
+        if session is not None:
+            # 请求 session 归属：复用调用方事务边界，绝不 close / 另开 session。
+            last_conflict: Optional[RevisionConflict] = None
+            for attempt in range(1, attempts + 1):
+                try:
+                    rev = self.current_revision(session, session_id=session_id)
+                    result = self.append_turn(
+                        session, session_id=session_id,
+                        authority=authority_records,
+                        expected_revision=rev, projections=projections,
+                        channel=channel,
+                    )
+                    return result if attempt == 1 else replace(result, attempts=attempt)
+                except RevisionConflict as exc:
+                    last_conflict = exc
+                    continue
+            raise MessageStoreConflictExhausted(
+                f"CAS 重试 {attempts} 次仍冲突（请求 session）：{last_conflict}"
+            )
+
         if not callable(session_factory):
             raise MessageStoreError("session_factory 必须是可调用的 Session 工厂")
-        last_conflict: Optional[RevisionConflict] = None
-        for attempt in range(1, int(max_attempts) + 1):
-            session = session_factory()
+        last_conflict = None
+        for attempt in range(1, attempts + 1):
+            own_session = session_factory()
             try:
-                rev = self.current_revision(session, session_id=session_id)
-                result = self.append_messages(
-                    session, session_id=session_id, records=records,
-                    expected_revision=rev,
+                rev = self.current_revision(own_session, session_id=session_id)
+                result = self.append_turn(
+                    own_session, session_id=session_id,
+                    authority=authority_records,
+                    expected_revision=rev, projections=projections,
+                    channel=channel,
                 )
                 return result if attempt == 1 else replace(result, attempts=attempt)
             except RevisionConflict as exc:
                 last_conflict = exc
                 continue
             finally:
-                session.close()
+                own_session.close()
         raise MessageStoreConflictExhausted(
-            f"CAS 重试 {max_attempts} 次仍冲突（不同 message_id 并发追加）：{last_conflict}"
+            f"CAS 重试 {attempts} 次仍冲突（不同 message_id 并发追加）：{last_conflict}"
         )
 
 
 __all__ = [
     "MessageStore", "MessageRecord", "AppendResult",
     "MessageStoreError", "RevisionConflict", "DuplicateMessageId",
-    "MessageStoreConflictExhausted",
+    "MessageStoreConflictExhausted", "message_store_enabled",
 ]
