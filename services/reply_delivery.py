@@ -414,12 +414,23 @@ class ReplyDeliveryStore:
     # -- 不可变边界 -------------------------------------------------------
     def assert_payload_unchanged(self, delivery_id: Optional[str],
                                  payload_digest: str) -> bool:
-        """校验 payload 未被改动；已投递行异 digest ⇒ :class:`DeliveryConflict`。"""
+        """校验 payload 是否仍与记录一致：**已投递**后内容不可变。
+
+        语义（R9 草稿/投递边界）：
+
+        * ``delivered``（已投递）且 digest 不同 ⇒ 抛 :class:`DeliveryConflict`：
+          已经发出去的内容不允许再被改写；
+        * 未投递（pending/failed/unknown）且 digest 不同 ⇒ 返回 ``False``：
+          草稿阶段允许发现内容变化，由调用方决定是新建投递（新 key）还是拒绝；
+        * digest 相同 ⇒ ``True``；记录不存在 ⇒ ``False``。
+        """
         row = self.get(delivery_id)
         if row is None:
             return False
         incoming = (payload_digest or "").strip()[:64]
-        if row["payload_digest"] != incoming:
+        if row["payload_digest"] == incoming:
+            return True
+        if row["state"] == "delivered":
             raise DeliveryConflict(
                 delivery_id=row["delivery_id"],
                 idempotency_key=row["idempotency_key"],
@@ -427,7 +438,7 @@ class ReplyDeliveryStore:
                 incoming_digest=incoming,
                 existing_state=row["state"],
             )
-        return True
+        return False
 
     def count(self, *, channel: Optional[str] = None) -> int:
         model = self._model()

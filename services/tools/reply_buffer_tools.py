@@ -22,6 +22,7 @@ import json
 import hashlib
 import logging
 import contextvars
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -85,6 +86,211 @@ async def _dispatch_flush(
         payload_meta=payload_meta,
         sender=sender,
     )
+
+
+# ============== 草稿边界（R9 / T09） ==============
+#
+# AgentBuffer 是**可变草稿**：write/edit/stash/pop 都改 content + version。
+# 投递的权威记录是 reply_deliveries（ReplyDelivery）。草稿这边只做两件事：
+#   1. 记录来源（draft_origin = [{"run_id", "task_id"}, ...]）；
+#   2. 不同 run 的草稿默认不得互相覆盖（除非显式 merge=True），并用
+#      expected_version 条件更新，避免并发合并丢掉一方来源。
+
+class DraftOwnershipError(Exception):
+    """buffer 里已有另一个 run 的草稿，且调用方没有给出显式合并指令。"""
+
+    def __init__(self, agent_hash: str, owners, incoming_run_id: Optional[str]):
+        self.agent_hash = agent_hash
+        self.owners = list(owners)
+        self.incoming_run_id = incoming_run_id
+        super().__init__(
+            f"draft owned by another run: agent={agent_hash} "
+            f"owners={self.owners} incoming={incoming_run_id}"
+        )
+
+
+class DraftVersionConflict(Exception):
+    """条件更新失败：草稿版本已被并发写者推进（expected != actual）。"""
+
+    def __init__(self, agent_hash: str, expected: int, actual: int):
+        self.agent_hash = agent_hash
+        self.expected = int(expected)
+        self.actual = int(actual)
+        super().__init__(
+            f"draft version conflict: agent={agent_hash} "
+            f"expected={self.expected} actual={self.actual}"
+        )
+
+
+@dataclass
+class DraftMergeResult:
+    """一次草稿写入的结果（version / 来源 / 内容，全是草稿侧，不是投递）。"""
+
+    agent_hash: str
+    version: int
+    content: str
+    origins: List[Dict[str, Any]]
+    created: bool
+
+
+def _current_run_id() -> Optional[str]:
+    """当前上下文的 run_id（R6 已建立的 run 级 ContextVar；没有则 None）。
+
+    不新建第二套 run 上下文：直接读 ``execution_policy.current_budget_ledger()``
+    的 ``run_id``。无 run 上下文（旧路径 / 直接调用）时返回 None，草稿退化为
+    覆盖式写入，行为与 R9 之前一致。
+    """
+    try:
+        from services.execution_policy import current_budget_ledger
+
+        ledger = current_budget_ledger()
+        if ledger is None:
+            return None
+        run_id = getattr(ledger, "run_id", None)
+        return str(run_id) if run_id else None
+    except Exception:  # pragma: no cover - 预算模块不可用时不阻塞草稿
+        return None
+
+
+def _normalize_origins(raw: Any) -> List[Dict[str, Any]]:
+    """把 draft_origin（JSON）规范成 ``[{"run_id", "task_id"}]``，坏数据丢弃。"""
+    origins: List[Dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return origins
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        run_id = item.get("run_id")
+        task_id = item.get("task_id")
+        entry = {
+            "run_id": str(run_id) if run_id else None,
+            "task_id": str(task_id) if task_id else None,
+        }
+        if entry["run_id"] is None and entry["task_id"] is None:
+            continue
+        if entry not in origins:
+            origins.append(entry)
+    return origins
+
+
+def merge_draft(
+    agent_hash: str,
+    *,
+    content: str,
+    attachments: Optional[List[Dict[str, Any]]] = None,
+    run_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+    expected_version: Optional[int] = None,
+    merge: bool = False,
+    mode: str = "replace",
+) -> DraftMergeResult:
+    """写一份**可变草稿**（条件更新），保留来源、拒绝跨 run 覆盖。
+
+    参数
+    ----
+    mode: ``"replace"``（默认，覆盖 content/attachments）或 ``"append"``
+        （追加，用于显式合并多来源草稿）。
+    merge: 显式合并指令。buffer 里已有别的 run 的草稿时，``False`` 直接抛
+        :class:`DraftOwnershipError`（不覆盖）；``True`` 才允许写入并把两方来源
+        都保留。
+    expected_version: 乐观并发。``None`` 时用本方法读到的版本作为守卫，
+        因此并发写者仍只有一个能成功（另一个抛 :class:`DraftVersionConflict`）。
+
+    实现：先读行拿 origins/版本 → 条件 ``UPDATE ... WHERE version = guard`` →
+    rowcount==1 才算成功；rowcount==0 说明有并发写者，回读实际版本后抛冲突。
+    """
+    if mode not in ("replace", "append"):
+        raise ValueError("mode 必须是 replace 或 append")
+    db = SessionLocal()
+    try:
+        buf = (
+            db.query(AgentBuffer)
+            .filter(AgentBuffer.agent_hash == agent_hash)
+            .with_for_update()
+            .first()
+        )
+        origins = _normalize_origins(buf.draft_origin) if buf else []
+        created = buf is None
+
+        if created:
+            current_version = 0
+            current_content = ""
+            current_attachments: List[Dict[str, Any]] = []
+        else:
+            current_version = int(buf.version or 0)
+            current_content = buf.content or ""
+            current_attachments = list(buf.attachments or [])
+
+        if expected_version is not None and int(expected_version) != current_version:
+            raise DraftVersionConflict(agent_hash, expected_version, current_version)
+
+        owners = [o["run_id"] for o in origins if o.get("run_id")]
+        if run_id and owners and run_id not in owners and not merge:
+            raise DraftOwnershipError(agent_hash, owners, run_id)
+
+        if mode == "append":
+            new_content = current_content + (content or "")
+            new_attachments = current_attachments + list(attachments or [])
+        else:
+            new_content = content or ""
+            new_attachments = list(attachments or [])
+
+        new_origins = list(origins)
+        entry = {
+            "run_id": str(run_id) if run_id else None,
+            "task_id": str(task_id) if task_id else None,
+        }
+        if (entry["run_id"] or entry["task_id"]) and entry not in new_origins:
+            new_origins.append(entry)
+
+        guard = current_version
+        now = datetime.utcnow()
+        if created:
+            buf = AgentBuffer(
+                agent_hash=agent_hash,
+                content=new_content,
+                attachments=new_attachments,
+                version=1,
+                draft_origin=new_origins or None,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(buf)
+            db.commit()
+            return DraftMergeResult(agent_hash=agent_hash, version=1,
+                                    content=new_content,
+                                    origins=new_origins, created=True)
+
+        from sqlalchemy import update as _sa_update
+
+        res = db.execute(
+            _sa_update(AgentBuffer)
+            .where(
+                AgentBuffer.agent_hash == agent_hash,
+                AgentBuffer.version == guard,
+            )
+            .values(
+                content=new_content,
+                attachments=new_attachments,
+                version=guard + 1,
+                draft_origin=new_origins or None,
+                updated_at=now,
+            )
+        )
+        if res.rowcount != 1:
+            db.rollback()
+            actual = (
+                db.query(AgentBuffer.version)
+                .filter(AgentBuffer.agent_hash == agent_hash)
+                .scalar()
+            )
+            raise DraftVersionConflict(agent_hash, guard, int(actual or 0))
+        db.commit()
+        return DraftMergeResult(agent_hash=agent_hash, version=guard + 1,
+                                content=new_content, origins=new_origins,
+                                created=False)
+    finally:
+        db.close()
 
 
 # ============== 内部辅助函数 ==============
@@ -564,11 +770,15 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
         self,
         content: str,
         attachments: Optional[List[Dict[str, Any]]] = None,
+        merge_from_other_run: bool = False,
     ) -> str:
         """
         Args:
             content: 消息内容
             attachments: 附件列表，每项包含 type(file/image), path(VFS路径), caption(可选说明)
+            merge_from_other_run: 仅当 buffer 里已有**另一个运行**的草稿、而你确实要
+                把两段并成一条时才设为 true（追加合并，两方来源都保留）。缺省 false：
+                遇到别人的草稿会拒绝写入，不覆盖。
         """
         if not isinstance(content, str):
             return "Error: content 必须是字符串"
@@ -581,14 +791,41 @@ class ReplyBufferToolsMixin(AgentToolsServiceBase):
             if a.get("type") not in ("file", "image", None):
                 return f"Error: attachments[{i}].type 必须是 file/image"
 
-        # 检查是否覆盖
+        # 检查是否覆盖（只用于提示文案；真正的写入走条件更新）
         existing = _get_buffer(self.agent_hash)
         overwritten = bool(existing and (existing.content or existing.attachments))
 
-        _save_buffer(self.agent_hash, content, atts, bump_version=True)
-        suffix = "\n⚠️ 已覆盖上一条 buffer 内容" if overwritten else ""
+        # R9：草稿是可变草稿，不是投递记录；不同 run 的草稿默认不互相覆盖。
+        try:
+            result = merge_draft(
+                self.agent_hash,
+                content=content,
+                attachments=atts,
+                run_id=_current_run_id(),
+                merge=bool(merge_from_other_run),
+                mode="append" if merge_from_other_run else "replace",
+            )
+        except DraftOwnershipError as exc:
+            owners = "、".join(str(o) for o in exc.owners[:3]) or "未知"
+            return (
+                "⚠️ 这个 buffer 里已有**另一个运行**的草稿（run: "
+                f"{owners}），本次未写入（避免覆盖别人的草稿）。\n"
+                "如果你确实要把两段并成一条，请再调用一次并带 "
+                "merge_from_other_run=True。"
+            )
+        except DraftVersionConflict as exc:
+            return (
+                f"⚠️ 草稿版本已被并发修改（期望 v{exc.expected}，实际 v{exc.actual}），"
+                "本次未写入。请重新 reply_buffer_write 写入（会基于最新内容）。"
+            )
+
+        suffix = ""
+        if overwritten:
+            suffix = "\n⚠️ 已覆盖上一条 buffer 内容"
+        if merge_from_other_run:
+            suffix = "\n🔗 已与其他运行的草稿合并（来源已保留）"
         att_str = f"\n📎 附件数: {len(atts)}" if atts else ""
-        return f"✅ Buffer 已写入{att_str}（待 flush）{suffix}"
+        return f"✅ Buffer 已写入{att_str}（待 flush，version={result.version}）{suffix}"
 
     @tool(
         name="reply_buffer_flush",

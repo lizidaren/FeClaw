@@ -632,11 +632,21 @@ def apply_r8_expand(engine: Engine) -> Dict[str, Any]:
 #
 # 与 R8b 的分工：``interrupt_records`` 只做 IRQ 通知去重；``reply_deliveries``
 # 才是外部 push 的投递存储（幂等键 + pending/delivered/failed/unknown）。
+#
+# ``agent_buffers.draft_origin``（R9 commit2）：草稿来源列，**可空**、不批量回填。
+# 依据 A.8 / R4 先例（只做 ALTER TABLE ADD COLUMN），ORML 映射在
+# ``models/agent_buffer.py`` 里显式声明，旧库靠本 expand 步骤补列。
 R9_DELIVERY_TABLES: Tuple[str, ...] = ("reply_deliveries",)
+R9_BUFFER_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
+    ("agent_buffers", "draft_origin", "JSON NULL"),
+)
 
 
 def r9_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
-    """R9 expand 只读预览：投递账本表当前状态 + 将执行的 DDL。不写库、不 import models。"""
+    """R9 expand 只读预览：投递账本表 / 草稿来源列当前状态 + 将执行的 DDL。
+
+    不写库、不 import models（保持 --plan 纯只读）。
+    """
     rows: List[Dict[str, Any]] = []
     for table in R9_DELIVERY_TABLES:
         present = table_columns(engine, table) is not None
@@ -651,19 +661,44 @@ def r9_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
             "note": ("R9 expand-only 外部投递账本表；只建缺失表，不动既有表、"
                      "不存消息正文（只存 payload_digest + 白名单 metadata）"),
         })
+    for (table, column, type_sql) in R9_BUFFER_COLUMNS:
+        cols = table_columns(engine, table)
+        if cols is None:
+            state = "missing_table"
+        elif column in cols:
+            state = "present"
+        else:
+            state = "pending"
+        rows.append({
+            "name": f"add_column.{table}.{column}",
+            "table": table,
+            "column": column,
+            "kind": "add_column",
+            "state": state,
+            "ddl": f"ALTER TABLE {_q(table)} ADD COLUMN {_q(column)} {type_sql}",
+            "note": ("R9 草稿来源列（可空）；只加列，旧数据不回填、不改旧列"),
+        })
     return rows
 
 
 def apply_r9_expand(engine: Engine) -> Dict[str, Any]:
-    """R9 expand 执行：只创建缺失的 ``reply_deliveries`` 表（幂等、expand-only）。"""
-    result: Dict[str, Any] = {"tables_created": []}
-    missing = [t for t in R9_DELIVERY_TABLES if table_columns(engine, t) is None]
-    if not missing:
-        return result
+    """R9 expand 执行：建缺失的 ``reply_deliveries`` + 补缺失的可空列（幂等）。"""
+    result: Dict[str, Any] = {"tables_created": [], "columns_added": []}
 
-    from models.orm import Base, load_all_models
-    load_all_models(strict=True)
-    for table in missing:
-        Base.metadata.tables[table].create(bind=engine, checkfirst=True)
-        result["tables_created"].append(table)
+    missing = [t for t in R9_DELIVERY_TABLES if table_columns(engine, t) is None]
+    if missing:
+        from models.orm import Base, load_all_models
+        load_all_models(strict=True)
+        for table in missing:
+            Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+            result["tables_created"].append(table)
+
+    for (table, column, type_sql) in R9_BUFFER_COLUMNS:
+        cols = table_columns(engine, table)
+        if cols is not None and column not in cols:
+            ddl = f"ALTER TABLE {_q(table)} ADD COLUMN {_q(column)} {type_sql}"
+            with engine.begin() as conn:
+                conn.execute(text(ddl))
+            result["columns_added"].append(f"{table}.{column}")
+
     return result
