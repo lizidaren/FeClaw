@@ -16,11 +16,12 @@ FeClaw 域名专用路由
 
 import logging
 from typing import Optional
+from datetime import datetime, timedelta, timezone
 from config import settings
 from fastapi import APIRouter, Request, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func
 import os
 import base64
@@ -381,11 +382,101 @@ class FileInfo(BaseModel):
     size: int
     type: str
     updated_at: str
+    # S6（§5.2）：展示值由服务端算，前端不再 formatSize / formatTime。
+    size_text: str = ""
+    created_at_text: str = ""
+    # 存储层只暴露单一 mtime（COS LastModified / os.stat().st_mtime），
+    # 故 created_at_text 与 updated_at_text 同源；两个名字分别对齐「条目时间
+    # 字段叫 updated_at」与 §5.2 的 created_at_text 契约。
+    updated_at_text: str = ""
 
 
 class FileListResponse(BaseModel):
     path: str
     files: list
+    # S6（§3.14）：后端身份与能力由服务端声明，前端不再用 STS 是否 200 猜。
+    storage_backend: str = ""
+    capabilities: dict = Field(default_factory=dict)
+
+
+# ── S6（§3.14 / §5.2）：文件列表展示值的唯一权威来源 ────────────────────────
+# 固定 +08:00 而不用 zoneinfo：生产 Linux 有 tzdata，Windows/精简镜像没有；
+# 中国无夏令时，固定偏移与 Asia/Shanghai 等价且不引入运行时依赖。
+_CST = timezone(timedelta(hours=8))
+
+
+def _format_size_text(size) -> str:
+    """与旧前端 ``formatSize`` 同口径：0 → ``-``，其余 1 位小数的 B/KB/MB/GB。"""
+    try:
+        value = int(size or 0)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return "-"
+    for unit, factor in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
+        if value >= factor:
+            text = f"{value / factor:.1f}".rstrip("0").rstrip(".")
+            return f"{text} {unit}"
+    return f"{value} B"
+
+
+def _format_display_time(raw, backend: str = "cos") -> str:
+    """把存储层时间戳格式化为「本地时间 (UTC+08:00)」；无法解析时原样返回。
+
+    含时区是契约的一部分（§5.2）：同一时刻在服务端只产出一个可显示文本，
+    浏览器不再各自 ``new Date(...)`` 成本地时区字符串。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        if backend == "local":
+            # LocalStorage.list_objects 的 LastModified 是**本地墙钟**
+            # （services/local_storage.py 用 datetime.fromtimestamp() 生成却又拼了 Z）。
+            # 为不改旧字段、也不越界改 services/，这里按 +08:00 解释裸时间，
+            # 展示值才与磁盘 mtime 的墙钟一致；不能当 UTC 再 +8h（会错 8 小时）。
+            moment = datetime.fromisoformat(text.replace("Z", "")).replace(tzinfo=_CST)
+        else:
+            # COS LastModified 是真 UTC（ISO8601 带 Z）。
+            iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+            moment = datetime.fromisoformat(iso)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(_CST).strftime("%Y-%m-%d %H:%M:%S") + " (UTC+08:00)"
+    except (TypeError, ValueError):
+        return text
+
+
+def _make_file_info(*, name: str, path: str, size, type: str, updated_at: str,
+                    backend: str = "cos") -> FileInfo:
+    """构造条目：旧字段逐字保留，另附服务端格式化文本。"""
+    when = _format_display_time(updated_at, backend=backend)
+    return FileInfo(
+        name=name,
+        path=path,
+        size=size,
+        type=type,
+        updated_at=updated_at,
+        size_text=_format_size_text(size),
+        created_at_text=when,
+        updated_at_text=when,
+    )
+
+
+def _storage_backend_name(storage) -> str:
+    """后端身份取**实际承接本次请求的实例**，不是 settings.STORAGE_MODE 的推测。"""
+    from services.local_storage import LocalStorage
+
+    return "local" if isinstance(storage, LocalStorage) else "cos"
+
+
+def _storage_capabilities(storage) -> dict:
+    """能力开关按实例真实支持的方法声明（本地后端没有 STS / 预签名 URL）。"""
+    return {
+        "direct_upload": hasattr(storage, "generate_sts_credential"),
+        "signed_url": hasattr(storage, "generate_presigned_put_url"),
+        "server_proxy": hasattr(storage, "get_file_content"),
+    }
 
 
 class TOTPGenerateResponse(BaseModel):
@@ -615,6 +706,22 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
     if _os.path.isabs(path) or ".." in path:
         raise HTTPException(status_code=400, detail="Invalid path")
 
+    # S6：后端身份 / 能力 / 展示文本全部由服务端派生（前端只渲染）。
+    storage = s()
+    _backend = _storage_backend_name(storage)
+    _capabilities = _storage_capabilities(storage)
+
+    def _payload(listed_path: str, items: list) -> FileListResponse:
+        return FileListResponse(
+            path=listed_path,
+            files=items,
+            storage_backend=_backend,
+            capabilities=_capabilities,
+        )
+
+    def _info(**kwargs) -> FileInfo:
+        return _make_file_info(backend=_backend, **kwargs)
+
     # VFS 路径映射
     cos_prefix_base = f"feclaw/agents/{agent_hash}"
     public_prefix_base = "feclaw/public"
@@ -625,7 +732,7 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
 
         # 1. Agent 目录下的子目录
         agent_prefix = f"{cos_prefix_base}/"
-        objects = s().list_objects(prefix=agent_prefix, max_keys=1000) or []
+        objects = storage.list_objects(prefix=agent_prefix, max_keys=1000) or []
         seen = set()
         for obj in objects:
             key = obj.get('Key', '')
@@ -638,31 +745,31 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
                 d = rel.split('/')[0]
                 if d and d not in seen and not d.startswith('.'):
                     seen.add(d)
-                    files.append(FileInfo(name=d, path=d, size=0, type="dir", updated_at=""))
+                    files.append(_info(name=d, path=d, size=0, type="dir", updated_at=""))
             else:
                 if rel not in seen and not rel.startswith('.'):
                     seen.add(rel)
-                    files.append(FileInfo(name=rel, path=rel, size=obj.get('Size', 0), type="file",
+                    files.append(_info(name=rel, path=rel, size=obj.get('Size', 0), type="file",
                         updated_at=obj.get('LastModified', '').split('.')[0] if obj.get('LastModified') else ""))
 
         # 2. 检查 /public/ 是否存在（全局公共空间）
-        public_objects = s().list_objects(prefix=f"{public_prefix_base}/", max_keys=1) or []
+        public_objects = storage.list_objects(prefix=f"{public_prefix_base}/", max_keys=1) or []
         if public_objects and 'public' not in seen:
-            files.append(FileInfo(name="public", path="public", size=0, type="dir", updated_at=""))
+            files.append(_info(name="public", path="public", size=0, type="dir", updated_at=""))
 
         # 3. 检查 /config/ 虚拟配置目录是否存在
         config_keys = _list_config_keys(agent_hash)
         if config_keys and 'config' not in seen:
-            files.append(FileInfo(name="config", path="config", size=0, type="dir", updated_at=""))
+            files.append(_info(name="config", path="config", size=0, type="dir", updated_at=""))
 
         files.sort(key=lambda x: (0 if x.type == "dir" else 1, x.name))
-        return FileListResponse(path="", files=files)
+        return _payload("", files)
 
     # 非根目录：config 虚拟配置目录
     if path == "config" or path.startswith("config/"):
         keys = _list_config_keys(agent_hash)
         if not keys:
-            return FileListResponse(path=path, files=[])
+            return _payload(path, [])
         subpath = path[7:] if path.startswith("config/") else ""  # "agent/BOOTSTRAP.md"
         subprefix = f"{subpath}/" if subpath else ""
         cfiles = []
@@ -678,14 +785,14 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
                 d = rel.split('/')[0]
                 if d and d not in seen:
                     seen.add(d)
-                    cfiles.append(FileInfo(name=d, path=f"config/{subpath}/{d}".replace("//", "/").strip("/"),
+                    cfiles.append(_info(name=d, path=f"config/{subpath}/{d}".replace("//", "/").strip("/"),
                         size=0, type="dir", updated_at=""))
             else:
                 if rel not in seen:
                     seen.add(rel)
-                    cfiles.append(FileInfo(name=rel, path=f"config/{subpath}/{rel}".replace("//", "/").strip("/"),
+                    cfiles.append(_info(name=rel, path=f"config/{subpath}/{rel}".replace("//", "/").strip("/"),
                         size=0, type="file", updated_at=""))
-        return FileListResponse(path=path, files=cfiles)
+        return _payload(path, cfiles)
 
     # 非根目录：public / agent
     is_public = path == "public" or path.startswith("public/")
@@ -695,7 +802,7 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
     else:
         prefix = f"{cos_prefix_base}/{path}".rstrip("/") + "/"
 
-    objects = s().list_objects(prefix=prefix, max_keys=1000) or []
+    objects = storage.list_objects(prefix=prefix, max_keys=1000) or []
     files = []
     seen_names = set()
 
@@ -712,16 +819,16 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
             dir_name = rel_path.split('/')[0]
             if dir_name and dir_name not in seen_names and not dir_name.startswith('.'):
                 seen_names.add(dir_name)
-                files.append(FileInfo(name=dir_name, path=f"{path}/{dir_name}".strip("/"),
+                files.append(_info(name=dir_name, path=f"{path}/{dir_name}".strip("/"),
                     size=0, type="dir", updated_at=""))
         else:
             if rel_path not in seen_names and not rel_path.startswith('.'):
                 seen_names.add(rel_path)
-                files.append(FileInfo(name=rel_path, path=f"{path}/{rel_path}".strip("/"),
+                files.append(_info(name=rel_path, path=f"{path}/{rel_path}".strip("/"),
                     size=obj.get('Size', 0), type="file",
                     updated_at=obj.get('LastModified', '').split('.')[0] if obj.get('LastModified') else ""))
 
-    return FileListResponse(path=path, files=files)
+    return _payload(path, files)
 
 
 # ==================== 文件操作 API ====================
@@ -1710,4 +1817,3 @@ async def upload_file_vfs(
     full_path = _vfs_path(agent_hash, path)
     s().upload_file(content, full_path)
     return {"status": "success", "path": path, "size": len(content)}
-

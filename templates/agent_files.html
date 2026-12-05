@@ -46,8 +46,8 @@
     <script src="/static/vendor/dompurify.min.js"></script>
     <!-- T16：唯一安全渲染边界 marked → DOMPurify（加载顺序不可调换） -->
     <script src="/static/js/safe-render.js"></script>
-    <!-- COS SDK (本地托管，避免 unpkg 被墙) -->
-    <script src="/static/cos-js-sdk-v5.min.js"></script>
+    <!-- S6：不再加载 COS SDK —— 直传改由服务端签发的预签名 URL，
+         删除走服务端 DELETE /api/file，前端不持有任何对象存储凭证。 -->
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         /* FIX-D：键盘导航可见焦点环（浅色页用深靛 #4338ca） */
@@ -416,12 +416,14 @@
         const LS_PREFIX = 'fclw_';      // localStorage key 前缀
         let editingFile = null;
         let editor = null;  // CodeMirror 实例
-        let cosClient = null;
-        let stsCredential = null;
-        let bucket = '';
-        let region = '';
-        let userPrefix = '';
-        let STORAGE_BACKEND = null;  // 'cos' | 'local'
+        // S6（§3.14）：后端身份与能力由服务端在 /api/files 响应里声明，
+        // 前端不再用「临时凭证接口是否 200」猜后端，也不再把探测失败当本地模式。
+        let STORAGE_BACKEND = null;  // 'cos' | 'local' —— 服务端字段，只读
+        let STORAGE_CAPABILITIES = {   // 服务端字段，只读
+            direct_upload: false,
+            signed_url: false,
+            server_proxy: false
+        };
         let currentMode = 'edit';  // 'edit' | 'preview'
         let currentFileType = 'text';  // 'text' | 'markdown' | 'image' | 'video' | 'audio' | 'binary'
         let fileListCache = [];  // 缓存当前文件列表，供三点菜单使用
@@ -455,53 +457,29 @@
         // 登录判据只有一个：服务端 cookie 会话（上面 checkAuthBeforeRender 已探测，
         // 401 由 Auth.fetch 统一处理）。不再读 localStorage.feclaw_jwt ——
         // T18a 起该键没有写入方，拿它做门禁会把 cookie-only 用户误踢回 /login。
-        // 检测存储后端（COS / 本地）并相应初始化
+        // 首屏的唯一数据源：/api/files（后端身份随响应下发）
         initBackend();
 
         // --- 存储后端初始化 ---
 
+        // S6（§3.14）：不探测 STS。后端与能力只从 /api/files 的响应里读；
+        // 探测失败不再被当成「另一种合法模式」，页面不会用错误的读写路径继续工作。
         async function initBackend() {
-            try {
-                const res = await fetch('/api/file/sts-credential');
-
-                let data = null;
-                try { data = await res.json(); } catch (e) { /* 可能无 body */ }
-
-                // 没有任何 COS 配置 → 本地存储模式
-                // （Q3：后端此时返回 501/4xx，前端据此回退，不再视为异常）
-                const isCosReady = (res.status === 200) && data && data.credentials;
-                if (!isCosReady) {
-                    STORAGE_BACKEND = 'local';
-                    console.log('[File] 本地存储模式');
-                    updateBackendBadge();
-                    restorePathFromUrl();
-                    setTimeout(autoRestoreOnLoad, 100);
-                    return;
-                }
-
-                // COS 模式
-                STORAGE_BACKEND = 'cos';
-                stsCredential = data.credentials;
-                bucket = data.bucket;
-                region = data.region;
-                userPrefix = data.prefix;
-                cosClient = new COS({
-                    SecretId: stsCredential.secret_id,
-                    SecretKey: stsCredential.secret_key,
-                    XCosSecurityToken: stsCredential.session_token
-                });
-                console.log('[File] COS 客户端已初始化, prefix:', userPrefix);
-                updateBackendBadge();
-                restorePathFromUrl();
-            } catch (e) {
-                console.error('[File] 初始化失败:', e);
-                // 网络错误或解析失败 → 退化到本地模式
-                STORAGE_BACKEND = 'local';
-                updateBackendBadge();
-                restorePathFromUrl();
-            }
+            restorePathFromUrl();
             // 初始化完成后检查草稿
             setTimeout(autoRestoreOnLoad, 100);
+        }
+
+        // 消费服务端声明的存储契约（每次列目录都会带回来，幂等）。
+        function applyStorageContract(data) {
+            if (!data) return;
+            if (data.storage_backend) {
+                STORAGE_BACKEND = data.storage_backend;
+            }
+            if (data.capabilities) {
+                STORAGE_CAPABILITIES = data.capabilities;
+            }
+            updateBackendBadge();
         }
 
         function restorePathFromUrl() {
@@ -540,14 +518,15 @@
         }
 
         function updateBackendBadge() {
-            // 在 header 中显示后端类型
+            // 在 header 中显示后端类型（唯一来源：服务端 storage_backend）
             const el = document.getElementById('agentHash');
             if (!el) return;
+            // T16：agentHash 来自 URL（不可信），只走 textContent；徽标是固定常量 HTML
+            el.textContent = 'Agent: ' + (agentHash || '');
+            if (!STORAGE_BACKEND) return;  // 契约还没到：不臆造后端徽标
             const tag = STORAGE_BACKEND === 'local'
                 ? ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:#fff3cd;color:#856404;border-radius:4px;font-size:11px;">💾 本地存储</span>'
                 : ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:#d1ecf1;color:#0c5460;border-radius:4px;font-size:11px;">☁️ COS</span>';
-            // T16：agentHash 来自 URL（不可信），只走 textContent；徽标是固定常量 HTML
-            el.textContent = 'Agent: ' + (agentHash || '');
             el.insertAdjacentHTML('beforeend', tag);
         }
 
@@ -573,6 +552,7 @@
                 clearTimeout(timeoutId);
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 const data = await res.json();
+                applyStorageContract(data);
                 return data.files || [];
             } catch (e) {
                 if (e.name === 'AbortError') throw new Error('请求超时');
@@ -601,7 +581,8 @@
 
         // --- 草稿恢复：获取文件原始内容（含草稿检测） ---
         async function fetchVFSFileRaw(path) {
-            var url = STORAGE_BACKEND === 'local'
+            // 有签名 URL 能力的后端走 /api/file（JSON），否则由服务端代理原始字节
+            var url = !STORAGE_CAPABILITIES.signed_url
                 ? '/api/file/raw?path=' + encodeURIComponent(path) + (agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '')
                 : '/api/file?path=' + encodeURIComponent(path) + (agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '');
             var res = await fetch(url);
@@ -609,14 +590,14 @@
             return await res.text();
         }
 
-        // --- 后端无关的文件操作（根据 STORAGE_BACKEND 分派） ---
+        // --- 后端无关的文件操作（根据服务端下发的 capabilities 分派） ---
 
         async function getFilePreviewUrl(path) {
-            if (STORAGE_BACKEND === 'local') {
+            if (!STORAGE_CAPABILITIES.signed_url) {
                 const hp = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
                 return '/api/file/raw?path=' + encodeURIComponent(path) + hp;
             }
-            // COS 模式
+            // 支持预签名的后端：由服务端签发下载 URL
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -629,7 +610,7 @@
 
         async function getFileDownloadUrl(path, expires) {
             // 返回用于触发下载的 URL
-            if (STORAGE_BACKEND === 'local') {
+            if (!STORAGE_CAPABILITIES.signed_url) {
                 const hp = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
                 return '/api/file/raw?path=' + encodeURIComponent(path) + hp;
             }
@@ -646,7 +627,7 @@
         async function saveContentFile(path, content) {
             var hp = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
             // 保存文本文件
-            if (STORAGE_BACKEND === 'local') {
+            if (!STORAGE_CAPABILITIES.signed_url) {
                 const res = await fetch('/api/file?path=' + encodeURIComponent(path) + hp, {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
@@ -659,7 +640,7 @@
                 }
                 return await res.json();
             }
-            // COS 模式：原有签名 URL PUT 流程
+            // 支持预签名的后端：原有签名 URL PUT 流程
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -678,7 +659,7 @@
 
         async function uploadBinaryFile(file, path) {
             // 上传任意二进制文件
-            if (STORAGE_BACKEND === 'local') {
+            if (!STORAGE_CAPABILITIES.signed_url) {
                 const form = new FormData();
                 form.append('file', file);
                 const uploadHashP = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
@@ -693,7 +674,7 @@
                 }
                 return await res.json();
             }
-            // COS 模式：原有签名 URL PUT
+            // 支持预签名的后端：原有签名 URL PUT
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -711,30 +692,17 @@
         }
 
         async function deleteFileByApi(path) {
-            // 删除文件
-            if (STORAGE_BACKEND === 'local') {
-                const res = await fetch('/api/file?path=' + encodeURIComponent(path), {
-                    method: 'DELETE'
-                });
-                if (!res.ok) {
-                    let err = 'HTTP ' + res.status;
-                    try { const j = await res.json(); err = j.detail || err; } catch (e) {}
-                    throw new Error(err);
-                }
-                return await res.json();
-            }
-            // COS 模式：原有 COS SDK
-            const key = userPrefix + path;
-            return new Promise((resolve, reject) => {
-                cosClient.deleteObject({
-                    Bucket: bucket,
-                    Region: region,
-                    Key: key
-                }, function(err, data) {
-                    if (err) reject(new Error(err.message));
-                    else resolve(data);
-                });
+            // S6：删除统一走服务端 DELETE /api/file（local / COS 同一实现）。
+            // 前端不再持有 COS SDK 与 STS 凭证，也就不存在「按猜出来的后端走错路径」。
+            const res = await fetch('/api/file?path=' + encodeURIComponent(path), {
+                method: 'DELETE'
             });
+            if (!res.ok) {
+                let err = 'HTTP ' + res.status;
+                try { const j = await res.json(); err = j.detail || err; } catch (e) {}
+                throw new Error(err);
+            }
+            return await res.json();
         }
 
         // --- 文件列表 ---
@@ -778,7 +746,7 @@
                 <div class="file-item" data-path="${escapeAttr(f.path)}" onclick="navigate(this.dataset.path)" style="cursor:pointer">
                     <span class="icon">📁</span>
                     <span class="name">${htmlName}</span>
-                    <span class="size">${formatSize(f.size)}</span>
+                    <span class="size">${escapeHtml(f.size_text || '-')}</span>
                 </div>`;
                 }
                 // 文件：名称可点击 + 三点按钮
@@ -788,31 +756,10 @@
                     <div class="file-item-wrap" data-path="${escapeAttr(f.path)}" onclick="openFile(this.dataset.path)">
                         <span class="name">${htmlName}</span>
                     </div>
-                    <span class="size">${formatSize(f.size)}</span>
+                    <span class="size">${escapeHtml(f.size_text || '-')}</span>
                     <button class="three-dot-btn" data-path="${escapeAttr(f.path)}" onclick="event.stopPropagation();toggleDotMenu(event, this.dataset.path)" title="更多操作">⋯</button>
                 </div>`;
             }).join('');
-        }
-
-        function formatSize(bytes) {
-            if (bytes === 0) return '-';
-            const k = 1024;
-            const sizes = ['B', 'KB', 'MB', 'GB'];
-            const i = Math.floor(Math.log(bytes) / Math.log(k));
-            return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-        }
-
-        function formatTime(isoStr) {
-            if (!isoStr) return '-';
-            try {
-                const d = new Date(isoStr);
-                if (isNaN(d.getTime())) return isoStr;
-                const pad = n => String(n).padStart(2, '0');
-                return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
-                    + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
-            } catch (e) {
-                return isoStr;
-            }
         }
 
         function isReadonlyPath() {
@@ -1072,9 +1019,10 @@
             document.getElementById('dotMenuFileName').textContent = '📄 ' + fileInfo.name;
             // T16：文件元信息用 textContent + 固定 <br>，不拼接 innerHTML
             const metaEl = document.getElementById('dotMenuMeta');
-            metaEl.textContent = '修改时间: ' + formatTime(fileInfo.updated_at);
+            // S6：时间/大小都是服务端算好的可显示文本（含时区），前端不再本地格式化
+            metaEl.textContent = '修改时间: ' + (fileInfo.updated_at_text || fileInfo.created_at_text || '-');
             metaEl.appendChild(document.createElement('br'));
-            metaEl.appendChild(document.createTextNode('文件大小: ' + formatSize(fileInfo.size)));
+            metaEl.appendChild(document.createTextNode('文件大小: ' + (fileInfo.size_text || '-')));
 
             // 定位面板
             const btn = event.currentTarget;
