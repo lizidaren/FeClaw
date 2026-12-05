@@ -538,7 +538,11 @@ class ChatService:
             yield ChatEvent(type=ChatEventType.PIPELINE, content="🤔 正在准备...")
 
             if agent_status == "pending":
-                _run_outcome = "succeeded"
+                # 修正（2026-12-06，实机发现）：原先把「Agent 未初始化」写成
+                # outcome=succeeded，前端显示「已完成」、run 账本也记成功；实际是
+                # 前置条件不满足、没有回答用户请求。改为 failed + 明确 error_code，
+                # 与「失败不假成功」的 T05 契约一致（R3b 的 _FAILED_OUTCOMES 会透传）。
+                _run_outcome = "failed"
                 yield ChatEvent(
                     type=ChatEventType.TEXT,
                     content=AGENT_PENDING_PROMPT
@@ -547,7 +551,8 @@ class ChatService:
                     type=ChatEventType.DONE,
                     content=AGENT_PENDING_PROMPT,
                     metadata={"channel": self.channel, "agent_status": "pending",
-                              "outcome": "succeeded", "history_persisted": False}
+                              "outcome": "failed", "error_code": "agent_not_initialized",
+                              "retryable": False, "history_persisted": False}
                 )
                 return
 
