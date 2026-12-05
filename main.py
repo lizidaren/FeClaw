@@ -7,6 +7,8 @@ import asyncio
 import logging
 import os
 
+import app_runtime
+
 # ── 进程级补丁（logging / COS / SQL 日志过滤器 / DNS）─────────────────────
 # R1a：这些副作用属于「进程」，不属于「某个 app」。全部收进幂等函数并加 once
 # 守卫，使 create_app() 可以被任意次调用而不重复安装（尤其 COS StreamBody.read
@@ -135,6 +137,13 @@ async def lifespan(app: FastAPI):
         yield
         return
 
+    # B2：本次 lifespan 归属的 runtime（create_app 写入 app.state）。正常启动的
+    # init_db / schema 检查 / 模板 seed / 两个 cleanup 协程都走它；进程级单例
+    # （wechat / Coprocessor / FUSE / DNS / 全局 close）语义保持不变（交给 B4）。
+    runtime = getattr(app.state, "runtime", None)
+    if runtime is None:
+        runtime = app_runtime.get_runtime()
+
     from services.wechat_service import wechat_service
 
     # 启动时
@@ -199,14 +208,14 @@ async def lifespan(app: FastAPI):
 
     # 初始化数据库：init_db 只建缺失的表（新部署），**不**升级既有表；
     # 所有模型注册由 models.database.load_all_models() 统一负责。
-    init_db()
+    runtime.db.init_db()
     logger.info("Database initialized")
 
     # T20a：只读版本提示 —— 启动期不修库；版本不符时 /ready 返回 503，
     # 由运维显式跑迁移（--plan 预览 / --apply 执行）。
     try:
         from services.schema_version import SCHEMA_VERSION, current_version
-        _schema_ver = current_version(engine)
+        _schema_ver = current_version(runtime.db.engine)
         if _schema_ver is None or int(_schema_ver) < int(SCHEMA_VERSION):
             logger.warning(
                 "[Schema] 数据库 schema 版本=%s，期望=%s；请运行 "
@@ -265,7 +274,7 @@ async def lifespan(app: FastAPI):
     # 种子内置模板
     try:
         from services.template_manager import TemplateManager
-        seed_db = SessionLocal()
+        seed_db = runtime.db.session_factory()
         try:
             seeded = TemplateManager.seed_builtin_templates(seed_db)
             if seeded:
@@ -354,7 +363,7 @@ async def lifespan(app: FastAPI):
         while True:
             await asyncio.sleep(3600)  # 每小时
             try:
-                db = SessionLocal()
+                db = runtime.db.session_factory()
                 try:
                     deleted = cleanup_expired_references(db)
                     if deleted:
@@ -379,20 +388,16 @@ async def lifespan(app: FastAPI):
                 logger.warning(f"Periodic tool log cleanup failed: {e}")
             await asyncio.sleep(86400)  # 每天
 
-    cleanup_task = asyncio.create_task(periodic_share_ref_cleanup())
-    tool_log_cleanup_task = asyncio.create_task(periodic_tool_log_cleanup())
+    # B2：纳入本 app 的 TaskSupervisor（create_task 自动 copy_context，shutdown
+    # 时统一 cancel+await），关闭一个 app 不影响另一个 app 的任务。
+    runtime.tasks.spawn(periodic_share_ref_cleanup())
+    runtime.tasks.spawn(periodic_tool_log_cleanup())
 
     try:
         yield
     finally:
-        # 取消定期清理任务
-        cleanup_task.cancel()
-        tool_log_cleanup_task.cancel()
-        for task in (cleanup_task, tool_log_cleanup_task):
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        # B2：cancel + await 本 app 监管的全部后台任务（替代上面两个裸任务的手工取消）。
+        await runtime.tasks.shutdown()
 
         # Agent V2: 停止所有协处理器
         try:
@@ -545,9 +550,18 @@ def _schema_meta_module():
 
 
 def _ready_engine():
-    """返回要检查的数据库引擎（测试可替换）。"""
-    from models.database import engine as _engine
-    return _engine
+    """返回要检查的数据库引擎（B2：按当前 Runtime 解析，测试可替换）。
+
+    /ready 经 ``asyncio.to_thread(collect_readiness)`` 在线程内调用；to_thread
+    自动 copy_context，因此 ``get_runtime()`` 解析到该请求所属 app 的 runtime，
+    等价于 ``request.app.state.runtime.db.engine``。冷启动 runtime 的 db=None
+    时回落模块级默认 engine（与旧行为一致）。
+    """
+    rt = app_runtime.get_runtime()
+    if rt.db is not None:
+        return rt.db.engine
+    from models.database import engine as _default_engine
+    return _default_engine
 
 
 def _check_database(engine) -> dict:
@@ -907,6 +921,7 @@ def create_app(
     static_dir=None,
     desktop_enabled=None,
     start_background_tasks=True,
+    runtime=None,
 ):
     """构造并返回一个新的 FastAPI 应用（R1a 应用组装工厂）。
 
@@ -918,6 +933,8 @@ def create_app(
         desktop_enabled: 是否挂载 client_ws（影响路由表）。
         start_background_tasks: False → lifespan 完全空转（测试 app），不启动
             真实 DB/DNS/FUSE/微信/后台任务。默认 True 保留生产行为。
+        runtime: 显式注入的 ``app_runtime.Runtime``；None 构造生产默认 runtime
+            （只消费、不重放进程级补丁，不重复建 MySQL engine）。
 
     每次调用都返回全新实例：routes / user_middleware / state / lifespan_context
     互相独立，关闭一个 app 的 app 级资源不影响另一个。
@@ -926,6 +943,11 @@ def create_app(
     install_process_patches()
     # 确定性工具 bootstrap：与路由模式解耦，重复调用 no-op。
     bootstrap_builtin_tools()
+
+    # B2：显式 runtime 注入；None 构造生产默认（复用模块级 _default_db，不重放
+    # 进程级补丁，也不重复建 MySQL engine）。
+    if runtime is None:
+        runtime = app_runtime.create_default_runtime()
 
     app_mode = _resolve_app_mode(mode)
 
@@ -958,6 +980,7 @@ def create_app(
     application.state.start_background_tasks = bool(start_background_tasks)
     application.state.desktop_enabled = bool(desktop_enabled)
     application.state.expose_docs = bool(expose_docs)
+    application.state.runtime = runtime
 
     # ── 中间件（顺序即契约：CORS → NoCache → 安全响应头）──
     application.add_middleware(
@@ -1033,6 +1056,20 @@ def create_app(
         if desktop_enabled:
             logger.info("Client WS relay enabled (desktop + mobile)")
         logger.info("Upload session router registered")
+
+    # ── 纯 ASGI Runtime context middleware（B2）──
+    # 注册顺序固定：三条 R1a 中间件（CORS / NoCache / security headers）已按既有
+    # 顺序注册完，这里把 context middleware 作为**最外层**包装
+    # build_middleware_stack() 的返回值。它不进入 user_middleware / routes，故
+    # R1a 的 user_middleware==3 与 normal 285 / cold 17 路由指纹逐字节不变。
+    _mw_count = len(application.user_middleware)
+    _inner_stack = application.build_middleware_stack()
+    application.middleware_stack = app_runtime.RuntimeContextMiddleware(
+        _inner_stack, runtime=runtime
+    )
+    assert len(application.user_middleware) == _mw_count
+    assert isinstance(application.middleware_stack, app_runtime.RuntimeContextMiddleware)
+    assert application.middleware_stack.runtime is runtime
 
     return application
 

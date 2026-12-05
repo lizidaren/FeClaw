@@ -1106,8 +1106,11 @@ class VectorSearchService:
                     })
 
         # 3. kaoxiang 考向结构化数据查询（独立 SQLite，不依赖主数据库）
+        # B2：路径与 ``Runtime.kaoxiang`` 的 KaoXiangDatabase 合并，统一从当前
+        # Runtime 取（不再用 __file__ 派生硬编码 data/kaoxiang.db，别留两套路径）。
         try:
-            kd_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'kaoxiang.db')
+            from app_runtime import get_runtime
+            kd_path = get_runtime().kaoxiang_db_path
             if os.path.exists(kd_path):
                 import sqlite3
                 conn = sqlite3.connect(kd_path)
