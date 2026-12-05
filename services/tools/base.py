@@ -50,6 +50,11 @@ class Step:
     tool_call_id: Optional[str] = None  # 工具调用 ID（用于关联 tool_call ↔ tool_result 写入 ChatHistory）
 
 
+def _isoformat(value) -> str:
+    """``updated_at`` → 稳定字符串（None 用空串），用于配置 revision 摘要。"""
+    return value.isoformat() if value else ""
+
+
 # 默认配置
 DEFAULT_CONFIG = {
     'heartbeat.interval': 900,  # 15分钟
@@ -59,6 +64,45 @@ DEFAULT_CONFIG = {
     'show_tool_calls': False,
     'deep_thinking': False,
 }
+
+
+class ConfigReadError(RuntimeError):
+    """配置读取失败（如数据库不可用）。
+
+    S4（FRONTEND-CONTRACT §3.7/§5.1）：``get_effective_config()`` 过去在 DB 异常时
+    **回落 ``DEFAULT_CONFIG`` 并当作成功返回**，调用方无法区分「数据库里确实没配」
+    与「数据库炸了」，于是界面照常显示「已生效配置」。现在失败一律抛本异常，
+    调用方必须把它表达出来（``ok:false`` + ``source:"error"``），不得回落默认值冒充。
+    """
+
+    error_code = "config_read_error"
+
+    def __init__(self, message: str, *, error_code: Optional[str] = None):
+        super().__init__(message)
+        if error_code:
+            self.error_code = error_code
+
+
+class EffectiveConfig(dict):
+    """``get_effective_config()`` 的返回值。
+
+    仍然是 ``dict``（旧调用方 ``cfg[key]`` / ``dict(cfg)`` 行为不变），额外携带
+    来源与版本元信息：
+
+    * ``source``：聚合来源。``"db"`` = 至少一项来自数据库；
+      ``"default"`` = 全部是 ``DEFAULT_CONFIG``（库里确实没有配置）。
+      读取失败时**不会**返回本对象，而是抛 :class:`ConfigReadError`。
+    * ``sources``：逐键来源 ``{"<key>": "db"|"default"}``。
+    * ``revision``：本次实际生效的数据库行 ``(key, value, updated_at)`` 的稳定摘要；
+      同一份数据多次读取结果相同，用于乐观并发（草稿 ``base_revision``）。
+    """
+
+    def __init__(self, data=None, *, source: str = "db",
+                 sources: Optional[dict] = None, revision: str = ""):
+        super().__init__(data or {})
+        self.source = source
+        self.sources = dict(sources or {})
+        self.revision = revision
 
 
 class AgentToolsServiceBase:
@@ -376,14 +420,28 @@ class AgentToolsServiceBase:
         finally:
             db.close()
 
-    def get_effective_config(self, channel: str = None) -> dict:
-        """获取有效配置（合并默认值 + 全局 + agent + 渠道配置）"""
+    def get_effective_config(self, channel: str = None) -> EffectiveConfig:
+        """获取有效配置（合并默认值 + 全局 + agent + 渠道配置）。
+
+        S4 契约（FRONTEND-CONTRACT §3.7/§5.1）：
+
+        * 成功时返回 :class:`EffectiveConfig`，带 ``source`` / ``sources`` /
+          ``revision``；``sources[key] == "default"`` 表示该键在数据库里没有配置，
+          用的是默认值（不是从 DB 读到了默认值）。
+        * **失败时抛** :class:`ConfigReadError`，绝不回落 ``DEFAULT_CONFIG`` 冒充成功；
+          调用方必须把失败表达出来。
+        """
         from models.database import AgentConfig, SessionLocal
 
         result = dict(DEFAULT_CONFIG)
+        # 默认值先全部标成 default；被数据库行覆盖后再改成 db。
+        sources = {key: "default" for key in result}
+        # 本次实际生效的数据库行，用于 revision 稳定摘要。
+        applied = []
 
-        db = SessionLocal()
+        db = None
         try:
+            db = SessionLocal()
             null_global = db.query(AgentConfig).filter(
                 AgentConfig.key.like("global/%"),
                 AgentConfig.agent_hash == None
@@ -392,6 +450,8 @@ class AgentToolsServiceBase:
                 original_key = cfg.key.replace("global/", "")
                 if cfg.value:
                     result[original_key] = self._parse_config_value(cfg.value, original_key)
+                    sources[original_key] = "db"
+                    applied.append((cfg.key, cfg.value, _isoformat(cfg.updated_at)))
 
             old_global = db.query(AgentConfig).filter(
                 AgentConfig.key.like("config.global.%"),
@@ -401,6 +461,8 @@ class AgentToolsServiceBase:
                 original_key = cfg.key.replace("config.global.", "")
                 if cfg.value and original_key not in result:
                     result[original_key] = self._parse_config_value(cfg.value, original_key)
+                    sources[original_key] = "db"
+                    applied.append((cfg.key, cfg.value, _isoformat(cfg.updated_at)))
 
             if self.agent_hash:
                 prefix = f"agents/{self.agent_hash}/"
@@ -412,6 +474,8 @@ class AgentToolsServiceBase:
                     original_key = cfg.key.replace(prefix, "")
                     if cfg.value:
                         result[original_key] = self._parse_config_value(cfg.value, original_key)
+                        sources[original_key] = "db"
+                        applied.append((cfg.key, cfg.value, _isoformat(cfg.updated_at)))
 
             if channel:
                 channel_prefix = f"channels/{channel}/"
@@ -422,13 +486,28 @@ class AgentToolsServiceBase:
                     original_key = cfg.key.replace(channel_prefix, "")
                     if cfg.value:
                         result[original_key] = self._parse_config_value(cfg.value, original_key)
+                        sources[original_key] = "db"
+                        applied.append((cfg.key, cfg.value, _isoformat(cfg.updated_at)))
 
-            return result
+            import hashlib
+            import json as _json
+            revision = hashlib.sha256(
+                _json.dumps(sorted(applied), ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16]
+            return EffectiveConfig(
+                result,
+                source="db" if applied else "default",
+                sources=sources,
+                revision=revision,
+            )
         except Exception as e:
+            # 绝不再 `return dict(DEFAULT_CONFIG)`：那会让调用方把「DB 故障」
+            # 当成「配置有效」，界面显示一个从未生效的配置。
             logger.error(f"get_effective_config DB error: {e}")
-            return dict(DEFAULT_CONFIG)
+            raise ConfigReadError(f"读取配置失败: {e}") from e
         finally:
-            db.close()
+            if db is not None:
+                db.close()
 
     def _parse_config_value(self, value_str: str, key: str) -> Any:
         """解析配置值字符串，根据默认值类型推断目标类型"""

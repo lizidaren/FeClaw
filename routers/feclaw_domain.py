@@ -1682,9 +1682,30 @@ async def initialize_agent_api(request: Request, body: InitializeRequest, user: 
 
 # ==================== 配置管理 API ====================
 
+def _settings_revision(global_cfg, web_cfg, wechat_cfg, sr_enabled) -> str:
+    """S4：全局/渠道配置 + sr_enabled 的稳定 revision（乐观并发用）。"""
+    import hashlib
+    import json as _json
+
+    parts = {
+        "global": getattr(global_cfg, "revision", ""),
+        "web": getattr(web_cfg, "revision", ""),
+        "wechat": getattr(wechat_cfg, "revision", ""),
+        "sr_enabled": bool(sr_enabled),
+    }
+    blob = _json.dumps(parts, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
 @router.get("/api/settings")
 async def get_settings_api(request: Request, user: User = Depends(get_current_user)) -> dict:
-    """获取所有配置（JWT 鉴权）"""
+    """获取所有配置（JWT 鉴权）。
+
+    S4 契约（FRONTEND-CONTRACT §3.7 / §5.1）：旧字段 ``global/web/wechat/sr_enabled``
+    全部保留；新增 ``ok`` / ``source`` / ``revision``。读取失败时**不再**返回一份
+    「带默认值的假配置」：``ok:false`` + ``source:"error"`` + ``error_code``，
+    ``global/web/wechat`` 为 ``null``（不知道 ≠ 默认值）。
+    """
     agent_hash = extract_hash_from_host(_get_domain(request))
     if not agent_hash:
         pass  # HTTPException already imported at module level
@@ -1705,21 +1726,51 @@ async def get_settings_api(request: Request, user: User = Depends(get_current_us
     from services.agent_tools_service import AgentToolsService
     service = AgentToolsService(agent_hash)
 
-    # 获取全局配置
-    global_config = service.get_effective_config()
+    try:
+        # 获取全局配置
+        global_config = service.get_effective_config()
 
-    # 获取 Web 渠道配置
-    web_config = service.get_effective_config("web")
+        # 获取 Web 渠道配置
+        web_config = service.get_effective_config("web")
 
-    # 获取微信渠道配置
-    wechat_config = service.get_effective_config("wechat")
+        # 获取微信渠道配置
+        wechat_config = service.get_effective_config("wechat")
+    except Exception as exc:
+        # get_effective_config 失败时抛 ConfigReadError（不再回落默认值）；
+        # 这里必须把它表达出来，而不是 200 + 一份看似正常的默认配置。
+        # 响应体只给固定文案（异常原文可能含 DSN / 口令，只进服务端日志）。
+        logger.error("[settings] 读取配置失败 agent=%s: %s", agent_hash, exc)
+        return {
+            "global": None,
+            "web": None,
+            "wechat": None,
+            "sr_enabled": _sr_enabled,
+            "ok": False,
+            "source": "error",
+            "revision": None,
+            "error_code": getattr(exc, "error_code", "config_read_error"),
+            "message": "配置读取失败：服务端存储不可用（详见服务端日志）",
+        }
+
+    source = "default" if all(
+        getattr(cfg, "source", "default") == "default"
+        for cfg in (global_config, web_config, wechat_config)
+    ) else "db"
 
     return {
-        "global": global_config,
-        "web": web_config,
-        "wechat": wechat_config,
-        "sr_enabled": _sr_enabled
+        "global": dict(global_config),
+        "web": dict(web_config),
+        "wechat": dict(wechat_config),
+        "sr_enabled": _sr_enabled,
+        "ok": True,
+        "source": source,
+        "revision": _settings_revision(
+            global_config, web_config, wechat_config, _sr_enabled
+        ),
+        "error_code": None,
+        "message": "",
     }
+
 
 
 class SettingsUpdateRequest(BaseModel):
