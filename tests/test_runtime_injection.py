@@ -368,3 +368,131 @@ def test_ready_engine_and_cold_runtime_db_none(tmp_path):
             s.close()
     finally:
         app_runtime.reset_runtime(tok)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Commit 2 — file_lock_db_path / vector_root 两条路径 + config
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_config_path_defaults_and_default_runtime():
+    """config 三条路径默认值保持现状；create_default_runtime 读取 config。"""
+    import os
+    import config as config_mod
+    import app_runtime
+    from config import settings
+
+    repo_root = os.path.dirname(os.path.abspath(config_mod.__file__))
+    assert settings.FECLAW_FILE_LOCK_DB == "/tmp/feclaw_file_locks.db"
+    assert settings.VECTOR_ROOT == os.path.join(repo_root, "data", "vectors")
+    assert settings.FECLAW_KAOXIANG_DB == os.path.join(repo_root, "data", "kaoxiang.db")
+
+    default = app_runtime.create_default_runtime()
+    assert default.file_lock_db_path == settings.FECLAW_FILE_LOCK_DB
+    assert default.vector_root == settings.VECTOR_ROOT
+    assert default.kaoxiang_db_path == settings.FECLAW_KAOXIANG_DB
+    assert default.kaoxiang.db_path == default.kaoxiang_db_path
+
+
+def test_paths_isolated_lock_and_vectors(tmp_path):
+    """tmp_path 下出现 lock db 与 vectors；真实 C:\\tmp 锁库 / repo/data/vectors
+    的 mtime 前后不变（v1.2 §A.1）。"""
+    import os
+    import app_runtime
+    from config import settings
+    from services.file_locker import DistributedFileLock
+    from services.vector_search_service import NumpyVecStorage
+
+    rt = app_runtime.create_test_runtime(tmp_path / "paths")
+
+    # 真实路径（生产默认）的前态。Windows 上 /tmp/... → C:\tmp\...
+    real_lock = os.path.abspath(settings.FECLAW_FILE_LOCK_DB)
+    real_vectors = settings.VECTOR_ROOT
+    lock_existed = os.path.exists(real_lock)
+    lock_mtime = os.path.getmtime(real_lock) if lock_existed else None
+    vec_existed = os.path.isdir(real_vectors)
+    vec_mtime = os.path.getmtime(real_vectors) if vec_existed else None
+
+    tok = app_runtime.set_runtime(rt)
+    try:
+        lock = DistributedFileLock()                       # 8 个调用点同款：无参
+        assert lock._db_path == rt.file_lock_db_path
+        storage = NumpyVecStorage()
+        assert storage.vector_root == rt.vector_root
+    finally:
+        app_runtime.reset_runtime(tok)
+
+    assert os.path.exists(rt.file_lock_db_path)            # tmp_path 下出现 lock db
+    assert os.path.isdir(rt.vector_root)                   # tmp_path 下出现 vectors 目录
+    # 真实路径未被触碰（不存在则仍不存在，存在则 mtime 不变）。
+    assert os.path.exists(real_lock) == lock_existed
+    if lock_existed:
+        assert os.path.getmtime(real_lock) == lock_mtime
+    assert os.path.isdir(real_vectors) == vec_existed
+    if vec_existed:
+        assert os.path.getmtime(real_vectors) == vec_mtime
+
+
+def test_vector_search_service_construction_uses_runtime_vector_root(tmp_path, monkeypatch):
+    """VectorSearchService() 在 numpy 后端下用 runtime.vector_root，不写真实目录。"""
+    import os
+    import app_runtime
+    from config import settings
+    import services.vector_search_service as vss
+
+    monkeypatch.setattr(settings, "VECTOR_STORAGE_BACKEND", "numpy")
+    rt = app_runtime.create_test_runtime(tmp_path / "vss")
+    real_vectors = settings.VECTOR_ROOT
+    vec_existed = os.path.isdir(real_vectors)
+    vec_mtime = os.path.getmtime(real_vectors) if vec_existed else None
+
+    tok = app_runtime.set_runtime(rt)
+    try:
+        svc = vss.VectorSearchService()
+    finally:
+        app_runtime.reset_runtime(tok)
+
+    assert isinstance(svc.storage, vss.NumpyVecStorage)
+    assert svc.storage.vector_root == rt.vector_root
+    assert os.path.isdir(rt.vector_root)
+    assert os.path.isdir(real_vectors) == vec_existed
+    if vec_existed:
+        assert os.path.getmtime(real_vectors) == vec_mtime
+
+
+def test_file_locker_call_sites_are_all_no_arg():
+    """8 个 DistributedFileLock 调用点全部无参 → 默认解析到 Runtime 即够，
+    无需逐个改调用点（sandbox_manager 类级单例留 B4 登记）。"""
+    import os
+    import re
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    files = [
+        os.path.join(repo, "services", "sandbox_manager.py"),
+        os.path.join(repo, "services", "virtual_filesystem.py"),
+    ]
+    pat = re.compile(r"DistributedFileLock\s*\(([^)]*)\)")
+    calls = []
+    for path in files:
+        with open(path, "r", encoding="utf-8") as fh:
+            for m in pat.finditer(fh.read()):
+                calls.append((os.path.basename(path), m.group(1).strip()))
+    assert len(calls) == 8, calls
+    assert all(arg == "" for _, arg in calls), calls
+
+
+def test_file_locker_explicit_path_override(tmp_path):
+    """显式 db_path 仍优先（向后兼容），不读 Runtime 路径。"""
+    import os
+    import app_runtime
+    from services.file_locker import DistributedFileLock
+
+    custom = os.fspath(tmp_path / "explicit_locks.db")
+    tok = app_runtime.set_runtime(
+        app_runtime.Runtime(file_lock_db_path="SHOULD_NOT_BE_USED")
+    )
+    try:
+        lock = DistributedFileLock(db_path=custom)
+    finally:
+        app_runtime.reset_runtime(tok)
+    assert lock._db_path == custom
+    assert os.path.exists(custom)

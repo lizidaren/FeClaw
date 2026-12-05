@@ -23,7 +23,14 @@ class DistributedFileLock:
     - 锁键: user_id + file_path
     """
 
-    def __init__(self, db_path: str = "/tmp/feclaw_file_locks.db"):
+    def __init__(self, db_path: str = None):
+        # B2：显式路径注入（v1.2 §A.1）。8 个调用点全部无参，默认解析到当前
+        # Runtime 的 file_lock_db_path；生产无 ContextVar 时回落生产默认路径，
+        # 与历史硬编码 /tmp/feclaw_file_locks.db 等价。裸 sqlite3，不用
+        # SessionLocal 委托（硬套会得到「看起来接了、其实仍写真实路径」的假隔离）。
+        if db_path is None:
+            from app_runtime import get_runtime
+            db_path = get_runtime().file_lock_db_path
         self._db_path = db_path
         self._local = threading.local()
 
@@ -49,6 +56,8 @@ class DistributedFileLock:
     def _get_conn(self) -> sqlite3.Connection:
         """获取线程本地的数据库连接"""
         if not hasattr(self._local, "conn") or self._local.conn is None:
+            # 连接同样走 self._db_path（__init__ 已从 Runtime 解析），与 CREATE
+            # TABLE 用同一条路径，无第二处硬编码。
             self._local.conn = sqlite3.connect(self._db_path, check_same_thread=False)
         return self._local.conn
 

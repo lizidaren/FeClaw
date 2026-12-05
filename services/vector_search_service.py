@@ -541,18 +541,20 @@ def _match_filter(metadata: dict, filter: dict) -> bool:
 class NumpyVecStorage(VectorStorage):
     """纯文件系统 + numpy 向量存储后端（零 C 扩展、零数据库）"""
 
-    VECTOR_ROOT = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "data", "vectors"
-    )
-
-    def __init__(self):
-        os.makedirs(self.VECTOR_ROOT, exist_ok=True)
+    def __init__(self, vector_root: str = None):
+        # B2：路径显式注入（v1.2 §A.1），实例属性而非 import 期类属性。从当前
+        # Runtime 取；生产无 ContextVar 时回落到与历史类属性相同的
+        # <repo>/data/vectors（config.VECTOR_ROOT 默认），生产行为不变。
+        if vector_root is None:
+            from app_runtime import get_runtime
+            vector_root = get_runtime().vector_root
+        self.vector_root = vector_root
+        os.makedirs(self.vector_root, exist_ok=True)
 
     def _index_dir(self, index: str) -> str:
         """每个 index 一个目录"""
         _validate_index(index)
-        return os.path.join(self.VECTOR_ROOT, index)
+        return os.path.join(self.vector_root, index)
 
     def _lock_path(self, index: str) -> str:
         return os.path.join(self._index_dir(index), ".lock")

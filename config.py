@@ -121,6 +121,23 @@ class Settings(BaseSettings):
     # 向量存储后端: "cos"（腾讯云）或 "numpy"（本地回退）
     VECTOR_STORAGE_BACKEND: str = "numpy"
 
+    # ── 独立路径（R1b-B2：Runtime 显式注入；默认值保持现状，生产行为不变）──
+    # 文件锁 SQLite：历史 services/file_locker.py 硬编码 /tmp/feclaw_file_locks.db
+    # （Windows 实测写入 C:\tmp\feclaw_file_locks.db）。它用裸 sqlite3，不走
+    # SQLAlchemy；real_db 的 sys.modules 扫描也扫不到，必须由 Runtime 路径注入。
+    FECLAW_FILE_LOCK_DB: str = "/tmp/feclaw_file_locks.db"
+    # Numpy 向量存储根目录：历史 vector_search_service.py 用 __file__ 派生
+    # <repo>/data/vectors。REPO 根即本文件所在目录。
+    VECTOR_ROOT: str = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data", "vectors"
+    )
+    # 考向独立 SQLite：历史 kaoxiang_models.py / vector_search_service.py 用
+    # __file__ 派生 <repo>/data/kaoxiang.db；Runtime.kaoxiang 与直接 sqlite3
+    # 读取共用同一条路径，别留两套路径。
+    FECLAW_KAOXIANG_DB: str = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data", "kaoxiang.db"
+    )
+
     # TOTP 安全策略
     # Q21/M17：此开关原意是「False=可通过 TOTP 访问任何 Agent」，但自 Q19/C2 起
     # TOTP 归属已**无条件强制**（generate 只对 owner 签发、JWT 绑定 agent_hash 子域），
