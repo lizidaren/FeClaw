@@ -573,6 +573,17 @@ READY_R8_EXPAND_HINT = (
     "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r8 expand 步骤"
 )
 
+# R10a：R9 的外部投递账本表 ``reply_deliveries`` 由同一入口的 r9 expand 步骤
+# 建立（CREATE TABLE）。``FECLAW_REPLY_DELIVERY`` 开启后，发送边界先写 pending
+# 再发送；缺表时账本不可用会**退化到「直接发送」**（``dispatch_once`` 的降级
+# 路径），等于静默关掉幂等。这里并列新增一项只读存在性检查，缺表 ⇒ 503 +
+# r9 expand 指引；不改既有 execution_ledger / approval_ledger / interrupt_ledger
+# 的 required_tables 与迁移指引，也不改路由表/顺序/进程补丁/lifespan。
+READY_REPLY_DELIVERY_TABLES = ("reply_deliveries",)
+READY_R9_EXPAND_HINT = (
+    "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r9 expand 步骤"
+)
+
 # schema_version 由 T20（独立版本迁移）落地。T20a 后这里读 services.schema_version
 # 的 SCHEMA_VERSION / CRITICAL_COLUMNS 作单一权威；表尚未落地时仍是**可选**检查：
 # /ready 会如实报告 version_state="absent"，结构（关键表/关键列）仍然判定。
@@ -783,6 +794,19 @@ def _check_interrupt_ledger(engine) -> dict:
     )
 
 
+def _check_reply_delivery_ledger(engine) -> dict:
+    """R10a：R9 外部投递账本表 ``reply_deliveries`` 的轻量只读存在性检查。
+
+    与既有三个账本检查并列、同样只在 DB 可达时执行；缺表 ⇒ 503，``hint`` 明确
+    写 r9 expand 步骤（否则 ``FECLAW_REPLY_DELIVERY`` 开启后账本不可用会退化到
+    直接发送，幂等被静默关闭）。只用 inspector 读表名，绝不建表/修库，异常只回
+    **类名**，不回显 DSN/口令/堆栈/异常文本。
+    """
+    return _check_optional_tables(
+        engine, READY_REPLY_DELIVERY_TABLES, READY_R9_EXPAND_HINT,
+    )
+
+
 def _storage_backend_name() -> str:
     mode = str(getattr(settings, "STORAGE_MODE", "auto") or "auto").lower()
     if mode in ("local", "cos"):
@@ -852,6 +876,10 @@ def collect_readiness() -> dict:
     }
     # R8b：IRQ 通知去重表存在性（并列一项；缺表 ⇒ 503 + r8 expand 指引）
     checks["interrupt_ledger"] = _check_interrupt_ledger(engine) if checks["database"]["ok"] else {
+        "ok": False, "skipped": True, "reason": "database-unavailable",
+    }
+    # R10a：R9 外部投递账本表存在性（并列一项；缺表 ⇒ 503 + r9 expand 指引）
+    checks["reply_delivery_ledger"] = _check_reply_delivery_ledger(engine) if checks["database"]["ok"] else {
         "ok": False, "skipped": True, "reason": "database-unavailable",
     }
     checks["storage"] = _check_storage()
