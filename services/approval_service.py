@@ -231,6 +231,20 @@ class DispatchDecision:
     request: Optional[ApprovalRequest] = None
 
 
+@dataclass(frozen=True)
+class _RunWait:
+    """R8a：等待审批期间 run 的期望状态（单写者恢复凭据，不落库）。
+
+    ``version`` 是 ``enter_waiting_approval`` 成功后的 run version
+    （= 进入前的 expected_version + 1）。恢复/取消都用它做条件 UPDATE，
+    保证重复恢复只生效一次。
+    """
+
+    run_id: str
+    version: int
+    owner: str
+
+
 # ========== ApprovalService 单例 ==========
 
 class ApprovalService:
@@ -248,10 +262,14 @@ class ApprovalService:
 
     def __init__(self, session_factory: Optional[Callable[[], Any]] = None,
                  clock: Optional[Callable[[], float]] = None,
-                 cache_ttl: float = 5.0):
+                 cache_ttl: float = 5.0,
+                 execution_store: Optional[Any] = None):
         self._session_factory = session_factory
         self._clock = clock or time.time
         self.cache_ttl = max(0.0, float(cache_ttl))
+        # R8a：ExecutionStore 由调用方显式注入（Duck-typed；本模块不 import 它，
+        # 避免依赖环，也保证缺省 None 时现有执行路径逐字不变 —— 不虚构 waiting）。
+        self._execution_store = execution_store
         # 兼容 app_runtime 的登记说明：_instance / _requests / _cleanup_task 仍在，
         # 但 _requests 已**不是**权威，只是 DTO 缓存 + 进程内 payload 暂存。
         self._requests: Dict[str, ApprovalRequest] = {}
@@ -280,6 +298,59 @@ class ApprovalService:
     def _model(self):
         from models.approval_record import ApprovalRecord
         return ApprovalRecord
+
+    # ---------- ExecutionStore 衔接（R8a：仅显式注入时启用） ----------
+
+    @staticmethod
+    def _store_module():
+        """按需取 ``services.execution_store``（只用于识别取消优先异常；无硬 import）。"""
+        try:
+            from services import execution_store as _es
+            return _es
+        except Exception:  # pragma: no cover - 模块不可用时保持旧路径
+            return None
+
+    def _waiting_transition_enabled(self, run_id, run_expected_version,
+                                    run_owner) -> bool:
+        """是否把 run 真正置 waiting_approval（三者齐备 + 显式注入 store）。
+
+        缺省（未注入 store / 无 run_id / 无期望 version 或 owner）一律返回 False：
+        旧路径不写 waiting，也不凭空虚构等待。
+        """
+        return (
+            self._execution_store is not None
+            and bool(run_id)
+            and run_expected_version is not None
+            and bool(run_owner)
+        )
+
+    def _resume_run_after_wait(self, waiting: Optional[_RunWait]) -> None:
+        """审批决定后把 run 从 waiting_approval 恢复为 running（同一 owner 续期）。"""
+        if waiting is None:
+            return
+        self._execution_store.resume_waiting_approval(
+            run_id=waiting.run_id,
+            expected_version=waiting.version,
+            owner=waiting.owner,
+        )
+
+    def _cancel_run_for_wait(self, waiting: Optional[_RunWait], *,
+                             reason: str) -> None:
+        """run 取消请求：置 cancel_requested（不写终态，cancelled/unknown 由 Runner 结清）。"""
+        if waiting is None:
+            return
+        try:
+            self._execution_store.request_cancel_run(
+                run_id=waiting.run_id,
+                expected_version=waiting.version,
+                owner=waiting.owner,
+                reason=reason,
+            )
+        except Exception as exc:  # 取消失败不遮挡审批作废，但要留痕
+            logger.warning(
+                "[ApprovalService] request_cancel_run failed run=%s: %s",
+                waiting.run_id, exc,
+            )
 
     # ---------- 行 ↔ DTO ----------
 
@@ -452,13 +523,19 @@ class ApprovalService:
         tool_name: Optional[str] = None,
         risk: Optional[str] = None,
         expires_in: Optional[float] = None,
+        run_expected_version: Optional[int] = None,
+        run_owner: Optional[str] = None,
     ) -> ApprovalRequest:
         """创建一条审批请求（DB 权威；写失败 fail closed，不回退内存权威）。
 
         流程：
         1. 写 ApprovalRecord（只存 payload_digest / 最小 metadata）
-        2. 进程内暂存执行参数（不落库）
-        3. **写一条审批卡到聊天流**（不是 IRQ —— IRQ 是 Agent 内部机制，
+        2. R8a：显式注入 ExecutionStore 且给出 ``run_expected_version`` /
+           ``run_owner`` 时，把 run 从 ``running`` 置 ``waiting_approval``
+           （条件 UPDATE + version/lease_owner 校验）；转换失败则作废本次审批并
+           向上抛（fail closed，不假装在等）。缺省不改变现有执行路径。
+        3. 进程内暂存执行参数（不落库）
+        4. **写一条审批卡到聊天流**（不是 IRQ —— IRQ 是 Agent 内部机制，
            人看不到；审批卡要给用户看 → 走 GroupMessage / ChatHistory）
         """
         model = self._model()
@@ -501,6 +578,30 @@ class ApprovalService:
             raise
         finally:
             session.close()
+
+        # R8a：审批已持久化，再把 run 置 waiting_approval。等待期间不产生模型/工具
+        # 调用、不占预算预留；恢复由等待方（guard_tool_dispatch）在决定后显式续期。
+        if self._waiting_transition_enabled(run_id, run_expected_version, run_owner):
+            try:
+                self._execution_store.enter_waiting_approval(
+                    run_id=run_id,
+                    expected_version=int(run_expected_version),
+                    owner=str(run_owner),
+                )
+            except Exception:
+                logger.error(
+                    "[ApprovalService] create_request run waiting transition FAILED "
+                    "(fail closed): run=%s approval=%s",
+                    run_id, req.id, exc_info=True,
+                )
+                try:
+                    self.cancel(req.id, reason="run_transition_failed")
+                except Exception:  # noqa: BLE001 - 清理失败不掩盖原始错误
+                    logger.warning(
+                        "[ApprovalService] cleanup approval %s failed", req.id,
+                        exc_info=True,
+                    )
+                raise
 
         req.arguments = dict(arguments or {})
         self._requests[req.id] = req
@@ -930,6 +1031,8 @@ class ApprovalService:
         expires_in: Optional[float] = None,
         poll_interval: float = 0.05,
         max_wait: Optional[float] = None,
+        run_expected_version: Optional[int] = None,
+        run_owner: Optional[str] = None,
     ) -> DispatchDecision:
         """dispatch 前的审批门禁：只在显式开关开启时生效，缺省直接放行（旧行为）。
 
@@ -942,6 +1045,11 @@ class ApprovalService:
         * 决定为 ``granted`` → 先 CAS 消费（唯一一次）再放行，重复消费必败
 
         旧路径（无 ``run_id``）不伪造 ``waiting_approval``：直接 fail closed。
+
+        R8a：只有**显式注入 ExecutionStore** 且调用方给出 ``run_expected_version``
+        / ``run_owner`` 时，才把 run 真正置 ``waiting_approval``，并在
+        grant/deny/expire/cancel 之后恢复或终止（缺省不改变现有执行路径）。
+        ``run_expected_version`` 是进入等待前的 run version（claim 后的版本）。
         """
         if not approval_gate_enabled():
             return DispatchDecision(True, "not_required")
@@ -999,7 +1107,18 @@ class ApprovalService:
             logical_call_id=logical_call_id,
             tool_name=tool_name,
             expires_in=expires_in,
+            run_expected_version=run_expected_version,
+            run_owner=run_owner,
         )
+        # create_request 成功进入 waiting_approval 后，run version = 进入前 + 1；
+        # 这是后续 resume/request_cancel 的条件 UPDATE 凭据（重复恢复只生效一次）。
+        waiting: Optional[_RunWait] = None
+        if self._waiting_transition_enabled(run_id, run_expected_version, run_owner):
+            waiting = _RunWait(
+                run_id=str(run_id),
+                version=int(run_expected_version) + 1,
+                owner=str(run_owner),
+            )
         logger.info(
             "[ApprovalService] waiting_approval request=%s run=%s tool=%s",
             req.id, run_id, tool_name,
@@ -1013,6 +1132,34 @@ class ApprovalService:
                     False, "unknown", "审批记录不可读，操作未执行。", req.id)
 
             if current.status == ApprovalStatus.GRANTED.value:
+                es_mod = self._store_module() if waiting is not None else None
+                try:
+                    self._resume_run_after_wait(waiting)
+                except Exception as exc:  # noqa: BLE001 - 恢复失败必须 fail closed
+                    if es_mod is not None and isinstance(
+                            exc, es_mod.CancelPrecedesResume):
+                        # 取消优先：run 已 cancel_requested，不得消费/执行已通过的审批
+                        try:
+                            self.cancel(req.id, reason="run_cancelled")
+                        except ValueError:
+                            pass
+                        unknown = bool(
+                            getattr(ledger, "cancellation_unknown", False))
+                        if unknown:
+                            return DispatchDecision(
+                                False, "unknown",
+                                "运行已取消但外部操作是否停止无法确认；本次未执行。",
+                                req.id)
+                        return DispatchDecision(
+                            False, "cancelled",
+                            "运行已取消，审批作废，操作未执行。", req.id)
+                    logger.error(
+                        "[ApprovalService] resume after grant failed run=%s: %s",
+                        run_id, exc, exc_info=True,
+                    )
+                    return DispatchDecision(
+                        False, "unknown",
+                        "审批已通过但运行状态无法恢复，本次未执行。", req.id)
                 try:
                     self.consume(req.id)
                 except ValueError as exc:
@@ -1029,12 +1176,39 @@ class ApprovalService:
                 ApprovalStatus.CANCELLED.value,
                 ApprovalStatus.CONFLICT.value,
             ):
+                if waiting is not None:
+                    try:
+                        self._resume_run_after_wait(waiting)
+                    except Exception as exc:  # noqa: BLE001 - 决定已定，恢复失败只留痕
+                        es_mod = self._store_module()
+                        if es_mod is None or not isinstance(
+                                exc, es_mod.CancelPrecedesResume):
+                            logger.warning(
+                                "[ApprovalService] resume after %s failed run=%s: %s",
+                                current.status, run_id, exc,
+                            )
                 return DispatchDecision(
                     False, current.status,
                     _gate_outcome_message(current.status), req.id, current,
                 )
 
-            # pending：过期检查（服务时钟，测试可注入）
+            # pending：取消优先于等待恢复与其它等待超时
+            if ledger is not None and getattr(ledger, "cancel_requested", False):
+                unknown = bool(getattr(ledger, "cancellation_unknown", False))
+                self._cancel_run_for_wait(waiting, reason="run_cancelled")
+                try:
+                    self.cancel(req.id, reason="run_cancelled")
+                except ValueError:
+                    pass
+                if unknown:
+                    return DispatchDecision(
+                        False, "unknown",
+                        "运行已取消但外部操作是否停止无法确认；本次未执行。",
+                        req.id)
+                return DispatchDecision(
+                    False, "cancelled", "运行已取消，审批作废，操作未执行。",
+                    req.id)
+            # pending：过期检查（服务时钟，测试可注入）；下一轮读到 expired 再恢复 run
             if current.expires_at and current.expires_at < self._now():
                 self.expire_pending(req.id, reason="expired")
                 continue
@@ -1047,27 +1221,10 @@ class ApprovalService:
                     if not isinstance(exc, BudgetExceeded):
                         raise
                     self.expire_pending(req.id, reason="deadline_exceeded")
-                    return DispatchDecision(
-                        False, "expired",
-                        "审批等待超过本次运行 deadline，操作未执行。", req.id)
-                if getattr(ledger, "cancel_requested", False):
-                    unknown = bool(getattr(ledger, "cancellation_unknown", False))
-                    try:
-                        self.cancel(req.id, reason="run_cancelled")
-                    except ValueError:
-                        pass
-                    if unknown:
-                        return DispatchDecision(
-                            False, "unknown",
-                            "运行已取消但外部操作是否停止无法确认；本次未执行。",
-                            req.id)
-                    return DispatchDecision(
-                        False, "cancelled", "运行已取消，审批作废，操作未执行。",
-                        req.id)
+                    continue
             if max_wait is not None and (time.monotonic() - started) >= max_wait:
                 self.expire_pending(req.id, reason="wait_timeout")
-                return DispatchDecision(
-                    False, "expired", "审批等待超时，操作未执行。", req.id)
+                continue
             await asyncio.sleep(max(0.0, float(poll_interval)))
 
     @staticmethod
