@@ -17,6 +17,7 @@ import logging
 import threading
 import subprocess
 import contextvars
+import tempfile
 from typing import Dict, List, Set
 
 from config import settings
@@ -115,6 +116,103 @@ def _restrict_script_permissions(path: str) -> None:
         os.chmod(path, 0o600)
     except OSError as exc:
         logger.warning("[Sandbox] chmod 0600 %s 失败: %s", path, exc)
+
+
+# ============================================================================
+# E-9：每个用户的 VFS 磁盘缓存目录必须「首次就能用」
+# ============================================================================
+#
+# 真机：新账号第一次调用工具报 ``Permission denied: '/tmp/vfs-cache/<uid>/'``，
+# 重试即好。根因方向是目录「已存在但属主/权限不对」（上一次部署用另一个账号创建 /
+# 创建竞态 / umask 收紧）：``DiskCache.__init__`` 的
+# ``os.makedirs(path, exist_ok=True)`` 只保证存在、不修复属主权限，等真正写缓存才炸。
+# 这里在建目录后显式收敛属主/权限，用 probe 文件**真实验证**可写；修不好（无权限改
+# 别人的目录）就退到 ``tempfile.mkdtemp`` 语义的独立目录，保证首次调用不失败。
+_VFS_CACHE_PARENT = "/tmp/vfs-cache"
+_VFS_CACHE_DIR_MODE = 0o700
+_vfs_cache_lock = threading.Lock()
+_vfs_cache_overrides: Dict[str, str] = {}
+
+
+def _safe_path_component(value) -> str:
+    """把 user_id 收敛成安全的单段目录名（不允许分隔符 / 空值）。"""
+    text = re.sub(r"[^A-Za-z0-9_.-]", "_", str(value))
+    return (text or "user")[:64]
+
+
+def _dir_writable(path: str) -> bool:
+    """真实写一个 probe 文件验证目录可写（比 os.access 可靠，Windows 也适用）。"""
+    try:
+        fd, probe = tempfile.mkstemp(prefix=".feclaw-writable-", dir=path)
+    except OSError:
+        return False
+    try:
+        os.close(fd)
+        os.unlink(probe)
+    except OSError:
+        return False
+    return True
+
+
+def _repair_cache_dir(path: str) -> None:
+    """把已存在但属主/权限不对的目录收敛到「服务账号 0700」（best-effort）。
+
+    非 root 改不了别人的目录时这里会静默失败；真正的可用性由 probe 判定，
+    修不好由 :func:`_ensure_user_cache_root` 走降级目录。
+    """
+    try:
+        if not os.path.isdir(path):
+            return
+        st = os.stat(path)
+    except OSError:
+        return
+    # 属主不是当前服务账号时，只有 root 能 chown 回来；失败继续试 chmod。
+    if hasattr(os, "chown") and hasattr(os, "geteuid") and hasattr(os, "getegid"):
+        try:
+            if st.st_uid != os.geteuid():
+                os.chown(path, os.geteuid(), os.getegid())
+        except OSError:
+            pass
+    try:
+        os.chmod(path, _VFS_CACHE_DIR_MODE)
+    except OSError:
+        pass
+
+
+def _ensure_user_cache_root(user_id) -> str:
+    """返回一个**首次访问就能写**的 per-user VFS 缓存目录（E-9）。
+
+    语义：优先稳定路径 ``/tmp/vfs-cache/<uid>/``（创建后修复属主/权限并 probe
+    可写）；该路径修不好时退到 ``tempfile.mkdtemp`` 独立目录，同进程内按 uid
+    复用，避免每次首调都换目录。返回的路径保证存在且当前账号可写。
+    """
+    key = str(user_id)
+    with _vfs_cache_lock:
+        cached = _vfs_cache_overrides.get(key)
+    if cached and _dir_writable(cached):
+        return cached
+
+    primary = f"{_VFS_CACHE_PARENT}/{key}/"
+    try:
+        os.makedirs(primary, mode=_VFS_CACHE_DIR_MODE, exist_ok=True)
+        _repair_cache_dir(primary)
+        if _dir_writable(primary):
+            return primary
+        logger.warning(
+            "[Sandbox] VFS 缓存目录不可写（属主/权限不匹配），降级到临时目录: %s",
+            primary,
+        )
+    except OSError as exc:
+        logger.warning(
+            "[Sandbox] VFS 缓存目录创建失败 uid=%s: %s；降级到临时目录",
+            key, exc,
+        )
+
+    fallback = tempfile.mkdtemp(prefix=f"vfs-cache-{_safe_path_component(key)}-")
+    _repair_cache_dir(fallback)
+    with _vfs_cache_lock:
+        _vfs_cache_overrides[key] = fallback
+    return fallback
 
 
 # ============================================================================
@@ -287,7 +385,10 @@ class SandboxManager:
 
         # 缓存层
         self.mem_cache = MemoryCache(max_size_mb=64)
-        self.disk_cache = DiskCache(path=f"/tmp/vfs-cache/{user_id}/", max_size_mb=512)
+        # E-9：首调即保证目录存在、属主/权限正确且真实可写；修不好则 mkdtemp 降级。
+        self.disk_cache = DiskCache(
+            path=_ensure_user_cache_root(self.user_id), max_size_mb=512
+        )
         self.meta_cache = MetadataCache(ttl_seconds=60)
 
         # 速率限制器

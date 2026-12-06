@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from typing import List, Dict, Optional, Any, AsyncGenerator
 
@@ -216,6 +217,82 @@ def _resolve_tool_loop_timeout(ledger=None) -> Optional[float]:
             if value > 0:
                 limit = min(limit, value)
     return limit
+
+
+# === E-1：工具完成态回写（ToolInvocation）==============================
+#
+# 真机缺陷：``_record_tool_dispatch`` 在 dispatch 前只写一行
+# ``status="dispatched"``，``started_at`` / ``finished_at`` / ``effect_state``
+# 全为 NULL，且全仓没有任何完成态更新 —— 工具耗时/成败/副作用无法对账，
+# 运维看不到「哪个工具慢 / 失败多」。
+#
+# 这里在工具真正执行完之后（成功/失败/超时/预算中止）回写**同一行**：
+# ``started_at`` / ``finished_at`` / ``status`` / ``error_code`` /
+# ``effect_state``。``duration_ms`` 由 ``finished_at - started_at`` 精确导出，
+# **不新增列**：expand-only 迁移不会给已存在的表补列，加列会让现存部署
+# （MySQL 已有 ``tool_invocations``）在回写时 Unknown column 而静默降级。
+_TIMEOUT_ERROR_CODES = frozenset(
+    {"tool_timeout", "deadline_exceeded", "tool_loop_timeout"}
+)
+# 完成态回写只是记账：失败必须静默降级，绝不能拖住/打断对话。线程池 + 上限
+# 保证同步 DB/网络往返不阻塞事件循环。
+INVOCATION_COMPLETION_TIMEOUT_SECONDS = 3.0
+
+
+def _invocation_completion_fields(outcome: "ToolOutcome"):
+    """把 ToolOutcome 映射成 ledger 的 ``(status, error_code, effect_state)``。
+
+    status ∈ ``{"ok", "error", "timeout"}``（模型列宽 24）；成功不写 error_code；
+    effect_state 至少落 ``none``/``applied``/``unknown``，避免真机那种整列 NULL
+    无法对账的状态。
+    """
+    effect_state = outcome.effect_state or "none"
+    if outcome.status == "ok":
+        return "ok", None, effect_state
+    code = outcome.error_code
+    value = outcome.value if isinstance(outcome.value, str) else ""
+    timed_out = (
+        code in _TIMEOUT_ERROR_CODES
+        or (bool(code) and "timeout" in str(code))
+        or "超时" in value
+        or "timeout" in value.lower()
+    )
+    if timed_out:
+        return "timeout", code or "tool_timeout", effect_state
+    return "error", code or "tool_error", effect_state
+
+
+def _write_invocation_completion(*, run_id, logical_call_id, attempt, tool_name,
+                                 started_at, finished_at, status,
+                                 error_code, effect_state) -> bool:
+    """把完成态写回 dispatch 时那行 ToolInvocation；找不到行（旧路径）返回 False。"""
+    from models import database as _database
+    from models.agent_execution import ToolInvocation
+
+    session = _database.SessionLocal()
+    try:
+        row = (
+            session.query(ToolInvocation)
+            .filter(
+                ToolInvocation.run_id == str(run_id),
+                ToolInvocation.logical_call_id == str(logical_call_id),
+                ToolInvocation.attempt == int(attempt),
+            )
+            .one_or_none()
+        )
+        if row is None:
+            return False
+        row.started_at = started_at or finished_at
+        row.finished_at = finished_at
+        row.status = status
+        if error_code is not None:
+            row.error_code = error_code
+        if effect_state is not None:
+            row.effect_state = effect_state
+        session.commit()
+        return True
+    finally:
+        session.close()
 
 
 # === Subagent 权限体系 ===
@@ -466,6 +543,53 @@ class AgentExecutor:
             )
             return "Error: 无法登记本次工具调用的副作用账本，本次操作未执行。"
         return None
+
+    async def _finish_tool_invocation(self, *, ledger, logical_call_id: str,
+                                      tool_name: str, started_at: datetime,
+                                      outcome: "ToolOutcome") -> bool:
+        """E-1：工具执行完成后回写同一行 ToolInvocation（不阻塞、失败静默降级）。
+
+        * 只对 Runner 路径（``persist_invocations=True``）写，旧路径零新增 DB 写；
+        * 记账失败只告警，不抛、不阻断对话、不改变工具结果语义；
+        * 同步 DB 往返丢到线程池并设上限，避免阻塞事件循环。
+        """
+        run_id = getattr(ledger, "run_id", None) if ledger is not None else None
+        if not run_id or not bool(getattr(ledger, "persist_invocations", False)):
+            return False
+        finished_at = datetime.utcnow()
+        status, error_code, effect_state = _invocation_completion_fields(outcome)
+        duration_ms = max(0, int((finished_at - started_at).total_seconds() * 1000))
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    _write_invocation_completion,
+                    run_id=run_id,
+                    logical_call_id=logical_call_id,
+                    attempt=1,
+                    tool_name=tool_name,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    status=status,
+                    error_code=error_code,
+                    effect_state=effect_state,
+                ),
+                timeout=INVOCATION_COMPLETION_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 记账失败不得影响主链路
+            logger.warning(
+                "[AgentExecutor] ToolInvocation completion write failed "
+                "(ignored) hash=%s tool=%s run=%s call=%s: %s",
+                self.agent_hash, tool_name, run_id, logical_call_id, exc,
+            )
+            return False
+        logger.info(
+            "[AgentExecutor] ToolInvocation completed run=%s call=%s tool=%s "
+            "status=%s error_code=%s duration_ms=%s",
+            run_id, logical_call_id, tool_name, status, error_code, duration_ms,
+        )
+        return True
 
     @staticmethod
     def _denial_message(decision: AuthorizationDecision) -> str:
@@ -1180,11 +1304,16 @@ class AgentExecutor:
                     })
                     continue
 
+                # E-1：dispatch 行与完成态回写必须指向同一个稳定 call id。
+                # provider/executor 给了 id 就复用；没给时本进程只生成一次
+                # （而不是 dispatch 与 completion 各生成一个，永远对不上）。
+                _logical_call_id = tc.get("id", "") or f"tool:{uuid.uuid4().hex}"
+
                 # R7 / T08：审批拦截点 —— ToolInvocation 写入之后、真正 dispatch 之前。
                 # 只在显式 flag（FECLAW_APPROVAL_GATE）开启时生效；缺省关闭时
                 # _approval_gate 返回 None，旧行为（不建记录、不等待、不占预留）逐字不变。
                 _approval = await self._approval_gate(
-                    func_name, args, tc.get("id", "") or "", _ledger)
+                    func_name, args, _logical_call_id, _ledger)
                 if _approval is not None and not _approval.allowed:
                     logger.warning(
                         "[AgentExecutor] approval gate blocked hash=%s tool=%s "
@@ -1227,10 +1356,11 @@ class AgentExecutor:
                 # R5c / T05：真正 dispatch 前写 ToolInvocation（Runner 路径）。
                 # 审批门禁（若开启）已先写过 approval_pending；同一调用重复登记按
                 # 幂等处理。写入失败 => fail closed，不产生未记账的副作用。
+                _dispatch_started_at = datetime.utcnow()
                 _record_error = await self._record_tool_dispatch(
                     tool_name=func_name,
                     arguments=args,
-                    call_id=tc.get("id", "") or "",
+                    call_id=_logical_call_id,
                     ledger=_ledger,
                 )
                 if _record_error:
@@ -1276,6 +1406,21 @@ class AgentExecutor:
                                 if _ledger is not None:
                                     _ledger.mark_exhausted("seconds")
                                     _ledger.notes.append("deadline_during_tool")
+                                # E-1：工具已被 dispatch，必须在终态前回写同一行，
+                                # 否则「跑到一半被 deadline 中止」永远停在 dispatched。
+                                await self._finish_tool_invocation(
+                                    ledger=_ledger,
+                                    logical_call_id=_logical_call_id,
+                                    tool_name=func_name,
+                                    started_at=_dispatch_started_at,
+                                    outcome=ToolOutcome(
+                                        status="failed",
+                                        value=None,
+                                        error_code="deadline_exceeded",
+                                        retryable=False,
+                                        effect_state="unknown",
+                                    ),
+                                )
                                 _deadline_step = self._budget_terminal(
                                     _ledger, "seconds", emitted=_emitted_text,
                                     detail=(f"工具 {func_name} 执行期间超过 deadline，"
@@ -1312,6 +1457,15 @@ class AgentExecutor:
                 # T05：把旧字符串工具结果适配为内部 ToolOutcome，用于终态判定与事件显式化。
                 _tool_outcome = ToolOutcome.from_legacy(
                     tool_result, log_ref=tc.get("id", "") or None
+                )
+
+                # E-1：成功/失败/超时都回写同一行的完成态（不阻塞、失败静默降级）。
+                await self._finish_tool_invocation(
+                    ledger=_ledger,
+                    logical_call_id=_logical_call_id,
+                    tool_name=func_name,
+                    started_at=_dispatch_started_at,
+                    outcome=_tool_outcome,
                 )
 
                 # 发送工具结果步骤（简洁提示）：若 ToolResult 有 summary 则优先用于展示
