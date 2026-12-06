@@ -29,6 +29,20 @@ expected_version），成功后才在**独立 asyncio task** 里驱动真正的�
   ``run 状态 + 消息快照``（方案 §5.4 / §6 R5 #7），不承诺逐 token 重放。
 * 缺省关闭：``FECLAW_RUNNER`` 未开启时路由完全不进入本模块，旧路径逐字不变。
 
+R5d 补充（进程崩溃后的 running 孤儿）
+-------------------------------------
+* **心跳续租**：每个 run task 旁边跟一个续租 task，每 ``lease/3`` 秒把
+  ``lease_until`` 推到未来，且**不推进 version**。没有它，启动回收/周期 reaper
+  会把还活着的 run 收成 ``unknown``（误杀）。
+* **启动回收**：新 supervisor 启动时扫 ``running`` 且 lease/心跳过期（或 owner 进程
+  已确认不存在）的行 → ``unknown`` + ``finished_at`` + 释放 lease。**绝不伪装
+  succeeded/failed/partial**（``unknown`` 不自动重放）。
+* **周期 reaper**：``reaper_loop`` 低频扫同一批行；阈值 ``RUN_HEARTBEAT_STALE_SEC``
+  默认 ``lease * 1.5``，间隔 ``RUN_REAPER_INTERVAL_SEC`` 默认 60s。回收只写
+  ``unknown`` 终态（与 ``ExecutionStore.reclaim_orphaned_runs`` 同一条件 UPDATE）。
+* 本 supervisor 自己的 owner 永远排除在回收之外（活 run 由心跳负责，reaper 不碰）。
+* 不新增 HTTP 路由：回收是启动钩子 + 后台任务，不是取消/管理端点。
+
 未验证层：MySQL 行锁/真并发、真实多 worker、真实 LLM 计费、Linux 沙箱 —— 本模块
 只给「SQLite 条件 UPDATE + 单进程 asyncio」层证据，不宣称已验证。
 """
@@ -44,6 +58,7 @@ import socket
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -54,6 +69,16 @@ SUPERVISOR_CONFIG_KEY = "run_supervisor"
 
 #: 显式开关。缺省关闭 = 生产行为逐字不变。
 RUNNER_FLAG_ENV = "FECLAW_RUNNER"
+
+#: R5d：判定「running 但心跳已过期」的阈值（秒）。未配置 ⇒ ``lease * 1.5``
+#: （默认略大于 lease：既不会误杀刚 claim 的活 run，也不会让孤儿多活太久）。
+RUN_HEARTBEAT_STALE_ENV = "RUN_HEARTBEAT_STALE_SEC"
+
+#: R5d：心跳续租间隔（秒）。未配置 ⇒ ``lease / 3``（一个 lease 窗口里至少续 3 次）。
+RUN_HEARTBEAT_INTERVAL_ENV = "RUN_HEARTBEAT_INTERVAL_SEC"
+
+#: R5d：周期回收任务的间隔（秒）。默认 60s 的低频任务（只扫 running 的过期行）。
+RUN_REAPER_INTERVAL_ENV = "RUN_REAPER_INTERVAL_SEC"
 
 _FLAG_TRUE = frozenset({"1", "true", "on", "yes", "enable", "enabled"})
 _FLAG_FALSE = frozenset({"0", "false", "off", "no", "disable", "disabled"})
@@ -107,6 +132,128 @@ def _default_session_factory():
 def _default_owner_id() -> str:
     """本进程执行者的 lease owner 标识（同一进程内唯一；多 worker 会不同）。"""
     return f"runner:{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# R5d：配置解析 / 进程存活判定（回收「owner 进程已不存在」的 running 行）
+# ══════════════════════════════════════════════════════════════════════════
+
+_OWNER_ID_RE = re.compile(
+    r"^runner:(?P<host>[^:]+):(?P<pid>\d+):(?P<token>[^:]+)$"
+)
+
+
+def _config_float(name: str) -> Optional[float]:
+    """读一个数值配置：环境变量同名优先，其次 ``settings``；缺失/非法返回 None。"""
+    raw = (os.environ.get(name) or "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            logger.warning("[RunSupervisor] 忽略非法数值环境变量 %s=%r", name, raw)
+    try:
+        from config import settings
+
+        value = getattr(settings, name, None)
+    except Exception:  # pragma: no cover - config 不可用时按缺省
+        return None
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pid_alive(pid: int) -> Optional[bool]:
+    """进程是否仍存在（``None`` = 无法判定，调用方一律按「活着」保守处理）。
+
+    只在「owner 的 hostname 与本进程相同」时才被调用（跨机器无法判定，交给 lease）。
+    Windows 用 ``OpenProcess(SYNCHRONIZE) + WaitForSingleObject(0)`` 判断退出信号；
+    绝不 ``os.kill(pid, 0)`` —— Windows 上那会真的调 ``TerminateProcess``。
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = [
+                ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32,
+            ]
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            SYNCHRONIZE = 0x00100000
+            WAIT_OBJECT_0 = 0x00000000
+            WAIT_TIMEOUT = 0x00000102
+            ERROR_ACCESS_DENIED = 5
+            ERROR_INVALID_PARAMETER = 87   # 无此 pid（进程已完全退出）
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not handle:
+                error = ctypes.get_last_error()
+                if error == ERROR_ACCESS_DENIED:
+                    return True     # 存在但无权限（保守：当作活着）
+                if error == ERROR_INVALID_PARAMETER:
+                    return False    # 没有这个 pid ⇒ 进程已退出
+                return None         # 其它错误按无法判定
+            try:
+                waited = kernel32.WaitForSingleObject(handle, 0)
+            finally:
+                kernel32.CloseHandle(handle)
+            if waited == WAIT_OBJECT_0:
+                return False   # 已退出（句柄有信号）
+            if waited == WAIT_TIMEOUT:
+                return True    # 仍存活
+            return None
+        except Exception:  # noqa: BLE001 - 判定失败不猜
+            return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True            # 存在但无权限
+    except OSError:
+        return None
+    return True
+
+
+def owner_process_alive(owner: Optional[str]) -> Optional[bool]:
+    """owner 进程是否仍存在；``None`` = 无法判定（旧格式 owner / 跨机器）。
+
+    只认 ``runner:<host>:<pid>:<token>`` 形状（``_default_owner_id``）：host 不同 ⇒
+    跨机器，本进程没有可靠依据，返回 ``None``（回收只按 lease 过期判定）；本进程
+    pid ⇒ 必然活着；其余 pid 交给 :func:`_pid_alive`。
+    """
+    if not owner:
+        return None
+    match = _OWNER_ID_RE.match(str(owner).strip())
+    if match is None:
+        return None
+    try:
+        host_matches = (
+            match.group("host").strip().lower()
+            == socket.gethostname().strip().lower()
+        )
+    except Exception:  # pragma: no cover - gethostname 不可用时按无法判定
+        return None
+    if not host_matches:
+        return None
+    try:
+        pid = int(match.group("pid"))
+    except ValueError:  # pragma: no cover - 正则已限定数字
+        return None
+    if pid == os.getpid():
+        return True
+    return _pid_alive(pid)
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -228,6 +375,7 @@ class _RunSession:
     claim: Any
     bus: RunEventBus
     task: Optional[asyncio.Task] = None
+    heartbeat_task: Optional[asyncio.Task] = None
     ledger: Any = None
     version: int = 0
     finished: bool = False
@@ -250,6 +398,9 @@ class RunSupervisor:
         spawn: Optional[Callable[[Any], asyncio.Task]] = None,
         lease_seconds: Optional[float] = None,
         clock: Optional[Callable[[], float]] = None,
+        heartbeat_stale_seconds: Optional[float] = None,
+        heartbeat_interval: Optional[float] = None,
+        reap_interval: Optional[float] = None,
     ):
         if store is None:
             from services.execution_store import ExecutionStore
@@ -273,6 +424,33 @@ class RunSupervisor:
                 lease_seconds = 60.0
         self._lease_seconds = float(lease_seconds)
         self._clock = clock or time.time
+
+        # R5d：回收阈值 / 心跳间隔 / reaper 间隔（都可配；缺省由 lease 推导）。
+        if heartbeat_stale_seconds is None:
+            configured_stale = _config_float(RUN_HEARTBEAT_STALE_ENV)
+            heartbeat_stale_seconds = (
+                configured_stale
+                if configured_stale is not None and configured_stale > 0
+                else self._lease_seconds * 1.5
+            )
+        self._heartbeat_stale_seconds = max(0.0, float(heartbeat_stale_seconds))
+        if heartbeat_interval is None:
+            configured_interval = _config_float(RUN_HEARTBEAT_INTERVAL_ENV)
+            heartbeat_interval = (
+                configured_interval
+                if configured_interval is not None and configured_interval > 0
+                else self._lease_seconds / 3.0
+            )
+        self._heartbeat_interval = max(0.01, float(heartbeat_interval))
+        if reap_interval is None:
+            configured_reap = _config_float(RUN_REAPER_INTERVAL_ENV)
+            reap_interval = (
+                configured_reap
+                if configured_reap is not None and configured_reap > 0
+                else 60.0
+            )
+        self._reap_interval = max(0.01, float(reap_interval))
+
         self._sessions: Dict[str, _RunSession] = {}
         self._finished_order: List[str] = []
         self._closing = False
@@ -282,6 +460,23 @@ class RunSupervisor:
     @property
     def owner_id(self) -> str:
         return self._owner
+
+    @property
+    def lease_seconds(self) -> float:
+        return self._lease_seconds
+
+    @property
+    def heartbeat_stale_seconds(self) -> float:
+        """判定「running 但心跳过期」的阈值（默认 ``lease * 1.5``）。"""
+        return self._heartbeat_stale_seconds
+
+    @property
+    def heartbeat_interval(self) -> float:
+        return self._heartbeat_interval
+
+    @property
+    def reap_interval(self) -> float:
+        return self._reap_interval
 
     @property
     def run_ids(self) -> List[str]:
@@ -371,6 +566,9 @@ class RunSupervisor:
         self._configure_approval_store()
         self._sessions[run_id] = session
         session.task = self._spawn_task(self._drive(session, factory))
+        # R5d：claim 成功即开始续租 —— 否则 lease 一到期，别的进程的 reaper 会把
+        # 这条**还活着**的 run 收成 unknown（启动回收误杀活 run 的根因）。
+        session.heartbeat_task = self._start_heartbeat(session)
         logger.info(
             "[RunSupervisor] claimed run=%s owner=%s version=%s",
             run_id, self._owner, session.version,
@@ -422,6 +620,120 @@ class RunSupervisor:
             logger.debug(
                 "[RunSupervisor] configure approval store skipped", exc_info=True,
             )
+
+    # ── ①bis R5d：心跳续租（活着的 run 不能被别的进程回收误杀）──────────────
+
+    def _start_heartbeat(self, session: _RunSession) -> Optional[asyncio.Task]:
+        """为一次执行起续租 task；失败只记日志（不能让心跳拖垮执行启动）。"""
+        try:
+            return self._spawn_task(self._heartbeat_loop(session))
+        except Exception:  # noqa: BLE001 - 无事件循环等异常时退化为「不续租」
+            logger.warning(
+                "[RunSupervisor] heartbeat 启动失败 run=%s（本次不续租）",
+                session.run_id, exc_info=True,
+            )
+            return None
+
+    async def _heartbeat_loop(self, session: _RunSession) -> None:
+        """每 ``heartbeat_interval`` 秒续一次 lease，直到执行结束或失去持有权。
+
+        * 续租**不推进 version**（见 ``ExecutionStore.renew_lease``）；
+        * ``renew_lease`` 返回 False ⇒ 本 owner 已不再持有该 run（终态已写 / 被回收 /
+          被接管），停止续租但**不取消执行**：执行结果仍由 ``_finalize`` 的 CAS 裁决；
+        * 续租异常（DB 抖动）下一 tick 重试，不把一次抖动当失去持有权。
+        """
+        interval = self._heartbeat_interval
+        while True:
+            await asyncio.sleep(interval)
+            if session.finished or self._closing:
+                return
+            try:
+                renewed = self._store.renew_lease(
+                    run_id=session.run_id,
+                    owner=session.owner,
+                    lease_seconds=self._lease_seconds,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - 一次抖动不放弃续租
+                logger.warning(
+                    "[RunSupervisor] heartbeat 续租异常 run=%s（下一 tick 重试）",
+                    session.run_id, exc_info=True,
+                )
+                continue
+            if not renewed:
+                logger.warning(
+                    "[RunSupervisor] heartbeat 停止：run=%s 已不再由 owner=%s 持有"
+                    "（终态已写 / 被回收 / 被接管）",
+                    session.run_id, session.owner,
+                )
+                return
+
+    @staticmethod
+    def _cancel_heartbeat(session: _RunSession) -> None:
+        task = session.heartbeat_task
+        session.heartbeat_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    # ── ①ter R5d：running 孤儿回收（启动一次 + 周期低频）───────────────────
+
+    def reclaim_orphans(self) -> Any:
+        """扫一遍 ``running`` 的孤儿行并收成 ``unknown``（同步；store 方法直调）。
+
+        ``stale_before = now - heartbeat_stale_seconds``；本 supervisor 自己的 owner
+        一律排除（自己的活 run 由心跳负责，不被 reaper 误杀）。owner 进程已确认不存在
+        的行可立即回收，不必等 lease 过期。
+        """
+        cutoff = datetime.utcnow() - timedelta(seconds=self._heartbeat_stale_seconds)
+        return self._store.reclaim_orphaned_runs(
+            stale_before=cutoff,
+            exclude_owner=self._owner,
+            owner_is_alive=owner_process_alive,
+        )
+
+    def reclaim_orphans_on_startup(self) -> Any:
+        """启动回收：上一次进程崩溃/被 kill -9 留下的 ``running`` 行 → ``unknown``。
+
+        绝不伪装 ``succeeded``；不阻塞启动（缺表 / DB 抖动只记日志，返回空报告）。
+        """
+        try:
+            report = self.reclaim_orphans()
+        except Exception:  # noqa: BLE001 - 回收失败不阻塞启动（交回周期 reaper）
+            logger.warning(
+                "[RunSupervisor] 启动回收跳过（不影响启动）", exc_info=True,
+            )
+            from services.execution_store import ReclaimReport
+
+            return ReclaimReport()
+        run_ids = getattr(report, "run_ids", ())
+        if run_ids:
+            logger.warning(
+                "[RunSupervisor] 启动回收 %d 个孤儿 running run → unknown（不伪装成功）：%s",
+                len(run_ids), list(run_ids)[:10],
+            )
+        return report
+
+    async def reap_once(self) -> Any:
+        """异步包装：跑一轮回收，异常只记日志（reaper 循环不因单次失败退出）。"""
+        try:
+            return self.reclaim_orphans()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.warning("[RunSupervisor] reaper tick 失败（继续下一轮）", exc_info=True)
+            return None
+
+    async def reaper_loop(self, *, interval: Optional[float] = None) -> None:
+        """低频回收循环（lifespan 持有；由本 app 的 TaskSupervisor 统一收尾）。"""
+        tick = max(0.01, float(interval if interval is not None else self._reap_interval))
+        logger.info(
+            "[RunSupervisor] reaper 已启动 owner=%s interval=%ss stale=%ss",
+            self._owner, tick, self._heartbeat_stale_seconds,
+        )
+        while not self._closing:
+            await self.reap_once()
+            await asyncio.sleep(tick)
 
     def _read_run_row(self, run_id: str) -> Optional[Dict[str, Any]]:
         """只读回读 run 的当前 version/state/owner（终态 CAS 需要最新 version）。"""
@@ -635,6 +947,8 @@ class RunSupervisor:
         snapshot: Any = None,
     ) -> None:
         """先结清预算账本，再写 run 终态（顺序与 R6 交接一致；失败不伪造）。"""
+        # 无论终态是否写成功，都不再需要（也不允许）继续续租。
+        self._cancel_heartbeat(session)
         if session.finished_write:
             return
         session.finished_write = True
@@ -803,12 +1117,19 @@ class RunSupervisor:
         if not sessions:
             return
         pending = [s.task for s in sessions if s.task is not None and not s.task.done()]
-        for task in pending:
+        heartbeats = [
+            s.heartbeat_task for s in sessions
+            if s.heartbeat_task is not None and not s.heartbeat_task.done()
+        ]
+        for task in pending + heartbeats:
             task.cancel()
-        if pending:
+        if pending or heartbeats:
             # 不无限等待：超时后仍按 unknown 结清（进程正在退出）。
-            await asyncio.wait(pending, timeout=max(5.0, self._lease_seconds))
+            await asyncio.wait(
+                pending + heartbeats, timeout=max(5.0, self._lease_seconds)
+            )
         for session in sessions:
+            self._cancel_heartbeat(session)
             if not session.finished_write:
                 session.bus.close()
                 self._finalize(session, "unknown", "supervisor_shutdown", None)
@@ -871,6 +1192,32 @@ async def shutdown_supervisor(runtime: Any = None) -> bool:
     return True
 
 
+def start_reaper(
+    runtime: Any = None, *, interval: Optional[float] = None
+) -> Optional[asyncio.Task]:
+    """lifespan 启动低频回收任务（挂在本 app 的 TaskSupervisor 上，**不新增 HTTP 路由**）。
+
+    未接线 supervisor（flag 关闭）时返回 ``None``：旧路径逐字不变。任务随
+    ``runtime.tasks.shutdown()`` 统一 cancel + await，不需要额外关闭入口。
+    """
+    supervisor = get_supervisor(runtime)
+    if supervisor is None:
+        return None
+    target = runtime
+    if target is None:
+        try:
+            from app_runtime import get_runtime
+
+            target = get_runtime()
+        except Exception:  # pragma: no cover - 无 runtime 环境
+            return None
+    tasks = getattr(target, "tasks", None)
+    spawn = getattr(tasks, "spawn", None)
+    if spawn is None:  # pragma: no cover - 注入的 runtime 未带 TaskSupervisor
+        return None
+    return spawn(supervisor.reaper_loop(interval=interval))
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # 小工具
 # ══════════════════════════════════════════════════════════════════════════
@@ -912,14 +1259,19 @@ def _cancel_close_outcome(
 __all__ = [
     "SUPERVISOR_CONFIG_KEY",
     "RUNNER_FLAG_ENV",
+    "RUN_HEARTBEAT_STALE_ENV",
+    "RUN_HEARTBEAT_INTERVAL_ENV",
+    "RUN_REAPER_INTERVAL_ENV",
     "TERMINAL_OUTCOMES",
     "RunEventBus",
     "RunSupervisor",
     "StartResult",
+    "owner_process_alive",
     "runner_enabled",
     "parse_sse_chunk",
     "sse_event",
     "attach_supervisor",
     "get_supervisor",
     "shutdown_supervisor",
+    "start_reaper",
 ]

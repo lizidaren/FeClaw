@@ -32,7 +32,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, List, Mapping, Optional, Tuple
 
 from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -169,6 +169,18 @@ class TransitionResult:
     lease_until: Optional[datetime]
     applied: bool = True
     fencing_version: int = 0
+
+
+@dataclass(frozen=True)
+class ReclaimReport:
+    """一次 running 孤儿回收扫描的结果（不是第二套进程内真相）。
+
+    ``run_ids`` 是本次真正写成 ``unknown`` 终态（条件 UPDATE 命中 1 行）的 run；
+    ``contended`` 是扫描到但条件 UPDATE 未命中的行数（被并发改过 / 已被别人回收）。
+    两个字段都只是**本次扫描**的观察值，随时可从库里的行重建。
+    """
+    run_ids: Tuple[str, ...] = ()
+    contended: int = 0
 
 
 # ── 稳定异常（机器可读 reason，R5 路由可映射 409/409/…）────────────────────
@@ -1117,13 +1129,195 @@ class ExecutionStore:
             session.close()
 
 
+    # ── ⑧ running 孤儿回收 + 心跳续租（R5d；不改既有方法语义）────────────────
+    #
+    # 为什么必须单开两个方法、而不放宽 claim_run / finish_run：
+    # * ``finish_run`` 的前置是 ``state=running + lease_owner=owner``；崩溃进程再也
+    #   没有 owner 能写。若放宽它，就变成「谁都能把别人的 running 结清」——单写者
+    #   语义当场失效。回收必须是一条**独立、显式、只写 unknown** 的路径。
+    # * 回收的终态只能是 ``unknown``（C3：崩溃的 run 无法确认结果，不得伪装
+    #   succeeded / failed / partial），且必须写 ``finished_at``、释放 lease；
+    #   预算用量无法确认 ⇒ ``usage_unknown=True``（不把未知当 0）。
+    # * ``renew_lease`` 只延长 ``lease_until``，**不动 version**：续租不是状态转移。
+    #   若推进 version，finish / 审批 resume 的 ``expected_version`` 会被心跳打飞。
+    # * 两个方法都不改既有方法的 SQL 与前置条件；旧路径（claim/finish/waiting/
+    #   cancel）逐字不变。
+
+    def renew_lease(
+        self,
+        *,
+        run_id: str,
+        owner: str,
+        lease_seconds: float = 60.0,
+    ) -> bool:
+        """心跳续租：把 ``running`` 行的 ``lease_until`` 推到 ``now + lease_seconds``。
+
+        只对「``state=running`` 且 ``lease_owner=owner``」的行生效；返回是否命中 1 行。
+        **不推进 version**（避免终态 CAS / 审批 resume 的 expected_version 失效），
+        也不改 state / outcome。owner 不符、run 已终态、行不存在一律返回 ``False``
+        （心跳是持有者的后台行为，不抛异常、不刷错误）。
+        """
+        owner = _as_text(owner, "owner")
+        now = _utcnow()
+        lease_until = now + timedelta(seconds=float(lease_seconds))
+        session = self._session_factory()
+        try:
+            try:
+                res = session.execute(
+                    update(AgentRun)
+                    .where(
+                        AgentRun.run_id == run_id,
+                        AgentRun.state == RUNNING,
+                        AgentRun.lease_owner == owner,
+                    )
+                    .values(lease_until=lease_until)
+                )
+                rowcount = res.rowcount
+            except OperationalError:
+                # SQLite/WAL 写锁竞争：本 tick 放弃续租，下一 tick 再来
+                session.rollback()
+                return False
+            if rowcount == 1:
+                session.commit()
+                return True
+            session.rollback()
+            return False
+        finally:
+            session.close()
+
+    def reclaim_orphaned_runs(
+        self,
+        *,
+        stale_before: datetime,
+        exclude_owner: Optional[str] = None,
+        owner_is_alive: Optional[Callable[[Optional[str]], Optional[bool]]] = None,
+    ) -> ReclaimReport:
+        """回收「``state=running`` 但已无有效持有者」的孤儿行（**只写 unknown**）。
+
+        判定（两者满足其一即回收，缺一不猜）：
+
+        * ``lease_until`` 为空 / 早于 ``stale_before``（调用方给的「心跳过期」cutoff）；
+        * ``owner_is_alive(lease_owner) is False``（owner 进程已确认不存在，可立即回收，
+          不必等 lease 过期 —— 这正是「重启一次全部在途长任务变幽灵」的修复点）。
+
+        ``owner_is_alive`` 返回 ``None`` 表示「无法判定」，按**活着**保守处理。
+        ``exclude_owner``（本进程自己的 owner）一律跳过：周期 reaper 绝不回收自己
+        正在执行的 run（那是 heartbeat 的职责）。
+
+        回收走**条件 UPDATE**（``run_id + state=running + version + lease_owner``），
+        命中 1 行才算回收，避免与 finish / 接管并发时写坏活着的 run。终态固定
+        ``state=outcome=unknown``、``finished_at`` 有值、lease 清空、``version``
+        单调 +1；``error_code`` 记录判定依据（``orphaned_lease_expired`` /
+        ``owner_process_gone``）。**绝不**写 succeeded/failed/partial。
+        """
+        if not isinstance(stale_before, datetime):
+            raise ExecutionStoreError(
+                "reclaim_orphaned_runs 需要 stale_before（datetime cutoff）"
+            )
+        now = _utcnow()
+
+        # 先快照候选（读完即放会话），再逐行条件 UPDATE：不持长事务、不占行锁。
+        session = self._session_factory()
+        try:
+            rows = (
+                session.query(AgentRun)
+                .filter(AgentRun.state == RUNNING)
+                .all()
+            )
+            candidates = [
+                (row.run_id, int(row.version or 0), row.lease_owner, row.lease_until)
+                for row in rows
+            ]
+        finally:
+            session.close()
+
+        reclaimed: List[str] = []
+        contended = 0
+        for run_id, version, lease_owner, lease_until in candidates:
+            if exclude_owner is not None and lease_owner == exclude_owner:
+                continue
+            stale = lease_until is None or lease_until < stale_before
+            if stale:
+                error_code = "orphaned_lease_expired"
+            else:
+                alive: Optional[bool] = None
+                if owner_is_alive is not None:
+                    try:
+                        alive = owner_is_alive(lease_owner)
+                    except Exception:  # noqa: BLE001 - 判定失败按无法判定处理
+                        alive = None
+                if alive is not False:
+                    continue  # lease 有效且持有者可能还活着：不碰
+                error_code = "owner_process_gone"
+            if self._reclaim_one(
+                run_id=run_id,
+                expected_version=version,
+                lease_owner=lease_owner,
+                error_code=error_code,
+                now=now,
+            ):
+                reclaimed.append(run_id)
+            else:
+                contended += 1
+        return ReclaimReport(run_ids=tuple(reclaimed), contended=contended)
+
+    def _reclaim_one(
+        self,
+        *,
+        run_id: str,
+        expected_version: int,
+        lease_owner: Optional[str],
+        error_code: str,
+        now: datetime,
+    ) -> bool:
+        """单行回收的条件 UPDATE（命中 1 行才写；未命中不抛错、不改行）。"""
+        conds = [
+            AgentRun.run_id == run_id,
+            AgentRun.state == RUNNING,
+            AgentRun.version == expected_version,
+        ]
+        if lease_owner is None:
+            conds.append(AgentRun.lease_owner.is_(None))
+        else:
+            conds.append(AgentRun.lease_owner == lease_owner)
+        session = self._session_factory()
+        try:
+            try:
+                res = session.execute(
+                    update(AgentRun)
+                    .where(*conds)
+                    .values(
+                        state=UNKNOWN,
+                        outcome=UNKNOWN,
+                        error_code=error_code,
+                        finished_at=now,
+                        version=AgentRun.version + 1,
+                        lease_owner=None,
+                        lease_until=None,
+                        # 崩溃的 run 无法确认是否产生过预算消耗：不把未知当 0。
+                        usage_unknown=True,
+                    )
+                )
+                rowcount = res.rowcount
+            except OperationalError:
+                session.rollback()
+                return False
+            if rowcount == 1:
+                session.commit()
+                return True
+            session.rollback()
+            return False
+        finally:
+            session.close()
+
+
 __all__ = [
     "ACCEPTED", "QUEUED", "RUNNING", "WAITING_APPROVAL", "CANCEL_REQUESTED",
     "SUCCEEDED", "FAILED", "CANCELLED", "PARTIAL", "UNKNOWN",
     "RUNNING_STATES", "TERMINAL_OUTCOMES", "ALL_STATE_WORDS",
     "CANCEL_TERMINAL_OUTCOMES", "is_terminal",
     "RunView", "AcceptResult", "ClaimResult", "FinishResult", "InvocationRecord",
-    "TransitionResult",
+    "TransitionResult", "ReclaimReport",
     "ExecutionStoreError", "RequestConflict", "RunNotFound", "StaleVersion",
     "InvalidTransition", "LeaseInvalid", "TerminalAlreadySet", "DuplicateInvocation",
     "CancelPrecedesResume",

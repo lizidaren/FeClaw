@@ -416,7 +416,11 @@ async def lifespan(app: FastAPI):
     # （客户端断开只退订，不取消 run）。supervisor 挂在 runtime.config 里（per-app，
     # 不新增 Runtime 字段、不改 ContextVar/委托/中间件）。
     try:
-        from services.run_supervisor import attach_supervisor, runner_enabled
+        from services.run_supervisor import (
+            attach_supervisor,
+            runner_enabled,
+            start_reaper,
+        )
 
         if runner_enabled():
             supervisor = attach_supervisor(runtime)
@@ -424,6 +428,26 @@ async def lifespan(app: FastAPI):
                 "[Runner] 单进程 RunSupervisor 已启用 owner=%s",
                 supervisor.owner_id,
             )
+            # R5d：先回收上一个进程崩溃/kill -9 留下的 running 孤儿（→ unknown，
+            # 不伪装 succeeded），再起低频 reaper。只写终态 + 释放 lease，不新增
+            # 路由；阈值/间隔见 RUN_HEARTBEAT_STALE_SEC / RUN_REAPER_INTERVAL_SEC。
+            try:
+                report = supervisor.reclaim_orphans_on_startup()
+                if getattr(report, "run_ids", ()):
+                    logger.warning(
+                        "[Runner] 启动回收 %d 个孤儿 running run → unknown：%s",
+                        len(report.run_ids), list(report.run_ids)[:10],
+                    )
+                if start_reaper(runtime) is not None:
+                    logger.info(
+                        "[Runner] 孤儿回收 reaper 已启动 interval=%ss stale=%ss",
+                        supervisor.reap_interval,
+                        supervisor.heartbeat_stale_seconds,
+                    )
+            except Exception as _reclaim_exc:  # noqa: BLE001 - 回收失败不阻塞启动
+                logger.warning(
+                    "[Runner] 孤儿回收初始化失败（不阻塞启动）: %s", _reclaim_exc
+                )
         else:
             logger.info(
                 "[Runner] FECLAW_RUNNER 未启用；执行仍走旧 SSE 生成器路径"

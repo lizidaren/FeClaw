@@ -330,6 +330,14 @@ class Settings(BaseSettings):
     FECLAW_RUNNER: bool = False
     # claim 的 lease 秒数（单 claim + 终态 fencing 的租约窗口）。
     FECLAW_RUNNER_LEASE_SECONDS: float = 60.0
+    # R5d：runner 心跳续租间隔（秒）。None/0 = 按 ``lease / 3`` 自动。
+    RUN_HEARTBEAT_INTERVAL_SEC: Optional[float] = None
+    # R5d：判定「running 但心跳已过期」的阈值（秒）。None/0 = ``lease * 1.5``
+    # （默认略大于 lease）。小于 lease 属危险配置：会把还活着的 run 收成 unknown。
+    RUN_HEARTBEAT_STALE_SEC: Optional[float] = None
+    # R5d：周期回收任务的间隔（秒，默认 60s）。低频只扫 ``running`` 的过期行；
+    # 回收终态固定 ``unknown``（崩溃的 run 无法确认结果，不伪装成功）。
+    RUN_REAPER_INTERVAL_SEC: float = 60.0
 
     # ─── Durable IRQ（R8b）───────────────────────────────────────────────
     # 开启后：审批/中断通知先落 ``interrupt_records``（pending）再入队/唤醒；
