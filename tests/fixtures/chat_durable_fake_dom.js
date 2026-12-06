@@ -80,7 +80,12 @@ function makeEl(tag) {
             if (i >= 0) el.children.splice(i, 0, c); else el.children.push(c);
             return c;
         },
-        remove() {},
+        remove() {
+            for (const root of [byId.messagesContainer, document.body]) {
+                const i = (root.children || []).indexOf(el);
+                if (i >= 0) { root.children.splice(i, 1); return; }
+            }
+        },
         removeChild(c) { const i = el.children.indexOf(c); if (i >= 0) el.children.splice(i, 1); },
         addEventListener(t, fn) { (el._listeners[t] = el._listeners[t] || []).push(fn); },
         setAttribute(k, v) { el._attrs[k] = v; },
@@ -104,7 +109,13 @@ function makeEl(tag) {
     });
     Object.defineProperty(el, 'innerHTML', {
         get() { return el._html || el._text; },
-        set(v) { el._html = String(v); if (v === '') { el.children.length = 0; el._text = ''; } }
+        set(v) {
+            el._html = String(v);
+            // 真实浏览器里 innerHTML 赋值后 textContent 是去掉标签的文本：
+            // 「重新生成」按正文回查原始 ID 依赖这个语义。
+            el._text = String(v).replace(/<[^>]*>/g, '');
+            if (v === '') { el.children.length = 0; el._text = ''; }
+        }
     });
     return el;
 }
@@ -115,16 +126,24 @@ const document = {
     createElement(tag) { return makeEl(tag); },
     querySelector() { return null; },
     querySelectorAll(sel) {
-        // 只实现模板用到的 `.cls` / `.cls:not(.other)`（不是通用选择器引擎）
-        const m = /^\.([A-Za-z0-9_-]+)(?::not\(\.([A-Za-z0-9_-]+)\))?$/.exec(String(sel || ''));
+        // 只实现模板用到的子集：`.cls` / `.cls.cls` / `.cls:not(.other)`
+        // 以及 `#messagesContainer .message.user`（不是通用选择器引擎）
+        const raw = String(sel || '').trim();
+        const descendant = /^#([A-Za-z0-9_-]+)\s+(.+)$/.exec(raw);
+        const root = descendant ? document.getElementById(descendant[1])
+            : document.getElementById('messagesContainer');
+        const rest = descendant ? descendant[2] : raw;
+        const m = /^((?:\.[A-Za-z0-9_-]+)+)(?::not\(\.([A-Za-z0-9_-]+)\))?$/.exec(rest);
         if (!m) return [];
+        const classes = m[1].slice(1).split('.');
         const out = [];
         (function walk(el) {
             for (const child of (el.children || [])) {
-                if (hasClass(child, m[1]) && !(m[2] && hasClass(child, m[2]))) out.push(child);
+                const hit = classes.every(function (c) { return hasClass(child, c); });
+                if (hit && !(m[2] && hasClass(child, m[2]))) out.push(child);
                 walk(child);
             }
-        })(document.getElementById('messagesContainer'));
+        })(root);
         return out;
     },
     addEventListener() {},
@@ -179,6 +198,40 @@ function fakeFetch(url, init) {
         }
         if (scenario === 'recovery' || scenario === 'unfinished') {
             return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        // U-4：真实服务端首轮会先发「🤔 正在准备...」「💬 准备生成回答...」两条
+        // pipeline 事件，随后才是 token / done（E2E 实测的残留现场）。
+        if (scenario === 'pipeline') {
+            return Promise.resolve(sseResponse([
+                { type: 'accepted', data: { run_id: 'run-pipe1234', session_id: 'sess-1', state: 'running', client_request_id: body.client_request_id } },
+                { type: 'pipeline', data: { content: '🤔 正在准备...' } },
+                { type: 'pipeline', data: { content: '💬 准备生成回答...' } },
+                { type: 'token', data: { content: '收到' } },
+                { type: 'done', data: { session_id: 'sess-1', run_id: 'run-pipe1234', outcome: 'succeeded', history_persisted: true, usage: {} } }
+            ]));
+        }
+        // N-5：第 2 次请求是「重新生成」；真实服务端按 client_request_id 幂等，
+        // 只回 run_state（带消息快照）+ 终止 DONE，不重复执行、不新增 user 消息。
+        if (scenario === 'regenerate') {
+            if (streamRequests.length === 1) {
+                return Promise.resolve(sseResponse([
+                    { type: 'accepted', data: { run_id: 'run-abc12345', session_id: 'sess-1', state: 'running', client_request_id: body.client_request_id } },
+                    { type: 'token', data: { content: '你' } },
+                    { type: 'token', data: { content: '好' } },
+                    { type: 'done', data: { session_id: 'sess-1', run_id: 'run-abc12345', outcome: 'succeeded', history_persisted: true, usage: {} } }
+                ]));
+            }
+            return Promise.resolve(sseResponse([
+                { type: 'run_state', data: {
+                    run_id: 'run-abc12345', session_id: 'sess-1', state: 'succeeded',
+                    client_request_id: body.client_request_id, deduplicated: true, resumed: true,
+                    snapshot: { messages: [
+                        { role: 'user', content: '你好' },
+                        { role: 'assistant', content: '你好，我是回答' }
+                    ] }
+                } },
+                { type: 'done', data: { run_id: 'run-abc12345', session_id: 'sess-1', outcome: 'succeeded', history_persisted: true, usage: {} } }
+            ]));
         }
         return Promise.resolve(sseResponse([
             { type: 'accepted', data: { run_id: 'run-abc12345', session_id: 'sess-1', state: 'running', client_request_id: body.client_request_id } },
@@ -252,6 +305,72 @@ function assert(cond, msg) {
         result.recoveredId = streamRequests[0].body.client_request_id;
         result.pendingAttempts = pending.attempts;
         result.requests = streamRequests.length;
+        result.ok = true;
+        console.log(JSON.stringify(result));
+        return;
+    }
+
+    // U-4：终态（done）时必须清掉所有未完成的流水线步骤
+    if (scenario === 'pipeline') {
+        byId.inputField.value = '你好';
+        await ctx.sendMessage();
+        const steps = collectClass(byId.messagesContainer, 'pipeline-step', []);
+        const statuses = collectClass(byId.messagesContainer, 'delivery-status', []);
+        result.pipelineStepsAtDone = steps.map(function (s) { return String(s.textContent || ''); });
+        result.deliveryStatus = statuses.length ? String(statuses[0].textContent || '') : '';
+        result.ok = true;
+        console.log(JSON.stringify(result));
+        return;
+    }
+
+    // N-5：点一次「重新生成」必须复用原 client_request_id，且不新增 user 气泡
+    if (scenario === 'regenerate') {
+        byId.inputField.value = '你好';
+        await ctx.sendMessage();
+        function messageEls() { return collectClass(byId.messagesContainer, 'message', []); }
+        function roleEls(role) {
+            return messageEls().filter(function (el) { return hasClass(el, role); });
+        }
+        result.firstId = streamRequests[0].body.client_request_id;
+        result.firstBody = streamRequests[0].body;
+        result.userBubblesBefore = roleEls('user').length;
+        result.assistantBubblesBefore = roleEls('assistant').length;
+        const requestsBefore = streamRequests.length;
+        await ctx.regenerateLast();
+        result.regenerateRequests = streamRequests.length - requestsBefore;
+        result.regenerateBody = streamRequests.length > requestsBefore
+            ? streamRequests[streamRequests.length - 1].body : null;
+        result.userBubblesAfter = roleEls('user').length;
+        result.assistantBubblesAfter = roleEls('assistant').length;
+        const assistants = roleEls('assistant');
+        result.lastAssistantHtml = assistants.length
+            ? String(assistants[assistants.length - 1].innerHTML || '') : '';
+        result.pipelineStepsAfter = collectClass(byId.messagesContainer, 'pipeline-step', []).length;
+        const statuses = collectClass(byId.messagesContainer, 'delivery-status', []);
+        result.deliveryStatus = statuses.length ? String(statuses[0].textContent || '') : '';
+        result.pendingTurn = store['feclaw_pending_turn_v1:testagent'] || null;
+        result.ok = true;
+        console.log(JSON.stringify(result));
+        return;
+    }
+
+    // N-5 反向：历史消息没有原始意图 ID（别人发的 / 本机索引已清）时，
+    // 必须「明确拒绝」而不是换新 ID 重发（那会把同一句 user 再写一遍）
+    if (scenario === 'regenerate-unknown') {
+        const container = byId.messagesContainer;
+        const userEl = document.createElement('div');
+        userEl.className = 'message user';
+        userEl.textContent = '历史消息';
+        container.appendChild(userEl);
+        const asstEl = document.createElement('div');
+        asstEl.className = 'message assistant';
+        asstEl.textContent = '历史回答';
+        container.appendChild(asstEl);
+        await ctx.regenerateLast();
+        result.regenerateRequests = streamRequests.length;
+        result.errorTexts = collectClass(container, 'error-message', []).map(function (el) {
+            return String(el.textContent || '');
+        });
         result.ok = true;
         console.log(JSON.stringify(result));
         return;

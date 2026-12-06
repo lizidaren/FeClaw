@@ -191,10 +191,102 @@
         return turn;
     }
 
+    // ── 「重新生成」支持：复用原轮意图 ID ────────────────────────────────
+    // 后端 accept_chat_request 只按 client_request_id 幂等，**没有 regenerate
+    // 语义**；换新 ID 必然再写一条 user 消息（重复入库）。所以重新生成只能
+    // 复用原 ID + 原 payload，让服务端命中「已有 run」而不是新建。
+    var TURN_INDEX_KEY = 'feclaw_turn_index_v1';
+    var MAX_INDEXED_TURNS = 40;
+
+    /** FNV-1a 32bit：只存正文指纹（不把用户正文写进存储）。 */
+    function hashText(text) {
+        var s = String(text == null ? '' : text);
+        var h = 0x811c9dc5;
+        for (var i = 0; i < s.length; i++) {
+            h ^= s.charCodeAt(i);
+            h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+        }
+        return (h >>> 0).toString(36);
+    }
+
+    function turnIndexKey(agentHash) {
+        return TURN_INDEX_KEY + ':' + String(agentHash || '');
+    }
+
+    function _readTurnIndex(agentHash, storage) {
+        var s = storage || _defaultStorage();
+        if (!s) return [];
+        try {
+            var raw = s.getItem(turnIndexKey(agentHash));
+            if (!raw) return [];
+            var parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+            return [];
+        }
+    }
+
+    /**
+     * 记下「本机发出过的一轮」：会话 + 正文指纹 → client_request_id。
+     * 只为刷新后仍能「重新生成」而存在；不存正文、不存附件。
+     */
+    function rememberTurnId(agentHash, sessionId, content, clientRequestId, storage) {
+        var id = String(clientRequestId || '');
+        if (!ID_RE.test(id)) return false;
+        var s = storage || _defaultStorage();
+        if (!s) return false;
+        try {
+            var kept = _readTurnIndex(agentHash, s).filter(function (it) {
+                return it && it.id !== id;
+            });
+            kept.push({
+                sid: sessionId || null,
+                h: hashText(content),
+                id: id,
+                at: Date.now()
+            });
+            if (kept.length > MAX_INDEXED_TURNS) kept = kept.slice(kept.length - MAX_INDEXED_TURNS);
+            s.setItem(turnIndexKey(agentHash), JSON.stringify(kept));
+            return true;
+        } catch (e) {
+            return false;   // 配额/隐私模式：只是失去刷新后的重新生成，不影响发送
+        }
+    }
+
+    /** 同会话 + 同正文 → 原客户端的 client_request_id（找不到返回 null）。 */
+    function findTurnId(agentHash, sessionId, content, storage) {
+        var h = hashText(content);
+        var arr = _readTurnIndex(agentHash, storage);
+        for (var i = arr.length - 1; i >= 0; i--) {
+            var it = arr[i];
+            if (!it || it.h !== h) continue;
+            if ((it.sid || null) !== (sessionId || null)) continue;
+            if (!ID_RE.test(String(it.id || ''))) continue;
+            return it.id;
+        }
+        return null;
+    }
+
+    /**
+     * 用**已有的** client_request_id 构造一轮（重新生成 / 幂等重放）。
+     * 绝不生成新 ID：同 ID + 同 payload 才会被服务端按幂等命中。
+     */
+    function reuse(clientRequestId, opts, now) {
+        opts = opts || {};
+        var id = String(clientRequestId || '');
+        if (!ID_RE.test(id)) throw new Error('client_request_id 缺失或格式非法');
+        var turn = begin(opts, now);
+        turn.client_request_id = id;
+        turn.regenerate = true;
+        return turn;
+    }
+
     return {
         STORAGE_KEY: STORAGE_KEY,
         MAX_AGE_MS: MAX_AGE_MS,
         MAX_PARTIAL_CHARS: MAX_PARTIAL_CHARS,
+        TURN_INDEX_KEY: TURN_INDEX_KEY,
+        MAX_INDEXED_TURNS: MAX_INDEXED_TURNS,
         ID_RE: ID_RE,
         newUuid: newUuid,
         newClientRequestId: newClientRequestId,
@@ -206,6 +298,10 @@
         clear: clear,
         isFresh: isFresh,
         isRecoverable: isRecoverable,
-        updatePartial: updatePartial
+        updatePartial: updatePartial,
+        hashText: hashText,
+        rememberTurnId: rememberTurnId,
+        findTurnId: findTurnId,
+        reuse: reuse
     };
 });
