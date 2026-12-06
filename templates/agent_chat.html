@@ -480,6 +480,30 @@
             font-size: 13px;
         }
 
+        /* U-7：空输入提示（不改变既有布局，只做轻提示） */
+        .composer-hint {
+            position: fixed;
+            left: 50%;
+            bottom: 108px;
+            transform: translateX(-50%);
+            padding: 8px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            background: var(--bg-message);
+            color: var(--text-light);
+            font-size: 13px;
+            opacity: 0;
+            visibility: hidden;
+            transition: opacity 0.2s, visibility 0.2s;
+            z-index: 20;
+            pointer-events: none;
+        }
+
+        .composer-hint.show {
+            opacity: 1;
+            visibility: visible;
+        }
+
         /* 图片按钮 */
         .image-btn {
             width: 44px;
@@ -1027,6 +1051,7 @@
         // 状态
         let currentSessionId = null;
         let isStreaming = false;
+        let _composerHintTimer = null;    // U-7：空输入提示的自动隐藏定时器
         let selectedImageBase64 = null;  // 选中的图片 base64 数据
 let selectedFileName = null;     // 选中的文件名（非图片文件）
 let selectedFilePath = null;     // 上传后的 VFS 路径
@@ -1284,6 +1309,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     selectedImageBase64 = e.target.result;
                     document.getElementById('imagePreview').src = selectedImageBase64;
                     document.getElementById('imagePreviewArea').style.display = 'block';
+                    updateSendButtonState();
                 };
                 reader.readAsDataURL(file);
             } else {
@@ -1319,6 +1345,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 document.getElementById('imagePreview').style.display = 'none';
                 document.getElementById('filePreviewName').textContent = '📄 ' + file.name;
                 document.getElementById('imagePreviewArea').style.display = 'block';
+                updateSendButtonState();
             } catch (e) {
                 alert('上传失败: ' + e.message);
             }
@@ -1333,6 +1360,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             document.getElementById('imagePreview').src = '';
             document.getElementById('imagePreview').style.display = 'block';
             document.getElementById('filePreviewName').textContent = '';
+            updateSendButtonState();
         }
 
         // U-13：会话深链接 `?session=<id>`。
@@ -1350,19 +1378,28 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
-        // 只改 URL（replaceState），不新增历史记录 —— 切换会话是就地替换，
-        // 这样「后退」回到的是上一个会话，而不是把每个点击都塞进历史栈。
-        function syncSessionUrl(sessionId) {
+        // U-13：只改 URL，但区分「用户主动切换」与「同一会话内刷新」：
+        //   push    —— 用户点击其它会话：产生历史项，浏览器后退能回到上一个会话
+        //   replace —— 首屏/深链接、同一会话内刷新、popstate 恢复：不新增历史项
+        // 旧实现一律 replaceState，切换多少次都没有历史项，后退直接离开聊天页
+        // 落到 /dashboard。
+        function syncSessionUrl(sessionId, mode) {
             try {
-                if (typeof history === 'undefined' || !history
-                        || typeof history.replaceState !== 'function') return;
+                if (typeof history === 'undefined' || !history) return;
                 const params = new URLSearchParams(String(location.search || ''));
                 if (sessionId) params.set('session', sessionId);
                 else params.delete('session');
                 const qs = params.toString();
                 const url = String(location.pathname || '') + (qs ? '?' + qs : '')
                     + String(location.hash || '');
-                history.replaceState({ session: sessionId || null }, '', url);
+                const state = { session: sessionId || null };
+                if (mode === 'push' && typeof history.pushState === 'function') {
+                    history.pushState(state, '', url);
+                    return;
+                }
+                if (typeof history.replaceState === 'function') {
+                    history.replaceState(state, '', url);
+                }
             } catch (e) {
                 // 历史 API 不可用（file:// / 沙箱）时不能影响会话加载
             }
@@ -1483,7 +1520,10 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         }
 
         // 加载会话
-        async function loadSession(sessionId) {
+        // options.pushHistory=true 只用于「用户主动切换会话」（产生历史项）；
+        // 首屏深链接、同一会话内刷新、popstate 恢复一律 replace。
+        async function loadSession(sessionId, options) {
+            const previousSessionId = currentSessionId;
             try {
                 const response = await fetch(`/api/chat/sessions/${sessionId}`);
                 
@@ -1523,8 +1563,10 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     else el.removeAttribute('aria-current');
                 });
 
-                // U-13：地址栏跟着当前会话走（replaceState，不新增历史项）
-                syncSessionUrl(currentSessionId);
+                // U-13：地址栏跟着当前会话走；只有用户主动切换到「另一个」会话才 push
+                const pushHistory = !!(options && options.pushHistory)
+                    && session.session_id !== previousSessionId;
+                syncSessionUrl(currentSessionId, pushHistory ? 'push' : 'replace');
             } catch (error) {
                 console.error('加载会话失败:', error);
             }
@@ -1993,6 +2035,38 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             scrollToBottom();
         }
 
+        // U-16：SSE 路径的搜索弹窗也要做焦点圈定。
+        // 旧的 Tab 陷阱只写在 USE_WEBSOCKET 的死分支（showSearchModal 所在），
+        // 当前走 SSE，弹窗打开后 Tab 会从关闭按钮逃到 BODY → 菜单/文件/控制台链接。
+        // 这里复用文件页（agent_files.html）已验证的同一实现，保持行为一致。
+        // A11Y-DIALOG-TRAP-BEGIN
+        function _a11yFocusables(root) {
+            if (!root || !root.querySelectorAll) return [];
+            var nodes = root.querySelectorAll(
+                'a[href], button:not([disabled]), input:not([disabled]), ' +
+                'select:not([disabled]), textarea:not([disabled]), ' +
+                '[tabindex]:not([tabindex="-1"])'
+            );
+            return Array.prototype.slice.call(nodes).filter(function (el) {
+                if (el.getClientRects && el.getClientRects().length > 0) return true;
+                return el.offsetParent !== null;
+            });
+        }
+
+        function _a11yTrapTab(event, dialog, active) {
+            var focusables = _a11yFocusables(dialog);
+            if (!focusables.length) { event.preventDefault(); return; }
+            var first = focusables[0];
+            var last = focusables[focusables.length - 1];
+            var inside = !!(dialog.contains && active && dialog.contains(active));
+            if (event.shiftKey) {
+                if (!inside || active === first) { event.preventDefault(); last.focus(); }
+            } else if (!inside || active === last) {
+                event.preventDefault(); first.focus();
+            }
+        }
+        // A11Y-DIALOG-TRAP-END
+
         // ── 流水线 / 搜索进度（SSE 持久 run 路径）──────────────────────────
         // 复用 WS 时代的样式类与文案：pipeline-step / search-count-badge /
         // search-modal-*。SSE 也发 pipeline / search_progress 事件，不能因为
@@ -2001,18 +2075,31 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         let _searchModal = null;      // 当前打开的结果弹窗 overlay
         let _searchModalBody = null;
         let _searchModalQuery = '';
+        let _searchModalReturnFocus = null;  // 打开弹窗前焦点，关闭后恢复
 
-        function _closeSearchModal() {
+        function _closeSearchModal(restoreFocus) {
+            const hadModal = !!_searchModal;
             if (_searchModal) {
                 _searchModal.remove();
                 _searchModal = null;
             }
             _searchModalBody = null;
             _searchModalQuery = '';
+            const prev = _searchModalReturnFocus;
+            _searchModalReturnFocus = null;
+            // 重开弹窗时传 false：不让上一次的焦点恢复抢走新弹窗的首焦点
+            if (hadModal && restoreFocus !== false && prev
+                    && typeof prev.focus === 'function'
+                    && (typeof document.contains !== 'function' || document.contains(prev))) {
+                try { prev.focus(); } catch (e) { /* 来源元素已被移除 */ }
+            }
         }
 
         function _openSearchModal(query) {
-            _closeSearchModal();
+            // 先记下来源焦点（画布上的搜索结果步骤），关闭弹窗后还回去
+            const opener = (typeof document !== 'undefined' && document && document.activeElement)
+                ? document.activeElement : null;
+            _closeSearchModal(false);
             const overlay = document.createElement('div');
             overlay.className = 'search-modal-overlay';
             const body = document.createElement('div');
@@ -2027,12 +2114,13 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 </div>
             `;
             overlay.querySelector('.search-modal').appendChild(body);
-            overlay.querySelector('.close-btn').onclick = _closeSearchModal;
+            overlay.querySelector('.close-btn').onclick = function() { _closeSearchModal(); };
             overlay.onclick = function(e) { if (e.target === overlay) _closeSearchModal(); };
             document.body.appendChild(overlay);
             _searchModal = overlay;
             _searchModalBody = body;
             _searchModalQuery = query;
+            _searchModalReturnFocus = (opener && opener !== document.body) ? opener : null;
             const closeBtn = overlay.querySelector('.close-btn');
             if (closeBtn) closeBtn.focus();
         }
@@ -2089,11 +2177,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             badge.textContent = '📝 ' + String((_searchStreams[query] || '').length) + '字';
         }
 
-        // Esc 关闭结果弹窗（只挂一次；没有弹窗时是空操作）
+        // U-16：Esc 关闭 + Tab/Shift+Tab 圈定在弹窗内（capture 阶段拦截，
+        // 即使焦点已经落到背景元素上也能拉回弹窗）。只挂一次；没有弹窗时是空操作。
         document.addEventListener('keydown', function(e) {
             if (!_searchModal) return;
-            if (e.key === 'Escape') { e.preventDefault(); _closeSearchModal(); }
-        });
+            if (e.key === 'Escape') { e.preventDefault(); _closeSearchModal(); return; }
+            if (e.key !== 'Tab') return;
+            _a11yTrapTab(e, _searchModal, document.activeElement);
+        }, true);
 
         // 发送/恢复一轮：内部按同一 client_request_id 重试；只有拿到终止 DONE
         // 才算完成。断流会保留 pending turn，刷新后由 recoverPendingTurn 重放。
@@ -2569,6 +2660,17 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                         const idx = offlineOutbox.indexOf(item);
                         if (idx >= 0) offlineOutbox.splice(idx, 1);
                         outboxPersist();
+                        // N-1：补发成功 ⇒ 清掉输入框里仍留着的同一条草稿。
+                        // 否则用户再点一次发送，同一句会被当成新消息重复入库
+                        // （实测 user 行 1→2）。输入框已有其它内容时不动。
+                        const inputEl = document.getElementById('inputField');
+                        const sentText = String((item.turn && item.turn.content) || '').trim();
+                        if (inputEl && sentText
+                                && String(inputEl.value || '').trim() === sentText) {
+                            inputEl.value = '';
+                            inputEl.style.height = 'auto';
+                            updateSendButtonState();
+                        }
                         // 后续排队消息接续到同一会话
                         if (currentSessionId) {
                             offlineOutbox.forEach(function (it) {
@@ -2669,8 +2771,12 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             console.log('[sendMessage] content:', content, 'image:', selectedImageBase64 ? 'yes' : 'no', 'file:', selectedFileName, 'isStreaming:', isStreaming);
 
-            // 如果没有内容且没有图片也没有文件，不发送
-            if ((!content && !selectedImageBase64 && !selectedFilePath) || isStreaming) return;
+            // U-7：空输入不能「点了没反应」。按钮已置灰；键盘回车 / 程序化调用
+            // 走到这里时给一条明确提示，绝不静默返回。
+            if ((!content && !selectedImageBase64 && !selectedFilePath) || isStreaming) {
+                if (!isStreaming) showComposerHint('请输入内容');
+                return;
+            }
 
             // 如果有文件但没有文字，自动添加提示
             const msgContent = (!content && selectedFilePath) ? '请查看并处理这个文件：' + selectedFileName : content;
@@ -2690,9 +2796,24 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 return;
             }
 
+            // N-1：同一条内容还在补发队列里时，先触发补发而不是再发一遍；
+            // 否则即时发送 + 队列补发会让同一条消息入库两次。
+            const duplicateQueued = offlineOutbox.some(function (it) {
+                return !it.failed
+                    && String((it.turn && it.turn.content) || '').trim() === msgContent.trim()
+                    && (it.turn.image_url || null) === (selectedImageBase64 || null)
+                    && (it.turn.file_path || null) === (selectedFilePath || null);
+            });
+            if (duplicateQueued) {
+                showComposerHint('该消息正在补发，请稍候');
+                flushOfflineOutbox();
+                return;
+            }
+
             // 清空输入
             input.value = '';
             input.style.height = 'auto';
+            updateSendButtonState();
 
             // 显示用户消息（如果有图片，显示图片预览）
             const userMessageEl = appendMessage('user', msgContent, false, selectedImageBase64, selectedFileName);
@@ -3034,6 +3155,46 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             el.classList.add('has-actions');
         }
 
+        // U-7：空输入反馈 —— 无文字/图片/文件时发送键置灰；键盘路径给轻提示。
+        function hasComposerContent() {
+            const input = document.getElementById('inputField');
+            const text = input ? String(input.value || '').trim() : '';
+            return !!(text || selectedImageBase64 || selectedFilePath);
+        }
+
+        function updateSendButtonState() {
+            const btn = document.getElementById('sendBtn');
+            if (!btn) return;
+            if (isStreaming) {
+                // 流式期间按钮是「停止」，必须保持可点
+                btn.disabled = false;
+                return;
+            }
+            const empty = !hasComposerContent();
+            btn.disabled = empty;
+            btn.title = empty ? '请输入内容' : '发送';
+        }
+
+        function showComposerHint(text) {
+            let el = document.getElementById('composerHint');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'composerHint';
+                el.className = 'composer-hint';
+                el.setAttribute('role', 'status');
+                el.setAttribute('aria-live', 'polite');
+                document.body.appendChild(el);
+            }
+            el.textContent = text;
+            el.classList.add('show');
+            if (_composerHintTimer) clearTimeout(_composerHintTimer);
+            _composerHintTimer = setTimeout(function() {
+                el.classList.remove('show');
+                el.textContent = '';
+                _composerHintTimer = null;
+            }, 1800);
+        }
+
         // 设置流式状态（流式期间把发送键就地切换为「停止」）
         function setStreaming(streaming) {
             isStreaming = streaming;
@@ -3052,6 +3213,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 btn.title = '发送';
                 btn.disabled = false;
             }
+            updateSendButtonState();
         }
 
         // 发送/停止二合一入口
@@ -3120,10 +3282,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         }
 
         // 新建对话
-        function newChat() {
+        // pushHistory=false 用于 popstate / 删除会话后的内部复位（不新增历史项）
+        function newChat(pushHistory) {
             currentSessionId = null;
             // U-13：新建会话后地址栏不再指向旧会话
-            syncSessionUrl(null);
+            syncSessionUrl(null, pushHistory === false ? 'replace' : 'push');
             stickToBottom = true;
             document.getElementById('chatTitle').textContent = '新对话';
             document.getElementById('messagesContainer').innerHTML = `
@@ -3225,7 +3388,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // 加载会话后关闭侧边栏（仅手机端）
         function loadSessionAndClose(sessionId) {
-            loadSession(sessionId);
+            // U-13：用户主动切换会话 ⇒ 产生历史项（后退能回到上一个会话）
+            loadSession(sessionId, { pushHistory: true });
             if (window.innerWidth <= 768) {
                 closeSidebar();
             }
@@ -3235,9 +3399,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         onWindowEvent('popstate', function () {
             const id = sessionIdFromUrl();
             if (id) {
-                loadSession(id);
+                loadSession(id, { pushHistory: false });
             } else if (currentSessionId) {
-                newChat();
+                newChat(false);
             }
         });
 
@@ -3255,7 +3419,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 loadSessions();
                 
                 if (currentSessionId === sessionId) {
-                    newChat();
+                    newChat(false);
                 }
             } catch (error) {
                 console.error('删除会话失败:', error);
@@ -3351,7 +3515,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         inputField.addEventListener('input', function() {
             this.style.height = 'auto';
             this.style.height = Math.min(this.scrollHeight, 150) + 'px';
+            updateSendButtonState();
         });
+
+        // U-7：首屏空输入即置灰（避免按钮显示为可点、点击却无反应）
+        updateSendButtonState();
 
         // 监听滚动：用户上滑即关闭自动跟随，并显示「回到底部」
         document.getElementById('messagesContainer').addEventListener('scroll', function() {
