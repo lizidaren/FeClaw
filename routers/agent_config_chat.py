@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from config import settings
 from models.database import get_db
 from utils.auth import get_current_user, User
+from utils.csrf import csrf_protect
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Agent Config Chat"])
@@ -37,6 +38,7 @@ async def agent_config_chat(
     request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """LLM 流式代理 — 透传 DeepSeek
 

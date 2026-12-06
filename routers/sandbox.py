@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from models.database import User
 from utils.auth import get_current_user
+from utils.csrf import csrf_protect
 from typing import Optional
 
 from services.sandbox_manager import (
@@ -105,7 +106,11 @@ def _get_sandbox_manager(agent_hash: str) -> SandboxManager:
 # ============================================================================
 
 @router.post("/execute", response_model=ExecuteResponse)
-async def sandbox_execute(req: ExecuteRequest, user: User = Depends(get_current_user)):
+async def sandbox_execute(
+    req: ExecuteRequest,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
     """
     执行 Python 代码（在安全沙箱中）
 
@@ -199,7 +204,11 @@ async def sandbox_status(user: User = Depends(get_current_user)):
 
 
 @router.post("/{sandbox_id}/stop")
-async def sandbox_stop(sandbox_id: str, user: User = Depends(get_current_user)):
+async def sandbox_stop(
+    sandbox_id: str,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
     """停止后台沙箱任务（Q19/H3：只允许停止自己的任务）"""
     # 只遍历当前用户自己的 manager —— 防止跨租户停止他人任务
     for manager in _sandbox_managers.values():

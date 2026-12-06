@@ -147,7 +147,13 @@ class TestCookieOnlyBrowserFlow:
         assert changed.status_code == 200, changed.text
 
         # 3) 登出（服务端清 cookie，含 host-only/domain 变体 + TOTP + CSRF）
-        logout = client.post("/api/auth/logout")
+        #    P1/E2E-5：登出也是写端点，浏览器由 token-sync.js 自动补双提交头；
+        #    本用例断言不变（仍要求 200 + 之后 401），只补上浏览器本就发送的头。
+        #    注意：改密成功会**轮换** CSRF cookie，登出必须用当前 cookie 值
+        #    （与浏览器每次从可读 cookie 取值的 token-sync 行为一致）。
+        csrf = client.cookies.get("feclaw_csrf")
+        assert csrf
+        logout = client.post("/api/auth/logout", headers={"X-CSRF-Token": csrf})
         assert logout.status_code == 200, logout.text
 
         # 4) 之后必须 401

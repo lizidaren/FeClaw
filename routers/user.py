@@ -334,7 +334,8 @@ async def get_vfs_upload_url(
     body: UploadUrlRequest,
     expires: int = Query(3600, ge=60, le=86400, description="URL expiry in seconds"),
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Get a presigned PUT URL for uploading a file to VFS.
@@ -366,7 +367,8 @@ async def create_vfs_dir(
     hash: str,
     body: MkdirRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Create a VFS directory.
@@ -392,7 +394,8 @@ async def delete_vfs_path(
     hash: str,
     path: str = Query(..., description="VFS path to delete"),
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Delete a VFS file or empty directory.
@@ -428,7 +431,8 @@ async def move_vfs_path(
     hash: str,
     body: MoveRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Rename or move a VFS file/directory.
@@ -467,7 +471,8 @@ async def set_vfs_permission(
     hash: str,
     body: PermissionRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Set file permission for an Agent on a VFS path.
@@ -503,7 +508,8 @@ async def receive_vfs_events(
     hash: str,
     body: FileEventsRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Receive file operation event notifications from Desktop.
@@ -531,7 +537,8 @@ async def update_agent_settings(
     hash: str,
     body: AgentSettingsRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Update agent display settings (sync from Desktop).
@@ -579,7 +586,8 @@ async def update_agent_avatar(
     hash: str,
     body: AgentAvatarRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Set or clear agent avatar URL."""
     agent = _get_agent_or_404(db, hash, user_id)
@@ -597,7 +605,8 @@ async def update_agent_avatar(
 async def delete_agent(
     hash: str,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Delete an agent by hash (full cleanup)."""
     agent = _get_agent_or_404(db, hash, user_id)
@@ -667,7 +676,8 @@ async def update_agent_config(
     hash: str,
     body: UpdateAgentConfigRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Update agent configuration: persona, tools, and/or config files.
@@ -1184,7 +1194,8 @@ async def get_user_permissions(
 async def create_agent(
     request: Request,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     为当前用户创建一个新 Agent
@@ -1303,6 +1314,7 @@ async def create_user_moment(
     body: CreateMomentRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Manually create a moment for a specific group.

@@ -19,6 +19,7 @@ from services.agent_jwt_service import agent_jwt_service
 from services.agent_init_service import agent_init_service
 from utils.auth import get_current_user
 from utils.agent_access import agent_belongs_to_user
+from utils.csrf import csrf_protect
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -145,7 +146,8 @@ async def agent_status(
 async def create_agent(
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     创建新的 Agent
@@ -232,7 +234,8 @@ async def initialize_agent_by_hash(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     通过 agent_hash 初始化 Agent
@@ -398,7 +401,8 @@ async def update_agent_settings_by_hash(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """按 hash 更新 Agent 显示设置（重命名的唯一 HTTP 契约在 console 侧的实现）。
 
@@ -466,7 +470,8 @@ async def update_agent(
     agent_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     更新 Agent 配置
@@ -515,7 +520,8 @@ async def delete_agent(
     agent_id: int,
     delete_chat: bool = Query(False, description="是否同时清理 ChatHistory（私聊记录）"),
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     删除 Agent
@@ -603,7 +609,8 @@ async def delete_agent(
 async def issue_agent_token(
     agent_id: int,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     为 Agent 签发 JWT token
@@ -632,7 +639,8 @@ async def initialize_agent(
     agent_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     初始化 Agent
@@ -809,7 +817,8 @@ async def update_agent_config(
     agent_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     更新 Agent 配置（persona, style, tools）

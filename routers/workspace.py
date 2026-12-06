@@ -33,6 +33,7 @@ from services.workspace_service import (
 from services.totp_service import totp_service
 from services.rate_limiter import totp_verify_limiter
 from services.file_storage import create_file_storage as s
+from utils.csrf import csrf_protect
 
 
 router = APIRouter(prefix="/api/workspace", tags=["工作区管理"])
@@ -117,7 +118,11 @@ async def get_workspace_info(user: User = Depends(get_current_user), db: Session
 
 
 @router.post("/me/init", response_model=InitResponse)
-async def initialize_workspace(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def initialize_workspace(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
+):
     """初始化用户工作区"""
     workspace = init_user_workspace(str(user.id), db)
     from services.workspace_service import get_user_workspace_root
@@ -158,7 +163,11 @@ async def get_memory(
 
 
 @router.post("/me/memory/sync", response_model=MemorySyncResponse)
-async def sync_memory(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def sync_memory(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
+):
     """合并每日记忆到长期记忆"""
     result = sync_daily_memory_to_memory(str(user.id), db)
     return MemorySyncResponse(**result)
@@ -168,7 +177,8 @@ async def sync_memory(user: User = Depends(get_current_user), db: Session = Depe
 async def ensure_files(
     user_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """确保 agent 目录下必要文件存在"""
     # 验证用户只能操作自己的数据
@@ -195,7 +205,12 @@ async def get_file(path: str, user: User = Depends(get_current_user)):
 
 
 @router.put("/me/file/{path:path}", response_model=FileUpdateResponse)
-async def update_file(path: str, request: FileUpdateRequest, user: User = Depends(get_current_user)):
+async def update_file(
+    path: str,
+    request: FileUpdateRequest,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
     """更新文件内容"""
     result = update_workspace_file(str(user.id), path, request.content)
     if result is None:
@@ -204,7 +219,11 @@ async def update_file(path: str, request: FileUpdateRequest, user: User = Depend
 
 
 @router.delete("/me/file/{path:path}")
-async def delete_file(path: str, user: User = Depends(get_current_user)) -> dict:
+async def delete_file(
+    path: str,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """删除文件"""
     success = delete_workspace_file(str(user.id), path)
     if not success:
@@ -232,7 +251,10 @@ class TOTPVerifyResponse(BaseModel):
 
 
 @router.post("/totp/generate", response_model=TOTPGenerateResponse)
-async def generate_totp(user: User = Depends(get_current_user)):
+async def generate_totp(
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
     """
     生成 TOTP 登录码（Agent 调用）
     
@@ -402,7 +424,8 @@ async def get_file_jwt(
 async def update_file_jwt(
     path: str,
     content: str,
-    user_id: str = Depends(get_user_from_jwt)
+    user_id: str = Depends(get_user_from_jwt),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """
     更新文件内容（JWT 鉴权）
@@ -420,7 +443,8 @@ async def update_file_jwt(
 async def upload_file_jwt(
     path: str,
     file: UploadFile = File(...),
-    user_id: str = Depends(get_user_from_jwt)
+    user_id: str = Depends(get_user_from_jwt),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     上传文件（JWT 鉴权）
@@ -441,7 +465,8 @@ async def upload_file_jwt(
 @router.delete("/file")
 async def delete_file_jwt(
     path: str,
-    user_id: str = Depends(get_user_from_jwt)
+    user_id: str = Depends(get_user_from_jwt),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """
     删除文件（JWT 鉴权）

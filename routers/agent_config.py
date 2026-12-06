@@ -19,6 +19,7 @@ from models.database import get_db, AgentProfile, AgentConfig
 from services.agent_init_service import agent_init_service
 from utils.auth import get_current_user, User
 from utils.agent_access import agent_belongs_to_user
+from utils.csrf import csrf_protect
 from services.model_registry import resolve as resolve_model, PROVIDER_META
 
 logger = logging.getLogger(__name__)
@@ -76,7 +77,8 @@ async def generate_persona(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """使用 DeepSeek 生成人格配置内容"""
     # 验证所有权
@@ -162,7 +164,8 @@ async def generate_persona_stream(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """使用 DeepSeek 流式生成人格配置内容，返回 SSE 流"""
     # 验证所有权
@@ -429,7 +432,8 @@ async def save_agent_config(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """保存 Agent 配置（soul / identity / user / bootstrap + persona merge）"""
     agent = _verify_agent_ownership(agent_hash, user, db)

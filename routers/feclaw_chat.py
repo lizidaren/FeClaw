@@ -1466,7 +1466,8 @@ async def create_chat_session(
     request: CreateSessionRequest,
     req: Request,
     user_id: int = Depends(get_agent_scoped_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ) -> CreateSessionResponse:
     """
     创建一个新会话（Mobile 一对一场景）。
@@ -1670,7 +1671,8 @@ async def archive_session(
     session_id: str,
     req: Request,
     user_id: int = Depends(get_agent_scoped_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """
     归档会话

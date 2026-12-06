@@ -42,6 +42,7 @@ from utils.auth import (
     is_token_revoked,
 )
 from utils.auth_cookies import clear_auth_cookies, clear_session_cookies
+from utils.csrf import csrf_protect
 from models.database import User as DbUser
 from utils.qr import generate_qr_data_url
 from services.file_storage import create_file_storage as s
@@ -180,7 +181,7 @@ async def get_user_for_page(request: Request) -> Optional[str]:
 # ==================== 认证选项端点 ====================
 
 @router.post("/api/auth/logout")
-async def logout_api(request: Request):
+async def logout_api(request: Request, _csrf: None = Depends(csrf_protect)):
     """退出登录：服务端吊销 + 清除全部认证 cookie。
 
     Q1 修复的两个缺陷：
@@ -538,7 +539,11 @@ async def verify_totp(request: TOTPVerifyRequest, req: Request):
 
 
 @router.post("/api/totp/generate", response_model=TOTPGenerateResponse)
-async def generate_totp(request: TOTPVerifyRequest, user=Depends(get_current_user)):
+async def generate_totp(
+    request: TOTPVerifyRequest,
+    user=Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
     """生成 Agent 的 TOTP 二维码 + 登录链接（Q19/C2：不再返回验证码）。
 
     Q19/C2 修复：
@@ -890,7 +895,13 @@ async def get_file(path: str, request: Request, agent_hash: str = Depends(get_au
 
 
 @router.put("/api/file")
-async def update_file(path: str, body: FileUpdateRequest, req: Request, agent_hash: str = Depends(get_authorized_agent_hash)) -> dict:
+async def update_file(
+    path: str,
+    body: FileUpdateRequest,
+    req: Request,
+    agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """更新文件内容（Q12：归属校验由 get_authorized_agent_hash 统一把关）"""
     # Validate path (prevent path traversal)
     import os as _os
@@ -956,7 +967,12 @@ async def update_file(path: str, body: FileUpdateRequest, req: Request, agent_ha
 
 
 @router.delete("/api/file")
-async def delete_file(path: str, request: Request, agent_hash: str = Depends(get_authorized_agent_hash)) -> dict:
+async def delete_file(
+    path: str,
+    request: Request,
+    agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """删除文件（Q12：归属校验由 get_authorized_agent_hash 统一把关）"""
     # Validate path (prevent path traversal)
     import os as _os
@@ -1058,7 +1074,12 @@ class SignedUrlResponse(PydanticModel):
     method: str  # "PUT" | "GET"
 
 @router.post("/api/file/signed-url", response_model=SignedUrlResponse)
-async def get_signed_url(body: SignedUrlRequest, req: Request, agent_hash: str = Depends(get_authorized_agent_hash)):
+async def get_signed_url(
+    body: SignedUrlRequest,
+    req: Request,
+    agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
+):
     """
     生成签名 URL（前端直接操作 COS）
 
@@ -1634,7 +1655,12 @@ async def get_agent_status_api(request: Request, user: User = Depends(get_curren
 
 
 @router.post("/api/agent/initialize")
-async def initialize_agent_api(request: Request, body: InitializeRequest, user: User = Depends(get_current_user)) -> dict:
+async def initialize_agent_api(
+    request: Request,
+    body: InitializeRequest,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """初始化 Agent（JWT 鉴权）"""
     agent_hash = extract_hash_from_host(_get_domain(request))
     if not agent_hash:
@@ -1789,7 +1815,12 @@ class SettingsUpdateRequest(BaseModel):
 
 
 @router.put("/api/settings")
-async def update_settings_api(request: Request, body: SettingsUpdateRequest, user: User = Depends(get_current_user)) -> dict:
+async def update_settings_api(
+    request: Request,
+    body: SettingsUpdateRequest,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """更新配置（JWT 鉴权）"""
     agent_hash = extract_hash_from_host(_get_domain(request))
     if not agent_hash:
@@ -1851,6 +1882,7 @@ async def upload_file_vfs(
     request: Request,
     file: UploadFile = File(...),
     agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Upload file to agent VFS（Q12：归属校验由 get_authorized_agent_hash 统一把关）"""
     import os as _os

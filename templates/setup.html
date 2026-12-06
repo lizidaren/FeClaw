@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% if setup_done %}系统配置摘要 - FeClaw{% else %}配置向导 - FeClaw{% endif %}</title>
     <link rel="stylesheet" href="/static/css/setup.css">
+    {# T18a：/setup/* 写端点与其它写接口同一 CSRF 依赖；向导页也必须注入双提交头 #}
+    <script src="/static/js/token-sync.js"></script>
     <script>
         // 冷启动：从 URL 读取 token。正常启动时 token 为空，跳到 /login。
         // setup_done 时跳过 token 跳走逻辑（已配置完成允许匿名访问 summary）

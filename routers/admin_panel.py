@@ -46,6 +46,7 @@ from services.setup_service import (
     verify_provider as svc_verify_provider,
 )
 from utils.auth_dependencies import get_admin_user, get_current_user_optional
+from utils.csrf import csrf_protect
 
 logger = logging.getLogger(__name__)
 
@@ -323,6 +324,7 @@ class AdminConfigPayload(BaseModel):
 async def update_config(
     payload: AdminConfigPayload,
     admin: User = Depends(get_admin_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """保存一个或多个 section。每个 section 独立处理，可单独或批量提交。"""
     updates: Dict[str, str] = {}
@@ -442,6 +444,7 @@ async def update_config(
 async def test_provider_config(
     provider_id: str,
     _admin: User = Depends(get_admin_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """测试某个 provider 的 API key 是否已设置且格式合法。"""
     return await svc_verify_provider(provider_id)
