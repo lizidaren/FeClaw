@@ -35,6 +35,14 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/sandbox", tags=["sandbox"])
 
+# L-1：并发拒绝的建议重试间隔（秒）。
+# 5 个槽位被长任务（timeout 可达 3600s）占满时，真实可用时间不可知；
+# 用固定小间隔 + 客户端退避即可，精确水位由 GET /api/sandbox/status 暴露。
+SANDBOX_CONCURRENCY_RETRY_AFTER = 5
+
+# 与 services/sandbox_manager._ConcurrencyLimitExceeded.error_code 同一口径
+SANDBOX_CONCURRENCY_ERROR_CODE = "sandbox_concurrency_limit"
+
 
 # ============================================================================
 # Request Models
@@ -182,6 +190,29 @@ async def sandbox_execute(
         parallel_sandbox=parallel or False,
         lock_behavior=lock_behavior
     )
+
+    # L-1：并发槽位已满 ⇒ 平台限流（可重试），不是「代码执行失败」。
+    # 真机缺陷：此处原样返回 200 + exit_code=1，客户端只能靠中文字符串猜，
+    # 且 chat 层据此把整轮 run 记成 succeeded。改为 429 + Retry-After，
+    # 同时把旧的四个字段平铺进 detail，旧客户端不改也能读。
+    if getattr(result, "error_code", "") == SANDBOX_CONCURRENCY_ERROR_CODE:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "status": "error",
+                "error_code": SANDBOX_CONCURRENCY_ERROR_CODE,
+                "message": result.stderr,
+                "retry_after": SANDBOX_CONCURRENCY_RETRY_AFTER,
+                "running": _global_concurrency_limiter.running_count,
+                "max": _global_concurrency_limiter.max_concurrent,
+                # —— 向后兼容字段（旧客户端读 stdout/stderr/exit_code/sandbox_id）——
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+                "exit_code": result.exit_code,
+                "sandbox_id": result.sandbox_id,
+            },
+            headers={"Retry-After": str(SANDBOX_CONCURRENCY_RETRY_AFTER)},
+        )
 
     return ExecuteResponse(
         stdout=result.stdout,

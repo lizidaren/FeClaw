@@ -283,8 +283,15 @@ async def verify_totp(request: TOTPVerifyRequest, req: Request):
     """
     client_ip = req.client.host if req.client else "unknown"
     # request.user_id 实为 agent_hash（历史命名），限流 key 与主端点一致：IP:agent_hash
-    if totp_verify_limiter.is_limited(f"{client_ip}:{request.user_id}"):
-        raise HTTPException(status_code=429, detail="尝试次数过多，请稍后再试")
+    _totp_key = f"{client_ip}:{request.user_id}"
+    if totp_verify_limiter.is_limited(_totp_key):
+        # L-2：429 带 Retry-After（窗口剩余秒数），与 /api/totp/verify 同口径。
+        _retry_after = max(1, int(totp_verify_limiter.retry_after_seconds(_totp_key)))
+        raise HTTPException(
+            status_code=429,
+            detail="尝试次数过多，请稍后再试",
+            headers={"Retry-After": str(_retry_after)},
+        )
 
     # 验证 TOTP
     result = totp_service.verify_agent_totp(request.user_id, request.code)

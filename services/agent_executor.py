@@ -100,16 +100,30 @@ class ToolOutcome:
             value = value.get("value", value)
         elif isinstance(value, str):
             head = value[:80].lstrip()
+            low = value.lower()
+            # L-1：沙箱并发拒绝的原始文本是 "Error: 沙箱并发已达上限 (5)…"，
+            # 但 bash 工具层会把 stderr 包成 "[stderr] …\n[退出码: 1]" —— 前缀
+            # 不再是 "Error:"，旧的「只看前 80 字符前缀」会把它判成 ok，
+            # 于是工具明明被限流、整轮 run 却记成 succeeded（真机 6/6 全成功）。
+            # 文本命中即判限流失败，并给机器可读的 error_code。
+            _sandbox_limit = (
+                "沙箱并发已达上限" in value
+                or "sandbox concurrency limit" in low
+            )
             if head.startswith("Error:") or head.startswith("Error："):
                 status = "failed"
-                low = value.lower()
-                if "超时" in low or "timeout" in low:
+                if _sandbox_limit:
+                    code = code or "sandbox_concurrency_limit"
+                elif "超时" in low or "timeout" in low:
                     code = code or "tool_timeout"
                 elif ("禁用" in value or "被拒绝" in value
                       or "无法确认执行身份" in value or "denied" in low):
                     code = code or "tool_denied"
                 else:
                     code = code or "tool_error"
+            elif _sandbox_limit:
+                status = "failed"
+                code = code or "sandbox_concurrency_limit"
         if retryable is None:
             retryable = status == "failed" and code != "tool_denied"
         return cls(status=status, value=value, error_code=code,

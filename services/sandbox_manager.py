@@ -41,6 +41,22 @@ from .network_isolation import NetworkIsolationManager
 # Q21/M13：沙箱单流输出上限（结果边界截断；完整流式封顶见报告残余项）
 _MAX_OUTPUT_CHARS = 1_000_000
 
+
+class _ConcurrencyLimitExceeded(ExecResult):
+    """并发槽位已满的拒绝结果（L-1）。
+
+    继承 :class:`ExecResult` 保持**向后兼容**：`stdout/stderr/exit_code/sandbox_id`
+    一个都不变（旧客户端、旧调用点、旧断言照旧）。新增的只有机器可读的
+    ``error_code`` —— 此前唯一的信号是中文 stderr 文本，于是
+    `/api/sandbox/execute` 把「平台限流、可重试」当成 HTTP 200 + exit_code=1
+    的「代码执行失败」返回，chat 层也因此把整个 run 记成 succeeded。
+
+    三个并发拒绝点（``exec_code`` / ``_exec_bash_via_sandbox`` /
+    ``start_background_task``）统一用它，避免同一语义三种写法。
+    """
+
+    error_code = "sandbox_concurrency_limit"
+
 # T03a：`signal.SIGSYS` 只在 Linux 存在。Windows 上访问它会 AttributeError ——
 # 而这行在 `_make_result()` 的错误报告路径里，等于「沙箱刚被杀，汇报结果时自己
 # 又崩一次」，上层只能看到 500 而不是真实原因。用常量兜住平台差异（31 是 Linux
@@ -345,7 +361,8 @@ class SandboxManager:
 
         # 3. 检查全局并发限制
         if not _global_concurrency_limiter.acquire(sandbox_id):
-            return ExecResult(
+            # L-1：并发拒绝 ≠ 代码执行失败 —— 用带 error_code 的类型让路由能回 429。
+            return _ConcurrencyLimitExceeded(
                 stdout="",
                 stderr=f"Error: 沙箱并发已达上限 ({_global_concurrency_limiter.max_concurrent})，请稍后重试",
                 exit_code=1,
@@ -495,7 +512,7 @@ class SandboxManager:
             timeout = 30
 
         if not _global_concurrency_limiter.acquire(sandbox_id):
-            return ExecResult(
+            return _ConcurrencyLimitExceeded(
                 stdout="", stderr="Error: sandbox concurrency limit reached",
                 exit_code=1, sandbox_id=sandbox_id
             )

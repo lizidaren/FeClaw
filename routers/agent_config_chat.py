@@ -170,7 +170,13 @@ async def agent_config_search(
     now = time.time()
     _search_counts[user.id] = [t for t in _search_counts.get(user.id, []) if now - t < 60]
     if len(_search_counts[user.id]) >= 10:
-        raise HTTPException(status_code=429, detail="搜索请求过于频繁，请稍后重试")
+        # L-2：429 带 Retry-After —— 固定 60s 窗口，取「最早一次请求滑出窗口」的剩余秒数。
+        _retry_after = max(1, min(60, int(60 - (now - min(_search_counts[user.id]))) + 1))
+        raise HTTPException(
+            status_code=429,
+            detail="搜索请求过于频繁，请稍后重试",
+            headers={"Retry-After": str(_retry_after)},
+        )
     _search_counts[user.id].append(now)
 
     def _failed(message: str) -> JSONResponse:

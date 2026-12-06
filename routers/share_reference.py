@@ -118,7 +118,13 @@ async def create_share_reference(req: ShareRefRequest, request: Request, db: Ses
 
     # 速率限制
     if client_ip and not _check_rate_limit(client_ip):
-        raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+        # L-2：429 带 Retry-After（固定 60s 窗口；精确剩余时间由 helper 内部持有，
+        # 对外保守给整个窗口，避免诱导客户端立即重试）。
+        raise HTTPException(
+            status_code=429,
+            detail="请求过于频繁，请稍后再试",
+            headers={"Retry-After": str(int(_RATE_LIMIT_WINDOW))},
+        )
 
     mapping = _safe_get_mapping(db, req.share_hash)
     if not mapping:

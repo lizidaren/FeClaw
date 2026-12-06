@@ -20,6 +20,7 @@ T18a（认证迁移 / CSRF / 注册门禁 / 限流统一）在本文件落的点
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from datetime import datetime, date
 from pydantic import BaseModel
 from typing import Optional, List
@@ -33,7 +34,9 @@ from models.database import get_db, User, AgentProfile, ChatHistory, FilePermiss
 from models.group import GroupMoments
 from utils.auth import (
     hash_password,
+    hash_password_async,
     verify_password,
+    verify_password_async,
     create_jwt_token,
     get_current_user,
     get_current_user_id,
@@ -101,7 +104,7 @@ def _client_ip(request: Request) -> str:
 async def _enforce_rate_limit(guard, key: str, message: str) -> None:
     """限流统一入口。
 
-    - 受限 → 429
+    - 受限 → 429 + `Retry-After`（窗口剩余秒数，L-2）
     - 后端不可用且 `RATE_LIMIT_FAIL_MODE=closed` → 503（**不**静默放行）
     """
     try:
@@ -113,9 +116,23 @@ async def _enforce_rate_limit(guard, key: str, message: str) -> None:
             detail={"status": "temporarily_unavailable", "message": "认证服务暂时不可用，请稍后再试"},
         )
     if limited:
+        # L-2：真机实测注册/登录 429 没有 Retry-After，客户端只能盲猜重试时机。
+        # 取值必须是窗口剩余时间（由限流器给出），不能硬编码；拿不到时保守给窗口。
+        try:
+            retry_after = int(guard.retry_after_seconds(key))
+        except Exception:  # pragma: no cover - 自定义 guard 无该方法时兜底
+            logger.debug("[RateLimit] retry_after 不可用，回落 %s", key.split(":", 1)[0])
+            retry_after = int(getattr(settings, "RATE_LIMIT_DEFAULT_RETRY_AFTER", 60))
+        retry_after = max(1, retry_after)
         raise HTTPException(
             status_code=429,
-            detail={"status": "error", "message": message},
+            detail={
+                "status": "error",
+                "message": message,
+                "error_code": "rate_limited",
+                "retry_after": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
         )
 
 
@@ -829,7 +846,9 @@ async def register_user(
                 raise HTTPException(status_code=400, detail={"status": "error", "message": "邮箱已被注册"})
 
         # 创建用户 — P0.4 bcrypt：salt 嵌入 hash 本身，无需单独存
-        password_hash = hash_password(password)
+        # L-3：bcrypt(cost=12) ≈200ms，必须在**线程池**里算（原先同步跑在事件循环
+        # 线程 ⇒ 注册被串行化，620 次 126.5s，限流阈值 500/60s 永远打不到）。
+        password_hash = await hash_password_async(password)
 
         # T18a：新用户**不再默认无限 pro**。
         # `REGISTRATION_DEFAULT_TIER` 为 None 时回落到列默认值（旧库仍是 pro）；
@@ -851,7 +870,18 @@ async def register_user(
             user.email = email
 
         db.add(user)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # L-3 附带：bcrypt 挪进线程池后，两个同名注册可以真正并发 ——
+            # 「先查后插」的窗口从理论变成可触发。唯一约束仍是最终裁决者，
+            # 这里把它翻译成与预检查一致的 400，而不是 500。
+            db.rollback()
+            _audit("register", ip=client_ip, username=username, result="conflict")
+            raise HTTPException(
+                status_code=400,
+                detail={"status": "error", "message": "用户名或邮箱已被注册"},
+            )
         db.refresh(user)
 
         _audit(
@@ -947,13 +977,14 @@ async def login_user(
             raise HTTPException(status_code=401, detail={"status": "error", "message": "用户名或密码错误"})
 
         # 验证密码 — P0.4：新签名 verify_password(password, password_hash)
-        if not verify_password(password, user.password_hash):
+        # L-3：同上，校验也走线程池（bcrypt.checkpw 同成本）。
+        if not await verify_password_async(password, user.password_hash):
             _audit("login", ip=client_ip, username=username, result="bad_password")
             raise HTTPException(status_code=401, detail={"status": "error", "message": "用户名或密码错误"})
 
         # P0.4 透明懒迁移：legacy SHA-256+salt 用户登录成功后自动升级到 bcrypt
         if needs_rehash(user.password_hash):
-            user.password_hash = hash_password(password)
+            user.password_hash = await hash_password_async(password)
             user.salt = None
             user.password_version = 2
             db.commit()
@@ -1090,7 +1121,7 @@ async def change_password(
     )
 
     # 验证当前密码 — P0.4：新签名
-    if not verify_password(body.current_password, user.password_hash):
+    if not await verify_password_async(body.current_password, user.password_hash):
         _audit("change_password", ip=client_ip, user_id=user.id, result="bad_current")
         raise HTTPException(status_code=400, detail={"message": "当前密码错误"})
 
@@ -1099,7 +1130,7 @@ async def change_password(
         raise HTTPException(status_code=400, detail={"message": "新密码至少 6 位"})
 
     # 更新密码 — P0.4：bcrypt，salt 嵌入 hash
-    user.password_hash = hash_password(body.new_password)
+    user.password_hash = await hash_password_async(body.new_password)
     user.salt = None
     user.password_version = 2
     db.commit()

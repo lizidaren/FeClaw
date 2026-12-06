@@ -547,8 +547,15 @@ async def verify_totp(request: TOTPVerifyRequest, req: Request):
     存 localStorage 用于 Authorization 头。
     """
     client_ip = req.client.host if req.client else "unknown"
-    if _totp_verify_rate_limited(f"{client_ip}:{request.agent_hash}"):
-        raise HTTPException(status_code=429, detail="尝试次数过多，请稍后再试")
+    _totp_key = f"{client_ip}:{request.agent_hash}"
+    if _totp_verify_rate_limited(_totp_key):
+        # L-2：429 必须带 Retry-After（窗口剩余秒数），客户端才能正确退避。
+        _retry_after = max(1, int(_totp_verify_limiter.retry_after_seconds(_totp_key)))
+        raise HTTPException(
+            status_code=429,
+            detail="尝试次数过多，请稍后再试",
+            headers={"Retry-After": str(_retry_after)},
+        )
     result = TOTPService.verify_agent_totp(request.agent_hash, request.code)
     if not result:
         pass  # HTTPException already imported at module level

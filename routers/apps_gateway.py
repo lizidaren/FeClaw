@@ -304,7 +304,13 @@ async def _route_request(app_id: str, path: str, request: Request, body: Optiona
     if route_type in ("ai", "code"):
         from services.apps_service import check_rate_limit
         if not check_rate_limit(agent_hash):
-            raise HTTPException(status_code=429, detail="Rate limit exceeded (30 req/min)")
+            # L-2：429 带 Retry-After —— check_rate_limit 是固定 60s / 30 次的窗口，
+            # 精确剩余时间不可得（helper 只回 bool），保守给整个窗口。
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded (30 req/min)",
+                headers={"Retry-After": "60"},
+            )
 
     if route_type == "static":
         file_path = matched_route.get("file", "index.html")

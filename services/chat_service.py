@@ -64,6 +64,21 @@ logger = logging.getLogger(__name__)
 _TERMINAL_OUTCOMES = {"failed", "partial", "cancelled", "unknown"}
 
 
+# === L-1：工具被平台限流时，run 不得再报 succeeded =====================
+# 背景（真机 crash-recheck/U-5）：6 条并发消息里 1 条的工具被沙箱并发上限拒绝，
+# 但 6 条 agent_runs 全是 succeeded。模型确实答完了（它转述了错误），所以不能
+# 笼统判 failed（那还会连带丢掉历史持久化）；但「平台把这次工具调用降级了」必须
+# 让调用方看得见。口径：
+#   * 任一工具失败 → DONE.metadata.tool_errors[] 列出 {tool,error_code,retryable}；
+#   * 其中属于「平台限流/资源不足」类 → DONE.outcome 由 succeeded 降为 partial，
+#     并带 error_code/retryable（客户端据此提示「可重试」并区分于「答完」）；
+#   * 普通工具失败（文件不存在等）不改变 succeeded，只多一条明细。
+_LIMIT_TOOL_ERROR_CODES = frozenset({
+    "sandbox_concurrency_limit",
+    "rate_limited",
+})
+
+
 def build_run_budget_ledger(
     run_id: Optional[str] = None,
     *,
@@ -599,7 +614,10 @@ class ChatService:
             structured_events: List[Dict[str, Any]] = []
             # T05：记录本流已知终态（首个 failed/partial/cancelled/unknown 生效）。
             terminal_outcome: Optional[Dict[str, Any]] = None
-            async for event in self._stream_ai_response(messages, structured_events):
+            # L-1：记录本轮失败的工具（含沙箱并发限流），终止 DONE 必须如实反映。
+            tool_errors: List[Dict[str, Any]] = []
+            async for event in self._stream_ai_response(
+                    messages, structured_events, tool_errors):
                 if event.type == ChatEventType.TEXT:
                     full_response += event.content
                 _evt_meta = event.metadata or {}
@@ -669,6 +687,23 @@ class ChatService:
                 _done_meta["terminal"] = True
             elif not history_persisted:
                 _done_meta["history_write_error"] = _save_error_code or "history_write_failed"
+            # L-1：工具侧失败必须可见。属于「平台限流」的还要把 run 终态从
+            # succeeded 降为 partial（真机缺陷：6 条并发里 1 条工具被限流，
+            # 6 条 run 全记 succeeded，调用方无法区分「答完」与「工具被限流」）。
+            if tool_errors:
+                _done_meta["tool_errors"] = []
+                for _err in tool_errors:
+                    # 同一工具在同一轮可能失败多次：去重保序，避免 DONE 体积膨胀
+                    if _err in _done_meta["tool_errors"]:
+                        continue
+                    _done_meta["tool_errors"].append(_err)
+            _limit_errors = [e for e in tool_errors
+                             if e.get("error_code") in _LIMIT_TOOL_ERROR_CODES]
+            if _limit_errors and not _failed:
+                _done_meta["outcome"] = "partial"
+                _done_meta["error_code"] = _limit_errors[0].get("error_code")
+                _done_meta["retryable"] = True
+                _done_meta["tool_degraded"] = True
             _run_outcome = _done_meta["outcome"]
             if _ledger is not None:
                 # T07：DONE 携带本次 run 的预算快照（追加字段，旧客户端忽略即可）。
@@ -1488,6 +1523,7 @@ class ChatService:
         self,
         messages: List[Dict[str, Any]],
         structured_events: Optional[List[Dict[str, Any]]] = None,
+        tool_errors: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncGenerator[ChatEvent, None]:
         """流式调用 AI 并处理工具调用
 
@@ -1498,6 +1534,9 @@ class ChatService:
                 - {role: "assistant", content: "", tool_name, tool_args, tool_call_id} — 工具调用
                 - {role: "tool", content: str, tool_call_id, tool_name} — 工具结果
                 ChatHistory 持久化会按这些事件逐行入库，避免把工具调用/结果混入 assistant 文本。
+            tool_errors: 输出参数，收集本轮「失败的」工具结果（L-1）。
+                每项 {tool, error_code, retryable}；不改变 tool_result 事件本身，
+                供 chat() 在终止 DONE 里如实反映「工具被限流/失败」。
         """
         try:
             # 使用 AgentExecutor 进行对话（支持工具调用）
@@ -1571,6 +1610,16 @@ class ChatService:
                         "tool_name": step.tool_name,
                         "tool_call_id": step.tool_call_id or "",
                     })
+                    # L-1：记录失败工具（含被平台限流的），供终止 DONE 反映真实终态。
+                    # 只读取 executor 已给出的结构化 ToolOutcome，不重新靠字符串猜。
+                    _md = step.metadata or {}
+                    if (tool_errors is not None
+                            and _md.get("outcome_status") in ("failed", "unknown")):
+                        tool_errors.append({
+                            "tool": step.tool_name or "",
+                            "error_code": _md.get("error_code") or "tool_error",
+                            "retryable": bool(_md.get("retryable", True)),
+                        })
                     # R3b / T05：tool_result 同样带上来源 logical call id，
                     # 供 Web / SSE 精确对账到对应 tool_call，不另造 UUID。
                     yield ChatEvent(
@@ -1578,7 +1627,13 @@ class ChatService:
                         tool_name=step.tool_name,
                         tool_result=step.tool_result,
                         content=step.content or "",
-                        metadata={"tool_call_id": step.tool_call_id or ""},
+                        # L-1：把工具终态透传给渠道层（只追加字段，旧客户端忽略）。
+                        metadata={
+                            "tool_call_id": step.tool_call_id or "",
+                            "outcome_status": _md.get("outcome_status"),
+                            "error_code": _md.get("error_code"),
+                            "retryable": _md.get("retryable"),
+                        },
                     )
                 elif step.step_type in ("error", "terminal", "final"):
                     # T05：真正处理 error / terminal step 并向上传递；
