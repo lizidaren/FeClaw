@@ -1317,6 +1317,9 @@ class WebChannelService:
                 max_attempts=5,
             )
 
+        # P0：``messages`` 列在 MySQL 上是 MEDIUMTEXT（16MB），不再受旧 TEXT 64KB
+        # 上限约束（超过即 1406 整笔回滚）。这里仍是**整段 JSON 全量重写**，写放大
+        # 约 O(n²)；按消息分表 / 按 seq 追加是后续独立迁移（见 message_store 模块注释）。
         messages = self._parse_messages(session.messages)
         messages.append(message)
         session.messages = json.dumps(messages, ensure_ascii=False)

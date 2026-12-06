@@ -38,8 +38,24 @@ R5b 追加的能力（R5a 的 ``append_messages`` 语义逐字不变）：
   结构只能由显式 ``--apply`` 补）。因此本模块用 ``text()`` 原始条件 UPDATE
   直接引用物理列名做 CAS —— CAS **不依赖 ORM 映射**，也不改任何既有断言。
 
-MySQL 行锁 / 真并发唯一约束属 ``-m mysql`` 层，本模块/本轮只给 SQLite 条件 UPDATE
-证据，**不宣称 MySQL 已验**。
+MySQL 大字段（P0，已修）
+------------------------
+权威 ``ConversationSession.messages`` 是**整段**消息 JSON，必要投影
+``ChatHistory.content`` 是**单条**正文。两者在 MySQL 上曾是 ``TEXT``（64KB 上限，
+utf8mb4 下约 2.18 万汉字），超过即 ``1406 Data too long`` 并整笔回滚；SQLite 的
+``TEXT`` 无上限，所以默认测试/预发不漏。修复只改**列类型**（本模块读写路径一字
+未改，``history_persisted`` / CAS 语义不变）：模型侧
+``models/orm.py::_large_text`` 让这两列在 MySQL 方言上为 ``MEDIUMTEXT``（16MB），
+SQLite 仍为 ``TEXT``；旧库由 ``services/schema_version.py::SCHEMA_STEPS`` 的两条
+``MODIFY COLUMN`` 幂等升级。
+
+后续（本轮**未**做）：仍是「整段 JSON 全量重写」，一次追加要重写整列，写放大约
+O(n²)（n = 该会话累计消息数）。彻底解法是消息明细表
+``(session_id, seq, role, content, ...)`` + 会话行只留元数据，按 seq 追加/分页读；
+那是独立的建表 + 双读兼容迁移，不在本轮扩容范围内。
+
+MySQL 行锁 / 真并发唯一约束属 ``-m mysql`` 层，本模块只给 SQLite 条件 UPDATE 与
+MySQL 大字段写入/读回证据，**不宣称 MySQL 真并发已验**。
 """
 
 from __future__ import annotations

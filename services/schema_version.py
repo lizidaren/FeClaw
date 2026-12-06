@@ -149,6 +149,19 @@ SCHEMA_STEPS: Tuple[Step, ...] = (
     Step(name="groups.idx_organization_id", table="groups", kind="add_index",
          index_name="idx_groups_organization_id", index_columns=("organization_id",),
          unique=False, column="organization_id"),
+    # P0（MySQL TEXT 64KB 上限）：会话权威 ``messages`` 是整段消息 JSON、投影单条
+    # ``chat_history.content`` 是单条正文/工具结果；两列在 MySQL 上原本都是 TEXT
+    # （上限 64KB，utf8mb4 下约 21.8k 汉字），超过即 ``1406 Data too long`` 且整笔
+    # 事务回滚。SQLite 的 TEXT 没有上限，所以单元测试/预发都不漏。这里 MODIFY 到
+    # MEDIUMTEXT（16MB）——只放宽列宽，不 DROP、不改数据、不回填；模型侧见
+    # ``models/orm.py::_large_text``（``with_variant`` 让 SQLite 仍是 TEXT）。
+    # MySQL 的 MODIFY COLUMN 可能触发表重建（不是 instant DDL），生产窗口需单独评估。
+    _modify("conversation_sessions.messages_mediumtext", "conversation_sessions",
+            "messages", "MEDIUMTEXT NOT NULL",
+            "P0：单会话 messages JSON 超过 TEXT 64KB 上限（1406 整笔回滚）"),
+    _modify("chat_history.content_mediumtext", "chat_history", "content",
+            "MEDIUMTEXT NOT NULL",
+            "P0：单条消息/工具结果正文超过 TEXT 64KB 上限（1406 整笔回滚）"),
     # T18a/T20a：新用户默认 free（旧行不动；只改服务端默认值）
     Step(name="users.tier_default_free", table="users", kind="set_default",
          column="tier", mysql_only=True, sqlite_compatible=False,

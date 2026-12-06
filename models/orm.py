@@ -14,6 +14,7 @@ FeClaw 数据库模型注册层（R1b-B1）
 
 import logging
 from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, Date, ForeignKey, Index, JSON, Numeric, UniqueConstraint
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import declarative_base, relationship, Session
 from datetime import datetime
 
@@ -21,6 +22,24 @@ logger = logging.getLogger(__name__)
 
 # 创建基类（唯一的主 Base；所有主库 ORM 类都注册到它）
 Base = declarative_base()
+
+
+def _large_text():
+    """MySQL 大字段类型：MySQL 上 MEDIUMTEXT(16MB)，其它方言（SQLite）仍是 TEXT。
+
+    P0：MySQL 的 ``TEXT`` 上限是 64KB（**字节**，utf8mb4 下约 21.8k 汉字），超过即
+    ``1406 Data too long`` 且整笔事务回滚；SQLite 的 ``TEXT`` 没有这个上限，所以
+    单元测试/预发都漏掉了。受影响的既有列只有两处：
+    ``conversation_sessions.messages``（单会话整段 JSON）与
+    ``chat_history.content``（单条消息/工具结果正文）。
+
+    这里用 ``with_variant`` 只改 MySQL/MariaDB 的物理类型，SQLite 行为逐字不变（仍是
+    TEXT）。方言名要与 ``services/schema_version.is_mysql``（mysql/mariadb）对齐，
+    否则 MariaDB 上新建表会退回 TEXT。旧库（列已经是 TEXT）靠
+    ``services/schema_version.py`` 里 ``SCHEMA_STEPS`` 的 ``MODIFY COLUMN`` 步骤升到
+    MEDIUMTEXT（幂等、只放宽、不动数据）。
+    """
+    return Text().with_variant(MEDIUMTEXT(), "mysql").with_variant(MEDIUMTEXT(), "mariadb")
 
 
 class User(Base):
@@ -219,7 +238,7 @@ class ConversationSession(Base):
     channel = Column(String(32), nullable=True)  # Gen 2: 渠道名（web/mobile），classic Agent 保留 NULL
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    messages = Column(Text, nullable=False)
+    messages = Column(_large_text(), nullable=False)
     summary = Column(Text, nullable=True)
     topic = Column(String(64), nullable=True)
     importance = Column(Integer, default=3)
@@ -407,7 +426,7 @@ class ChatHistory(Base):
     # - "assistant": LLM 输出的纯文本回复；如有 tool_call，会在同一行的 content+tool_name+tool_args+tool_call_id 字段中体现
     # - "tool": 工具执行结果；通过 tool_call_id 关联回上一条 assistant 中的 tool_call
     role = Column(String(16), nullable=False)  # user/assistant/tool
-    content = Column(Text, nullable=False)
+    content = Column(_large_text(), nullable=False)
     # === 工具调用相关字段（仅 role="assistant" 带 tool_call 或 role="tool" 时使用） ===
     tool_call_id = Column(String(64), nullable=True, index=True)  # 工具调用 ID（关联 tool_call ↔ tool_result）
     tool_name = Column(String(64), nullable=True)  # 工具名称（仅 assistant/tool 行有值）
