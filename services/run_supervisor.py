@@ -670,6 +670,14 @@ class RunSupervisor:
         * ``renew_lease`` 返回 False ⇒ 本 owner 已不再持有该 run（终态已写 / 被回收 /
           被接管），停止续租但**不取消执行**：执行结果仍由 ``_finalize`` 的 CAS 裁决；
         * 续租异常（DB 抖动）下一 tick 重试，不把一次抖动当失去持有权。
+
+        L-2（P1）：``renew_lease`` 是同步 SQLAlchemy UPDATE（自带 session +
+        commit，含 SQLite busy 等待最长 5s）。旧代码直接 ``await`` 在事件循环
+        线程上跑它 ⇒ 一次 DB 抖动让整个 asyncio 世界冻结到 busy timeout，
+        ``build_system_prompt`` 因此出现 7.4s/12.7s。这里改走
+        ``asyncio.to_thread``：续租在线程池里执行，心跳 task 只 await 结果，
+        事件循环继续跳。``renew_lease`` 每次调用自建并在 ``finally`` 里关掉
+        session（不跨线程复用），所以放线程里是安全的。
         """
         interval = self._heartbeat_interval
         while True:
@@ -677,7 +685,8 @@ class RunSupervisor:
             if session.finished or self._closing:
                 return
             try:
-                renewed = self._store.renew_lease(
+                renewed = await asyncio.to_thread(
+                    self._store.renew_lease,
                     run_id=session.run_id,
                     owner=session.owner,
                     lease_seconds=self._lease_seconds,

@@ -563,7 +563,12 @@ async def delete_agent(
 
     try:
         # 1. 清理所有资源（数据库记录、VFS、本地文件）
-        cleanup_results = agent_cleanup_service.cleanup_agent(db, agent, delete_chat=delete_chat)
+        # L-2：同步清理（含 SQL DELETE / COS 列举删除）必须离开事件循环线程，
+        # 否则一次 DB/网络抖动冻结整个 asyncio（实测 MainThread 停在
+        # Query.delete、build_system_prompt 7.4s/12.7s）。
+        cleanup_results = await agent_cleanup_service.cleanup_agent_async(
+            db, agent, delete_chat=delete_chat,
+        )
 
         # 2. 删除 Agent 记录本身
         db.delete(agent)
