@@ -13,6 +13,8 @@
     <script src="/static/vendor/dompurify.min.js"></script>
     <!-- T16：唯一安全渲染边界 marked → DOMPurify → KaTeX（加载顺序不可调换） -->
     <script src="/static/js/safe-render.js"></script>
+    <!-- P0 持久 run：client_request_id 的生成 / 持久化 / 同轮复用（不依赖 DOM） -->
+    <script src="/static/js/chat-durable-run.js"></script>
     <!-- KaTeX 数学公式（本地托管，避免 CDN 被墙） -->
     <link rel="stylesheet" href="/static/katex.min.css">
     <script src="/static/katex.min.js"></script>
@@ -975,7 +977,10 @@
 
     <script>
         // ======== 配置 ========
-        const USE_WEBSOCKET = true;  // WebSocket 模式（绕过 CDN 缓冲）
+        // P0：发消息走 POST /api/chat/stream 的持久 run 路径 —— 只有这条路径会带
+        // client_request_id（R5b 幂等接受 / R5c Runner），WebSocket 聊天端点当前
+        // 不接 client_request_id，断线即取消且无法恢复。WS 仅保留为在线状态指示。
+        const USE_WEBSOCKET = false;
         const WS_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host + '/api/chat/ws';
         const AGENT_HASH = '{{ agent_hash }}';
 
@@ -1012,11 +1017,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 if (!dot) return;
                 dot.className = 'ws-status-dot ' + s;
                 if (s === 'connected') {
-                    tooltip.textContent = 'WebSocket 已连接';
+                    tooltip.textContent = USE_WEBSOCKET ? 'WebSocket 已连接' : '对话通道已连接';
                 } else if (s === 'connecting') {
                     tooltip.textContent = '正在重连...';
                 } else {
-                    tooltip.textContent = 'WebSocket 已断开';
+                    tooltip.textContent = USE_WEBSOCKET ? 'WebSocket 已断开' : '对话通道已断开';
                 }
             },
 
@@ -1163,10 +1168,18 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 if (!authOk) return;  // checkAuthBeforeRender 已处理跳转
             }
 
-            // 建立持久 WebSocket 连接
-            ConnectionManager.connect();
+            if (USE_WEBSOCKET) {
+                // 建立持久 WebSocket 连接
+                ConnectionManager.connect();
+            } else {
+                // 聊天走 SSE 持久 run；这里只让页头的在线状态点反映「通道已就绪」
+                ConnectionManager.setStatus('connected');
+            }
 
-            loadSessions();
+            // 刷新/断线恢复：若上一轮没有终止 DONE，用同一 client_request_id 重放。
+            // 只有真正恢复了一轮才跳过自动打开最近会话（避免覆盖恢复视图）。
+            const recovered = await recoverPendingTurn();
+            if (!recovered) loadSessions();
             
             // 自动聚焦输入框
             document.getElementById('inputField').focus();
@@ -1253,8 +1266,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 
                 const sessions = await response.json();
                 renderSessionList(sessions);
-                // 自动加载最近会话
-                if (sessions.length > 0 && !currentSessionId) {
+                // 自动加载最近会话（恢复未完成轮次期间不切走，避免覆盖恢复视图）
+                if (sessions.length > 0 && !currentSessionId && !recoveringTurn) {
                     loadSession(sessions[0].session_id);
                 }
             } catch (error) {
@@ -1376,6 +1389,19 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             // 显示 AI 消息占位
             const aiMessageEl = appendMessage('assistant', '', true);
             setStreaming(true);
+
+            // P0 前置兼容：WS 聊天端点当前不接 durable accept，但同一轮的稳定 ID
+            // 仍先生成并随消息发出（transport='ws' 不会被恢复逻辑重放，避免双跑）。
+            const wsTurn = DURABLE_RUN ? DURABLE_RUN.begin({
+                agentHash: AGENT_HASH,
+                sessionId: currentSessionId,
+                content: msgContent,
+                imageUrl: imageData,
+                filePath: fileDataPath,
+                fileName: fileDataName,
+                transport: 'ws'
+            }) : null;
+            if (wsTurn) _persistTurn(wsTurn);
 
             let fullContent = '';
             let doneReceived = false;
@@ -1646,6 +1672,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 removeCursor(aiMessageEl);
                 finalizeMessage(aiMessageEl, true);
                 loadSessions();
+                _clearTurn(wsTurn);
                 cleanup();
             };
 
@@ -1661,6 +1688,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 removeCursor(aiMessageEl);
                 finalizeMessage(aiMessageEl, true);
                 setStreaming(false);
+                // WS 端点没有 run 可恢复：重放会重复执行，因此直接清理 pending
+                _clearTurn(wsTurn);
             };
 
             function cleanup() {
@@ -1680,7 +1709,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 session_id: currentSessionId,
                 image_url: imageData,
                 file_path: fileDataPath,
-                file_name: fileDataName
+                file_name: fileDataName,
+                // 稳定意图 ID（后端 WS 端点目前忽略；保留给后续接线，重试仍复用）
+                client_request_id: wsTurn ? wsTurn.client_request_id : undefined
             });
 
             if (!sent) {
@@ -1688,175 +1719,307 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
-        // 发送消息
-        async function sendMessage() {
-            if (USE_WEBSOCKET) {
-                return sendMessageWS();
+        // ======== 持久 run（client_request_id）客户端 ========
+        // 每轮一个稳定 ID：首次发送 / 网络重试 / 刷新恢复都复用同一个
+        // client_request_id，后端据此做 R5b 幂等接受与 R5c 重连订阅。
+        // 生成 / 持久化 / 请求体构造在 static/js/chat-durable-run.js（可单测）。
+        const DURABLE_RUN = window.ChatDurableRun || null;
+        let currentAbort = null;      // 当前 SSE 请求的 AbortController（「停止」用）
+        let currentTurn = null;       // 当前轮次（重试复用同一对象，绝不换 ID）
+        let recoveringTurn = false;   // 恢复中：不让 loadSessions 自动切走会话
+
+        function _turnPayload(turn) {
+            if (!DURABLE_RUN || !turn) return null;
+            return DURABLE_RUN.buildRequestPayload(turn, AGENT_HASH);
+        }
+
+        function _persistTurn(turn) {
+            if (!DURABLE_RUN || !turn) return;
+            DURABLE_RUN.save(turn);
+        }
+
+        function _clearTurn(turn) {
+            if (!DURABLE_RUN || !turn) return;
+            const stored = DURABLE_RUN.load(AGENT_HASH);
+            if (!stored || stored.client_request_id === turn.client_request_id) {
+                DURABLE_RUN.clear(AGENT_HASH);
             }
+        }
 
-            const input = document.getElementById('inputField');
-            const content = input.value.trim();
-            
-            console.log('[sendMessage] content:', content, 'image:', selectedImageBase64 ? 'yes' : 'no', 'file:', selectedFileName, 'isStreaming:', isStreaming);
-            
-            // 如果没有内容且没有图片也没有文件，不发送
-            if ((!content && !selectedImageBase64 && !selectedFilePath) || isStreaming) return;
-
-            // 如果有文件但没有文字，自动添加提示
-            const msgContent = (!content && selectedFilePath) ? '请查看并处理这个文件：' + selectedFileName : content;
-            
-            // 清空输入
-            input.value = '';
-            input.style.height = 'auto';
-            
-            // 显示用户消息（如果有图片，显示图片预览）
-            const userMessageEl = appendMessage('user', msgContent, false, selectedImageBase64, selectedFileName);
-            
-            // 保存数据用于发送
-            const imageData = selectedImageBase64;
-            const fileDataPath = selectedFilePath;
-            const fileDataName = selectedFileName;
-            
-            // 清除选中的图片/文件
-            clearSelectedImage();
-            
-            // 显示 AI 消息占位
-            const aiMessageEl = appendMessage('assistant', '', true);
-            
-            // 禁用发送按钮
-            setStreaming(true);
-
-            // R3b / T05：终态呈现状态（放在 try 外，catch 也能据 fullContent
-            // 判断是否需要保留已流出的部分回答）。
-            let fullContent = '';
-            let streamIncomplete = false;
-            let doneData = null;
-
+        function _parseSseBlock(block) {
+            if (!block) return null;
+            let eventType = '';
+            let dataStr = '';
+            block.split('\n').forEach(function (line) {
+                if (line.indexOf('event: ') === 0) eventType = line.slice(7).trim();
+                else if (line.indexOf('data: ') === 0) dataStr += line.slice(6);
+            });
+            if (!dataStr) return null;
             try {
-                console.log('[sendMessage] Sending request...', 'content:', msgContent, 'hasImage:', !!imageData, 'hasFile:', !!fileDataPath);
-                const response = await fetch('/api/chat/stream', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Accept': 'text/event-stream'
-                    },
-                    body: JSON.stringify({
-                        content: msgContent || '',
-                        session_id: currentSessionId,
-                        image_url: imageData,  // 包含图片数据
-                        file_path: fileDataPath,
-                        file_name: fileDataName,
-                        // T03a：ChatRequest 的 channel/agent_hash 是必填（extra=forbid），
-                        // 缺了服务端直接 422，SSE 聊天会整体不可用。
-                        channel: 'web',
-                        agent_hash: AGENT_HASH
-                    })
-                });
-                
-                console.log('[sendMessage] Response status:', response.status);
-                
-                if (!response.ok) {
-                    throw new Error(`HTTP ${response.status}`);
-                }
-                
-                // 检查是否支持 ReadableStream
-                if (!response.body || !response.body.getReader) {
-                    // 不支持流式，直接读取全部内容
-                    setStreaming(false);
-                    throw new Error('浏览器不支持流式读取');
-                }
-                
-                // 读取流
-                const reader = response.body.getReader();
-                const decoder = new TextDecoder();
-                let buffer = '';
-                
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    
-                    buffer += decoder.decode(value, { stream: true });
-                    
-                    // 解析 SSE 事件（按双换行分割）
-                    const events = buffer.split('\n\n');
-                    buffer = events.pop() || '';
+                return { type: eventType, data: JSON.parse(dataStr) };
+            } catch (e) {
+                console.error('解析 SSE 失败:', e, dataStr);
+                return null;
+            }
+        }
 
-                    for (const eventStr of events) {
-                        const lines = eventStr.split('\n');
-                        let eventType = '';
-                        let dataStr = '';
+        function _terminalRunState(state) {
+            return ['succeeded', 'failed', 'cancelled', 'partial', 'unknown'].indexOf(state) >= 0;
+        }
 
-                        for (const line of lines) {
-                            if (line.startsWith('event: ')) {
-                                eventType = line.slice(7);
-                            } else if (line.startsWith('data: ')) {
-                                dataStr = line.slice(6);
+        // 重连时服务端会带「已持久化消息快照」：终态轮次直接用它恢复完整回答，
+        // 不要逐 token 重放（后端只投递订阅起点之后的新事件）。
+        function _snapshotAssistantText(snapshot) {
+            try {
+                const messages = snapshot && snapshot.messages;
+                if (!Array.isArray(messages) || messages.length === 0) return '';
+                const last = messages[messages.length - 1];
+                if (last && last.role === 'assistant') return String(last.content || '');
+            } catch (e) { /* 快照形状异常：忽略，不因此中断恢复 */ }
+            return '';
+        }
+
+        function _insertBeforeMessage(anchor, text, className) {
+            const el = document.createElement('div');
+            el.className = className;
+            el.textContent = text;
+            document.getElementById('messagesContainer').insertBefore(el, anchor);
+            scrollToBottom();
+        }
+
+        // ── 流水线 / 搜索进度（SSE 持久 run 路径）──────────────────────────
+        // 复用 WS 时代的样式类与文案：pipeline-step / search-count-badge /
+        // search-modal-*。SSE 也发 pipeline / search_progress 事件，不能因为
+        // 换传输就把已建立的搜索进度呈现丢掉。
+        let _searchStreams = {};      // { query: 已累积的搜索结果文本 }
+        let _searchModal = null;      // 当前打开的结果弹窗 overlay
+        let _searchModalBody = null;
+        let _searchModalQuery = '';
+
+        function _closeSearchModal() {
+            if (_searchModal) {
+                _searchModal.remove();
+                _searchModal = null;
+            }
+            _searchModalBody = null;
+            _searchModalQuery = '';
+        }
+
+        function _openSearchModal(query) {
+            _closeSearchModal();
+            const overlay = document.createElement('div');
+            overlay.className = 'search-modal-overlay';
+            const body = document.createElement('div');
+            body.className = 'search-modal-body';
+            body.innerHTML = renderMarkdown(_searchStreams[query] || '');
+            overlay.innerHTML = `
+                <div class="search-modal" role="dialog" aria-modal="true" aria-label="搜索结果">
+                    <div class="search-modal-header">
+                        <span>🔍 搜索结果：${escapeHtml(query || '')}</span>
+                        <button class="close-btn" aria-label="关闭">✕</button>
+                    </div>
+                </div>
+            `;
+            overlay.querySelector('.search-modal').appendChild(body);
+            overlay.querySelector('.close-btn').onclick = _closeSearchModal;
+            overlay.onclick = function(e) { if (e.target === overlay) _closeSearchModal(); };
+            document.body.appendChild(overlay);
+            _searchModal = overlay;
+            _searchModalBody = body;
+            _searchModalQuery = query;
+            const closeBtn = overlay.querySelector('.close-btn');
+            if (closeBtn) closeBtn.focus();
+        }
+
+        function _findPipelineStep(query) {
+            if (!query) return null;
+            const steps = document.querySelectorAll('.pipeline-step:not(.done)');
+            for (let i = 0; i < steps.length; i++) {
+                const stored = steps[i].dataset.query || '';
+                if (stored && (stored === query
+                        || query.indexOf(stored) === 0 || stored.indexOf(query) === 0)) {
+                    return steps[i];
+                }
+            }
+            return null;
+        }
+
+        function _attachSearchStep(step, query) {
+            if (!step || !query) return;
+            step.classList.add('clickable');
+            if (!step._searchQuery) {
+                step._searchQuery = query;
+                step.addEventListener('click', function() { _openSearchModal(query); });
+            }
+        }
+
+        function _setSearchBadge(step, query) {
+            if (!step || !query) return;
+            let badge = step.querySelector('.search-count-badge');
+            if (!badge) {
+                badge = document.createElement('span');
+                badge.className = 'search-count-badge';
+                step.appendChild(badge);
+            }
+            badge.textContent = '📝 ' + String((_searchStreams[query] || '').length) + '字';
+        }
+
+        // Esc 关闭结果弹窗（只挂一次；没有弹窗时是空操作）
+        document.addEventListener('keydown', function(e) {
+            if (!_searchModal) return;
+            if (e.key === 'Escape') { e.preventDefault(); _closeSearchModal(); }
+        });
+
+        // 发送/恢复一轮：内部按同一 client_request_id 重试；只有拿到终止 DONE
+        // 才算完成。断流会保留 pending turn，刷新后由 recoverPendingTurn 重放。
+        async function streamChatTurn(turn, aiMessageEl) {
+            const payload = _turnPayload(turn);
+            if (!payload) throw new Error('持久 run 客户端未加载（chat-durable-run.js）');
+
+            let fullContent = String(turn.partial || '');
+            if (fullContent) updateMessage(aiMessageEl, fullContent);
+            let runId = turn.run_id || null;
+            let doneData = null;
+            let streamIncomplete = false;
+            let stoppedByUser = false;
+            let lastError = null;
+            const maxAttempts = 3;
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                if (attempt > 1) {
+                    await new Promise(function (r) { setTimeout(r, 1200 * (attempt - 1)); });
+                }
+                turn.attempts = attempt;
+                turn.run_id = runId;
+                turn.session_id = currentSessionId || turn.session_id;
+                _persistTurn(turn);
+                const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                currentAbort = controller;
+                try {
+                    const response = await fetch('/api/chat/stream', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'text/event-stream'
+                        },
+                        // payload 由同一个 turn 构造：重试时 client_request_id 不变
+                        body: JSON.stringify(payload),
+                        signal: controller ? controller.signal : undefined
+                    });
+                    if (!response.ok) {
+                        const httpErr = new Error('HTTP ' + response.status);
+                        httpErr.status = response.status;
+                        throw httpErr;
+                    }
+                    if (!response.body || !response.body.getReader) {
+                        throw new Error('浏览器不支持流式读取');
+                    }
+                    const reader = response.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buffer = '';
+                    while (!doneData) {
+                        const chunk = await reader.read();
+                        if (chunk.done) break;
+                        buffer += decoder.decode(chunk.value, { stream: true });
+                        // 解析 SSE 事件（按双换行分割）
+                        const blocks = buffer.split('\n\n');
+                        buffer = blocks.pop() || '';
+                        for (let i = 0; i < blocks.length && !doneData; i++) {
+                            const evt = _parseSseBlock(blocks[i]);
+                            if (!evt) continue;
+                            const data = evt.data || {};
+                            const eventType = evt.type;
+                            // 每个事件处理前让出给浏览器渲染
+                            await new Promise(function (r) { setTimeout(r, 0); });
+
+                            if (eventType === 'accepted' || eventType === 'run_state') {
+                                if (data.run_id) runId = data.run_id;
+                                if (data.session_id) currentSessionId = data.session_id;
+                                turn.run_id = runId;
+                                turn.session_id = currentSessionId || turn.session_id;
+                                _persistTurn(turn);
+                                if (eventType === 'run_state' && _terminalRunState(data.state)) {
+                                    const snapText = _snapshotAssistantText(data.snapshot);
+                                    if (snapText && snapText.length > fullContent.length) {
+                                        fullContent = snapText;
+                                        updateMessage(aiMessageEl, fullContent);
+                                    }
+                                }
+                                continue;
                             }
-                        }
-                        
-                        if (!dataStr) continue;
-                        
-                        // 每个事件处理前让出给浏览器渲染
-                        await new Promise(r => setTimeout(r, 0));
-                        
-                        try {
-                            const data = JSON.parse(dataStr);
-                            
+
                             if (eventType === 'token' && data.content) {
                                 fullContent += data.content;
                                 updateMessage(aiMessageEl, fullContent);
-                                // 让出控制权给浏览器，及时渲染每个 token
-                                await new Promise(r => setTimeout(r, 0));
+                                // 每 ~500ms 落一次本地草稿：刷新后先显示已流出部分再续订
+                                if (!turn._lastPersist || Date.now() - turn._lastPersist > 500) {
+                                    turn._lastPersist = Date.now();
+                                    DURABLE_RUN.updatePartial(turn, fullContent);
+                                    _persistTurn(turn);
+                                }
+                                await new Promise(function (r) { setTimeout(r, 0); });
                             }
-                            
+
                             if (eventType === 'thinking') {
-                                // Agent 思考中，显示思考提示
                                 const thinkEl = document.createElement('div');
                                 thinkEl.className = 'thinking-indicator';
                                 thinkEl.textContent = '🤔 ' + (data.content || '思考中...');
                                 document.getElementById('messagesContainer').appendChild(thinkEl);
                             }
-                            
+
                             if (eventType === 'tool') {
-                                // 工具调用
-                                const toolEl = document.createElement('div');
-                                toolEl.className = 'tool-call';
-                                toolEl.textContent = '🔧 ' + (data.tool_name || data.content || '执行工具');
-                                document.getElementById('messagesContainer').appendChild(toolEl);
-                                scrollToBottom();
+                                _insertBeforeMessage(aiMessageEl, '🔧 ' + (data.tool_name || data.content || '执行工具'), 'tool-call');
                             }
-                            
+
                             if (eventType === 'tool_result') {
-                                // 工具执行结果
-                                const resultEl = document.createElement('div');
-                                resultEl.className = 'tool-result';
                                 const resultText = data.content || '';
                                 const preview = resultText.length > 100 ? resultText.slice(0, 100) + '...' : resultText;
-                                resultEl.textContent = '✅ ' + preview;
-                                document.getElementById('messagesContainer').appendChild(resultEl);
-                                scrollToBottom();
+                                _insertBeforeMessage(aiMessageEl, '✅ ' + preview, 'tool-result');
                             }
-                            
+
                             if (eventType === 'pipeline') {
-                                // 流水线状态
                                 const text = data.content || '';
-                                if (text.startsWith('🤔')) {
-                                    const stepEl = document.createElement('div');
-                                    stepEl.className = 'pipeline-step';
-                                    stepEl.textContent = text;
-                                    document.getElementById('messagesContainer').appendChild(stepEl);
-                                } else if (text.startsWith('✅')) {
-                                    const existing = document.getElementById('messagesContainer').querySelectorAll('.pipeline-step');
-                                    const stepEl = document.createElement('div');
-                                    stepEl.className = 'pipeline-step done';
-                                    stepEl.textContent = text;
-                                    document.getElementById('messagesContainer').appendChild(stepEl);
+                                const done = data.done === true || text.indexOf('✅') === 0;
+                                let query = data.query || '';
+                                let step = (done && query) ? _findPipelineStep(query) : null;
+                                // 搜索步骤的 query 只在正文里（"🔍 正在…: query..."）
+                                if (!query && text.indexOf('🔍') === 0) {
+                                    const m = text.match(/: (.+?)\.\.\.$/);
+                                    if (m) query = m[1];
+                                }
+                                if (!step) step = _findPipelineStep(query);
+                                if (!step) {
+                                    step = document.createElement('div');
+                                    step.className = 'pipeline-step';
+                                    document.getElementById('messagesContainer').insertBefore(step, aiMessageEl);
+                                }
+                                step.dataset.query = query ? String(query).slice(0, 40) : '';
+                                step.textContent = text;
+                                if (done) step.classList.add('done');
+                                if (query) {
+                                    if (done && data.result_preview) {
+                                        _searchStreams[query] = String(data.result_preview || '')
+                                            || _searchStreams[query] || '';
+                                    }
+                                    _attachSearchStep(step, query);
                                 }
                                 scrollToBottom();
                             }
 
+                            if (eventType === 'search_progress') {
+                                const query = data.query || '';
+                                const chunk = data.content || '';
+                                if (query) {
+                                    _searchStreams[query] = (_searchStreams[query] || '') + chunk;
+                                    if (_searchModalBody && _searchModalQuery === query) {
+                                        _searchModalBody.innerHTML = renderMarkdown(_searchStreams[query]);
+                                        _searchModalBody.scrollTop = _searchModalBody.scrollHeight;
+                                    }
+                                    _setSearchBadge(_findPipelineStep(query), query);
+                                }
+                            }
+
                             if (eventType === 'reasoning') {
-                                // 深度思考推理过程
                                 let rsnArea = document.getElementById('reasoningArea');
                                 if (!rsnArea) {
                                     rsnArea = document.createElement('details');
@@ -1870,65 +2033,191 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                                     rsnContent.id = 'reasoningContent';
                                     rsnContent.className = 'reasoning-content';
                                     rsnArea.appendChild(rsnContent);
-                                    document.getElementById('messagesContainer').appendChild(rsnArea);
+                                    document.getElementById('messagesContainer').insertBefore(rsnArea, aiMessageEl);
                                 }
                                 const rsnContent = document.getElementById('reasoningContent');
                                 if (rsnContent) rsnContent.textContent += (data.content || '');
                             }
 
-                            if (eventType === 'done') {
-                                doneData = data;  // R3b/T05：终止 DONE 的真实 metadata
-                                currentSessionId = data.session_id;
-                                // 关闭推理区域
-                                const rsnArea = document.getElementById('reasoningArea');
-                                if (rsnArea && rsnArea.open) {
-                                    const summary = rsnArea.querySelector('summary');
-                                    if (summary) summary.textContent = '🧠 深度思考（已完成）';
-                                }
-                            }
-
                             if (eventType === 'error') {
-                                // R3b / T05：ERROR 不再是流的终点，保留已流出的
-                                // 部分回答（不删气泡），标记「未完成」，继续消费
-                                // 到随后的终止 DONE。
+                                // ERROR 不是终点：保留已流出的部分，等终止 DONE 收尾
                                 streamIncomplete = true;
                                 showError(data.message || '发送失败');
                             }
-                        } catch (e) {
-                            console.error('解析 SSE 失败:', e, dataStr);
+
+                            if (eventType === 'done') {
+                                doneData = data;
+                                if (data.run_id) runId = data.run_id;
+                                if (data.session_id) currentSessionId = data.session_id;
+                                if (typeof data.outcome === 'string' && data.outcome !== 'succeeded') {
+                                    streamIncomplete = true;
+                                }
+                                if (data.history_persisted === false) streamIncomplete = true;
+                            }
                         }
                     }
+                    if (doneData) break;
+                    // 流结束却没有终止 DONE ⇒ 本次连接没跑完，按同一 ID 重试
+                    throw new Error('连接中断（未收到终止事件）');
+                } catch (e) {
+                    if (e && e.name === 'AbortError') {
+                        stoppedByUser = true;
+                        _clearTurn(turn);
+                        break;
+                    }
+                    lastError = e;
+                    const status = e && e.status;
+                    const retryable = !status || status === 408 || status === 429 || status >= 500;
+                    if (!retryable || attempt >= maxAttempts) break;
+                    console.warn('[sendMessage] 第 ' + attempt + ' 次请求失败，用同一 client_request_id 重试:', e && e.message);
+                } finally {
+                    currentAbort = null;
                 }
-                
-                // R3b / T05：统一用终止 DONE 的真实 outcome / history_persisted
-                // 呈现终态；history_persisted=false 时绝不显示「已保存」。
-                if (doneData && typeof doneData.outcome === 'string'
-                        && doneData.outcome !== 'succeeded') {
-                    streamIncomplete = true;
-                }
-                renderDeliveryStatus(aiMessageEl, doneData, streamIncomplete);
+            }
 
-                // 移除光标
+            turn.run_id = runId || turn.run_id;
+            DURABLE_RUN.updatePartial(turn, fullContent);
+            if (doneData) {
+                // 已到终态：不再需要恢复
+                _clearTurn(turn);
+            } else if (!stoppedByUser) {
+                // 未到终态：保留 pending，刷新/重连时用同一 ID 重放
+                _persistTurn(turn);
+            }
+
+            const terminal = !!doneData;
+            const statusData = terminal ? doneData : { run_id: runId, outcome: null, history_persisted: null };
+            if (terminal) {
+                aiMessageEl.dataset.runId = runId || '';
+            }
+            // R3b / T05：只用终止 DONE 的真实 outcome / history_persisted 收尾；
+            // 没有终止 DONE 一律显示「未完成」，绝不伪装成已保存。
+            renderDeliveryStatus(aiMessageEl, statusData, streamIncomplete || !terminal);
+            removeCursor(aiMessageEl);
+            finalizeMessage(aiMessageEl, true);
+
+            // 「停止」的提示由 stopStreaming() 就地给出，这里只负责复位消息状态。
+            if (!terminal && lastError) {
+                console.warn('[sendMessage] 本轮未完成：', lastError.message || lastError);
+            }
+            return {
+                doneData: doneData,
+                runId: runId,
+                fullContent: fullContent,
+                incomplete: streamIncomplete || !terminal,
+                stoppedByUser: stoppedByUser
+            };
+        }
+
+        // 刷新/重连恢复：同一 client_request_id 重放到同一 run（不新增路由）。
+        async function recoverPendingTurn() {
+            if (!DURABLE_RUN) return false;
+            const pending = DURABLE_RUN.load(AGENT_HASH);
+            if (!pending) return false;
+            if (!DURABLE_RUN.isRecoverable(pending)) {
+                DURABLE_RUN.clear(AGENT_HASH);
+                console.warn('[recover] 上一轮已过期或不可安全重放，已清理');
+                return false;
+            }
+            recoveringTurn = true;
+            currentTurn = pending;
+            if (pending.session_id) currentSessionId = pending.session_id;
+            const container = document.getElementById('messagesContainer');
+            container.innerHTML = '';
+            appendMessage('user', pending.content || '', false, pending.image_url || null, pending.file_name || null);
+            const aiMessageEl = appendMessage('assistant', pending.partial || '', true);
+            setStreaming(true);
+            try {
+                const result = await streamChatTurn(pending, aiMessageEl);
+                if (result.doneData && result.doneData.outcome === 'succeeded'
+                        && result.doneData.history_persisted === true && currentSessionId) {
+                    // 用服务端权威历史替换本地恢复视图，避免与已保存消息重复
+                    await loadSession(currentSessionId);
+                }
+            } catch (error) {
+                console.error('恢复未完成轮次失败:', error);
+                showError('恢复上一轮失败');
+            } finally {
+                setStreaming(false);
+                currentTurn = null;
+                recoveringTurn = false;
+                if (currentSessionId) loadSessions();
+            }
+            return true;
+        }
+
+        // 发送消息
+        async function sendMessage() {
+            if (USE_WEBSOCKET) {
+                return sendMessageWS();
+            }
+
+            const input = document.getElementById('inputField');
+            const content = input.value.trim();
+
+            console.log('[sendMessage] content:', content, 'image:', selectedImageBase64 ? 'yes' : 'no', 'file:', selectedFileName, 'isStreaming:', isStreaming);
+
+            // 如果没有内容且没有图片也没有文件，不发送
+            if ((!content && !selectedImageBase64 && !selectedFilePath) || isStreaming) return;
+
+            // 如果有文件但没有文字，自动添加提示
+            const msgContent = (!content && selectedFilePath) ? '请查看并处理这个文件：' + selectedFileName : content;
+
+            // 清空输入
+            input.value = '';
+            input.style.height = 'auto';
+
+            // 显示用户消息（如果有图片，显示图片预览）
+            appendMessage('user', msgContent, false, selectedImageBase64, selectedFileName);
+
+            // 保存数据用于发送
+            const imageData = selectedImageBase64;
+            const fileDataPath = selectedFilePath;
+            const fileDataName = selectedFileName;
+
+            // 清除选中的图片/文件
+            clearSelectedImage();
+
+            // 显示 AI 消息占位
+            const aiMessageEl = appendMessage('assistant', '', true);
+
+            // 禁用发送按钮
+            setStreaming(true);
+
+            if (!DURABLE_RUN) {
+                showError('页面组件未加载完整，请刷新后重试');
                 removeCursor(aiMessageEl);
-                finalizeMessage(aiMessageEl, true);
+                finalizeMessage(aiMessageEl, false);
+                setStreaming(false);
+                return;
+            }
 
-                // 刷新会话列表
-                loadSessions();
+            // 每轮只在这里生成一次 client_request_id；重试/重连复用同一个 turn。
+            const turn = DURABLE_RUN.begin({
+                agentHash: AGENT_HASH,
+                sessionId: currentSessionId,
+                content: msgContent || '',
+                imageUrl: imageData,
+                filePath: fileDataPath,
+                fileName: fileDataName,
+                transport: 'sse'
+            });
+            currentTurn = turn;
+            _persistTurn(turn);
 
+            try {
+                await streamChatTurn(turn, aiMessageEl);
             } catch (error) {
                 console.error('发送消息失败:', error);
                 showError('发送失败，请重试');
-                if (fullContent) {
-                    // 断流：保留已流出的部分回答，不删气泡，标记「未完成」。
-                    streamIncomplete = true;
-                    renderDeliveryStatus(aiMessageEl, null, true);
+                if (!aiMessageEl.classList.contains('has-actions')) {
                     removeCursor(aiMessageEl);
                     finalizeMessage(aiMessageEl, true);
-                } else {
-                    aiMessageEl.remove();
                 }
             } finally {
                 setStreaming(false);
+                if (currentTurn === turn) currentTurn = null;
+                loadSessions();
             }
         }
 
@@ -2044,6 +2333,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             const outcome = (typeof d.outcome === 'string') ? d.outcome : null;
             const persisted = (typeof d.history_persisted === 'boolean')
                 ? d.history_persisted : null;
+            // P0：把持久 run 的身份/结果也放进同一个状态位（不新增视觉元素）
+            const runId = (typeof d.run_id === 'string' && d.run_id) ? d.run_id : null;
             const hasNewFields = outcome !== null || persisted !== null;
             const incomplete = streamIncomplete || (outcome !== null && outcome !== 'succeeded');
             // legacy server（无新字段）且没有显式错误：保持旧行为，不渲染状态条
@@ -2061,6 +2352,15 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             } else {
                 status.textContent = '\u26A0 未完成，已保留部分内容';
             }
+            // run_id 追加在同一个状态位文本后面（不新增视觉元素）
+            if (runId) status.textContent += '（run ' + runId.slice(0, 8) + '）';
+            // 结构化痕迹：便于排障与自动化断言（视觉不变）
+            status.dataset.runId = runId || '';
+            status.dataset.outcome = outcome || '';
+            status.dataset.historyPersisted = (persisted === null) ? '' : String(persisted);
+            status.title = 'run_id=' + (runId || '-')
+                + ' · outcome=' + (outcome || '-')
+                + ' · history_persisted=' + (persisted === null ? '-' : String(persisted));
         }
 
         // FIX-D：给助手消息追加「复制 / 重新生成」操作条
@@ -2115,9 +2415,23 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             else sendMessage();
         }
 
-        // 停止生成：服务端 WebSocket 无单消息中断通道，故做「前端断开 + 明确提示」
+        // 停止生成：SSE 走 AbortController；WebSocket 走「断开 + 重连」。
         function stopStreaming() {
             if (!isStreaming) return;
+            if (!USE_WEBSOCKET) {
+                // 只停止「接收」；持久 run 仍在服务端完成（刷新后可按同一 ID 恢复）
+                if (currentAbort) {
+                    try { currentAbort.abort(); } catch (e) { /* 已结束 */ }
+                }
+                if (currentTurn) _clearTurn(currentTurn);
+                setStreaming(false);
+                const note = document.createElement('div');
+                note.className = 'stop-note';
+                note.textContent = '⏹ 已停止接收';
+                document.getElementById('messagesContainer').appendChild(note);
+                scrollToBottom();
+                return;
+            }
             // 1) 清空所有流式回调 → 前端立即停止接收
             ConnectionManager.onToken = null;
             ConnectionManager.onThinking = null;

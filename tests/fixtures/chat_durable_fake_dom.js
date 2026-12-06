@@ -1,0 +1,307 @@
+/* 假 DOM harness：直接执行 templates/agent_chat.html 的内联聊天脚本，
+ * 验证 sendMessage() 发给 /api/chat/stream 的请求体确实带 client_request_id，
+ * 并验证「网络失败重试 / 刷新恢复」复用同一个 ID。
+ *
+ * 无 jsdom / 无网络：DOM、fetch、sessionStorage 都是本地桩。
+ * 输出一行 JSON；失败时 process.exit(1)。
+ */
+'use strict';
+
+const fs = require('fs');
+const vm = require('vm');
+
+const tplPath = process.env.TEMPLATE;
+const modulePath = process.env.DURABLE_JS;
+const scenario = process.env.SCENARIO || 'success';
+
+const html = fs.readFileSync(tplPath, 'utf8');
+const blockRe = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g;
+let js = null;
+let m;
+while ((m = blockRe.exec(html))) {
+    if (m[1].indexOf('async function sendMessage()') >= 0) { js = m[1]; break; }
+}
+if (!js) throw new Error('inline chat script not found');
+js = js.replace(/\{\{\s*agent_hash\s*\}\}/g, 'testagent');
+js = js.replace(/\{\{[\s\S]*?\}\}/g, 'null');
+js = js.replace(/\{[\s\S]*?%\}/g, '');
+
+function hasClass(el, cls) {
+    return String(el.className || '').split(/\s+/).indexOf(cls) >= 0;
+}
+
+function findClass(root, cls) {
+    for (const child of (root.children || [])) {
+        if (hasClass(child, cls)) return child;
+        const nested = findClass(child, cls);
+        if (nested) return nested;
+    }
+    return null;
+}
+
+function collectClass(root, cls, out) {
+    out = out || [];
+    for (const child of (root.children || [])) {
+        if (hasClass(child, cls)) out.push(child);
+        collectClass(child, cls, out);
+    }
+    return out;
+}
+
+function makeEl(tag) {
+    const el = {
+        tagName: String(tag || 'div').toUpperCase(),
+        id: '',
+        className: '',
+        dataset: {},
+        style: {},
+        children: [],
+        _text: '',
+        _html: '',
+        _attrs: {},
+        _listeners: {},
+        value: '',
+        scrollTop: 0,
+        scrollHeight: 0,
+        clientHeight: 0,
+        classList: {
+            add(c) { if (!hasClass(el, c)) el.className = (el.className + ' ' + c).trim(); },
+            remove(c) { el.className = String(el.className).split(/\s+/).filter(x => x !== c).join(' '); },
+            contains(c) { return hasClass(el, c); },
+            toggle(c, on) {
+                if (on === undefined) { el.classList.contains(c) ? el.classList.remove(c) : el.classList.add(c); }
+                else if (on) el.classList.add(c);
+                else el.classList.remove(c);
+            }
+        },
+        appendChild(c) { el.children.push(c); return c; },
+        insertBefore(c, ref) {
+            const i = el.children.indexOf(ref);
+            if (i >= 0) el.children.splice(i, 0, c); else el.children.push(c);
+            return c;
+        },
+        remove() {},
+        removeChild(c) { const i = el.children.indexOf(c); if (i >= 0) el.children.splice(i, 1); },
+        addEventListener(t, fn) { (el._listeners[t] = el._listeners[t] || []).push(fn); },
+        setAttribute(k, v) { el._attrs[k] = v; },
+        getAttribute(k) { return Object.prototype.hasOwnProperty.call(el._attrs, k) ? el._attrs[k] : null; },
+        focus() {},
+        scrollIntoView() {},
+        closest() { return null; },
+        querySelector(sel) {
+            if (sel && sel.charAt(0) === '.') return findClass(el, sel.slice(1));
+            return null;
+        },
+        querySelectorAll() { return []; }
+    };
+    Object.defineProperty(el, 'textContent', {
+        get() { return el._text; },
+        set(v) { el._text = String(v); }
+    });
+    Object.defineProperty(el, 'innerText', {
+        get() { return el._text; },
+        set(v) { el._text = String(v); }
+    });
+    Object.defineProperty(el, 'innerHTML', {
+        get() { return el._html || el._text; },
+        set(v) { el._html = String(v); if (v === '') { el.children.length = 0; el._text = ''; } }
+    });
+    return el;
+}
+
+const byId = {};
+const document = {
+    getElementById(id) { if (!byId[id]) byId[id] = makeEl('div'); return byId[id]; },
+    createElement(tag) { return makeEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll(sel) {
+        // 只实现模板用到的 `.cls` / `.cls:not(.other)`（不是通用选择器引擎）
+        const m = /^\.([A-Za-z0-9_-]+)(?::not\(\.([A-Za-z0-9_-]+)\))?$/.exec(String(sel || ''));
+        if (!m) return [];
+        const out = [];
+        (function walk(el) {
+            for (const child of (el.children || [])) {
+                if (hasClass(child, m[1]) && !(m[2] && hasClass(child, m[2]))) out.push(child);
+                walk(child);
+            }
+        })(document.getElementById('messagesContainer'));
+        return out;
+    },
+    addEventListener() {},
+    body: makeEl('body')
+};
+
+const store = {};
+const fakeStorage = {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem(k, v) { store[k] = String(v); },
+    removeItem(k) { delete store[k]; }
+};
+global.sessionStorage = fakeStorage;
+
+const durable = require(modulePath);
+
+const streamRequests = [];
+function sseResponse(events) {
+    const text = events.map(function (e) {
+        return 'event: ' + e.type + '\ndata: ' + JSON.stringify(e.data) + '\n\n';
+    }).join('');
+    const bytes = new TextEncoder().encode(text);
+    let sent = false;
+    return {
+        ok: true,
+        status: 200,
+        body: {
+            getReader() {
+                return {
+                    read() {
+                        if (sent) return Promise.resolve({ done: true });
+                        sent = true;
+                        return Promise.resolve({ done: false, value: bytes });
+                    }
+                };
+            }
+        }
+    };
+}
+
+function okJson(obj) {
+    return Promise.resolve({ ok: true, status: 200, json: function () { return Promise.resolve(obj); } });
+}
+
+function fakeFetch(url, init) {
+    if (String(url).indexOf('/api/chat/sessions') === 0) return okJson([]);
+    if (String(url) === '/api/chat/stream') {
+        const body = JSON.parse(init.body);
+        streamRequests.push({ url: url, body: body, headers: init.headers });
+        if (scenario === 'retry' && streamRequests.length === 1) {
+            return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        if (scenario === 'recovery' || scenario === 'unfinished') {
+            return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        return Promise.resolve(sseResponse([
+            { type: 'accepted', data: { run_id: 'run-abc12345', session_id: 'sess-1', state: 'running', client_request_id: body.client_request_id } },
+            { type: 'pipeline', data: { content: '🔍 正在网络搜索: 测试查询...' } },
+            { type: 'search_progress', data: { query: '测试查询', content: '片段一' } },
+            { type: 'search_progress', data: { query: '测试查询', content: '片段二' } },
+            { type: 'pipeline', data: { content: '✅ 搜索完成 (2条结果)', query: '测试查询', result_preview: '命中内容', done: true } },
+            { type: 'token', data: { content: '你' } },
+            { type: 'token', data: { content: '好' } },
+            { type: 'done', data: { session_id: 'sess-1', run_id: 'run-abc12345', outcome: 'succeeded', history_persisted: true, usage: {} } }
+        ]));
+    }
+    return Promise.reject(new Error('unexpected fetch: ' + url));
+}
+
+const ctx = {
+    console: console,
+    setTimeout: setTimeout,
+    clearTimeout: clearTimeout,
+    setInterval: setInterval,
+    clearInterval: clearInterval,
+    TextDecoder: TextDecoder,
+    TextEncoder: TextEncoder,
+    Uint8Array: Uint8Array,
+    AbortController: AbortController,
+    crypto: (typeof globalThis.crypto !== 'undefined') ? globalThis.crypto : require('crypto').webcrypto,
+    document: document,
+    location: { protocol: 'http:', host: 'agent.example' },
+    innerWidth: 1280,
+    navigator: { clipboard: null },
+    sessionStorage: fakeStorage,
+    fetch: fakeFetch,
+    confirm: function () { return true; },
+    alert: function () {},
+    WebSocket: function () { throw new Error('WebSocket must not be used on the durable SSE path'); }
+};
+ctx.window = ctx;
+ctx.globalThis = ctx;
+ctx.self = ctx;
+ctx.window.ChatDurableRun = durable;
+ctx.ChatDurableRun = durable;
+vm.createContext(ctx);
+vm.runInContext(js, ctx, { filename: 'agent_chat_inline.js' });
+
+function assert(cond, msg) {
+    if (!cond) throw new Error(msg);
+}
+
+(async function main() {
+    const result = { scenario: scenario, ok: false, requests: streamRequests.length };
+    if (scenario === 'recovery') {
+        byId.inputField.value = '恢复我';
+        await ctx.sendMessage();
+        const pendingRaw = store['feclaw_pending_turn_v1:testagent'];
+        assert(pendingRaw, 'pending turn should survive a failed stream');
+        const pending = JSON.parse(pendingRaw);
+        assert(streamRequests.length === 3, 'expected 3 attempts, got ' + streamRequests.length);
+        const ids = streamRequests.map(r => r.body.client_request_id);
+        assert(ids.every(id => id === ids[0]), 'retries must reuse one client_request_id: ' + ids.join(','));
+        assert(pending.client_request_id === ids[0], 'persisted id must equal sent id');
+
+        // 模拟刷新：内存 DOM 丢弃，sessionStorage 保留 → recoverPendingTurn 重放同一 ID
+        const firstId = ids[0];
+        streamRequests.length = 0;
+        const recovered = await ctx.recoverPendingTurn();
+        assert(recovered === true, 'recoverPendingTurn should pick up the pending turn');
+        assert(streamRequests.length >= 1, 'recovery must replay the turn');
+        assert(streamRequests[0].body.client_request_id === firstId,
+            'recovery must reuse the same client_request_id');
+        result.sentId = firstId;
+        result.recoveredId = streamRequests[0].body.client_request_id;
+        result.pendingAttempts = pending.attempts;
+        result.requests = streamRequests.length;
+        result.ok = true;
+        console.log(JSON.stringify(result));
+        return;
+    }
+
+    byId.inputField.value = '你好';
+    await ctx.sendMessage();
+
+    const bodies = streamRequests.map(r => r.body);
+    assert(bodies.length >= 1, 'no request captured');
+    const body = bodies[0];
+    assert(typeof body.client_request_id === 'string' && body.client_request_id.length > 0,
+        'POST /api/chat/stream body must carry client_request_id');
+    assert(/^[A-Za-z0-9_.:-]{1,64}$/.test(body.client_request_id),
+        'client_request_id must satisfy backend regex: ' + body.client_request_id);
+    assert(body.channel === 'web' && body.agent_hash === 'testagent', 'channel/agent_hash mismatch');
+    result.client_request_id = body.client_request_id;
+    result.bodyKeys = Object.keys(body).sort();
+
+    if (scenario === 'retry') {
+        assert(bodies.length === 2, 'expected 2 attempts after one network failure, got ' + bodies.length);
+        assert(bodies[0].client_request_id === bodies[1].client_request_id,
+            'retry must reuse the same client_request_id');
+        assert(JSON.parse(store['feclaw_pending_turn_v1:testagent'] || '{}').client_request_id === undefined,
+            'pending turn must be cleared after terminal DONE');
+        result.retryIds = bodies.map(b => b.client_request_id);
+    } else {
+        const statuses = collectClass(byId.messagesContainer, 'delivery-status', []);
+        assert(statuses.length === 1, 'expected one delivery status, got ' + statuses.length);
+        const st = statuses[0];
+        assert(/✓ 已保存/.test(st.textContent), 'status must say 已保存: ' + st.textContent);
+        assert(st.dataset.runId === 'run-abc12345', 'status must expose run_id');
+        assert(st.dataset.outcome === 'succeeded', 'status must expose outcome');
+        assert(st.dataset.historyPersisted === 'true', 'status must expose history_persisted');
+        assert(st.textContent.indexOf('run-abc1') >= 0, 'status text must show run id');
+        assert(!store['feclaw_pending_turn_v1:testagent'], 'pending turn must be cleared after DONE');
+        // 流水线/搜索进度仍要渲染（换传输不能丢掉既有呈现）：开始→完成合并为一个 step
+        const steps = collectClass(byId.messagesContainer, 'pipeline-step', []);
+        assert(steps.length === 1, 'pipeline start/done must merge into one step, got ' + steps.length);
+        assert(steps[0].classList.contains('done'), 'final pipeline step must be done');
+        assert(steps[0].dataset.query === '测试查询', 'search step must keep query');
+        assert(/✅ 搜索完成/.test(steps[0].textContent), 'search step text: ' + steps[0].textContent);
+        result.pipelineSteps = steps.map(s => ({ text: s.textContent, query: s.dataset.query, done: s.classList.contains('done') }));
+        result.statusText = st.textContent;
+        result.statusDataset = { runId: st.dataset.runId, outcome: st.dataset.outcome, historyPersisted: st.dataset.historyPersisted };
+    }
+    result.requests = streamRequests.length;
+    result.ok = true;
+    console.log(JSON.stringify(result));
+})().catch(function (err) {
+    console.error(JSON.stringify({ scenario: scenario, ok: false, error: String(err && err.stack || err) }));
+    process.exit(1);
+});
