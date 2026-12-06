@@ -40,7 +40,17 @@ R5d 补充（进程崩溃后的 running 孤儿）
 * **周期 reaper**：``reaper_loop`` 低频扫同一批行；阈值 ``RUN_HEARTBEAT_STALE_SEC``
   默认 ``lease * 1.5``，间隔 ``RUN_REAPER_INTERVAL_SEC`` 默认 60s。回收只写
   ``unknown`` 终态（与 ``ExecutionStore.reclaim_orphaned_runs`` 同一条件 UPDATE）。
-* 本 supervisor 自己的 owner 永远排除在回收之外（活 run 由心跳负责，reaper 不碰）。
+* **无进展回收（S-2）**：心跳只能证明进程活着，证明不了执行有进展。进程内卡死
+  （例如等上游 HTTP/2 流槽位）时 lease 会一直新鲜，心跳 + ``exclude_owner`` 让
+  reaper 永远不动手（实测 8 条 run 卡死 6–8 分钟、``finished_at=NULL``、
+  ``lease_until`` 持续前进、reaper 零动作）。因此每条 session 记录
+  ``last_progress_at``（收到任何 SSE 事件/工具 keepalive 时刷新），reaper 对
+  「仍是 running 且超过 ``RUN_STALL_STALE_SEC``（默认 300s）没有进展」的**自己的**
+  run 也回收为 ``unknown`` + ``stalled_no_progress``，并取消卡死的 task。
+  非 running 状态（waiting_approval / cancel_requested）不按此判据处置，只重置
+  时钟，避免误杀等待审批的 run。
+* 本 supervisor 其他 owner 的 run 仍按 lease/进程存活回收（``exclude_owner``
+  只排除自己的 owner，不排除自己的**无进展** run）。
 * 不新增 HTTP 路由：回收是启动钩子 + 后台任务，不是取消/管理端点。
 
 未验证层：MySQL 行锁/真并发、真实多 worker、真实 LLM 计费、Linux 沙箱 —— 本模块
@@ -79,6 +89,9 @@ RUN_HEARTBEAT_INTERVAL_ENV = "RUN_HEARTBEAT_INTERVAL_SEC"
 
 #: R5d：周期回收任务的间隔（秒）。默认 60s 的低频任务（只扫 running 的过期行）。
 RUN_REAPER_INTERVAL_ENV = "RUN_REAPER_INTERVAL_SEC"
+
+#: S-2：无进展回收阈值（秒）。running 但超过该时长没有任何执行进展 ⇒ unknown。
+RUN_STALL_STALE_ENV = "RUN_STALL_STALE_SEC"
 
 _FLAG_TRUE = frozenset({"1", "true", "on", "yes", "enable", "enabled"})
 _FLAG_FALSE = frozenset({"0", "false", "off", "no", "disable", "disabled"})
@@ -384,6 +397,8 @@ class _RunSession:
     final_event: Optional[Dict[str, Any]] = None
     cancel_reason: Optional[str] = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
+    #: S-2：最近一次执行进展（收到 SSE 事件/工具 keepalive）的时钟读数。
+    last_progress_at: float = 0.0
 
 
 class RunSupervisor:
@@ -401,6 +416,7 @@ class RunSupervisor:
         heartbeat_stale_seconds: Optional[float] = None,
         heartbeat_interval: Optional[float] = None,
         reap_interval: Optional[float] = None,
+        stall_seconds: Optional[float] = None,
     ):
         if store is None:
             from services.execution_store import ExecutionStore
@@ -450,6 +466,13 @@ class RunSupervisor:
                 else 60.0
             )
         self._reap_interval = max(0.01, float(reap_interval))
+        # S-2：无进展阈值的解析顺序：显式参数 > 环境变量 > settings > 300s。
+        if stall_seconds is None:
+            configured_stall = _config_float(RUN_STALL_STALE_ENV)
+            stall_seconds = (
+                configured_stall if configured_stall is not None else 300.0
+            )
+        self._stall_seconds = max(0.0, float(stall_seconds))
 
         self._sessions: Dict[str, _RunSession] = {}
         self._finished_order: List[str] = []
@@ -477,6 +500,11 @@ class RunSupervisor:
     @property
     def reap_interval(self) -> float:
         return self._reap_interval
+
+    @property
+    def stall_seconds(self) -> float:
+        """判定「running 但执行无进展」的阈值（默认 300s；0 = 关闭）。"""
+        return self._stall_seconds
 
     @property
     def run_ids(self) -> List[str]:
@@ -565,6 +593,7 @@ class RunSupervisor:
         self._bind_ledger(session)
         self._configure_approval_store()
         self._sessions[run_id] = session
+        session.last_progress_at = self._clock()
         session.task = self._spawn_task(self._drive(session, factory))
         # R5d：claim 成功即开始续租 —— 否则 lease 一到期，别的进程的 reaper 会把
         # 这条**还活着**的 run 收成 unknown（启动回收误杀活 run 的根因）。
@@ -681,16 +710,90 @@ class RunSupervisor:
     def reclaim_orphans(self) -> Any:
         """扫一遍 ``running`` 的孤儿行并收成 ``unknown``（同步；store 方法直调）。
 
-        ``stale_before = now - heartbeat_stale_seconds``；本 supervisor 自己的 owner
-        一律排除（自己的活 run 由心跳负责，不被 reaper 误杀）。owner 进程已确认不存在
-        的行可立即回收，不必等 lease 过期。
+        两条独立判据：
+
+        1. **心跳/进程判据**（R5d）：``stale_before = now - heartbeat_stale_seconds``；
+           本 supervisor 自己的 owner 排除在外（活 run 由心跳负责），owner 进程已
+           确认不存在的行可立即回收；
+        2. **无进展判据**（S-2）：本 supervisor 自己的 session 里，``last_progress_at``
+           超过 ``stall_seconds`` 仍未刷新 ⇒ 收成 ``unknown/stalled_no_progress``。
+           心跳只能证明进程活着，进程内卡死时 lease 会一直新鲜，判据 1 永远不命中。
+
+        返回合并后的报告（``run_ids`` 只含**确实写成 unknown** 的行）。
         """
         cutoff = datetime.utcnow() - timedelta(seconds=self._heartbeat_stale_seconds)
-        return self._store.reclaim_orphaned_runs(
+        report = self._store.reclaim_orphaned_runs(
             stale_before=cutoff,
             exclude_owner=self._owner,
             owner_is_alive=owner_process_alive,
         )
+        stalled = self._reap_stalled_sessions()
+        if not stalled:
+            return report
+        from services.execution_store import ReclaimReport
+
+        return ReclaimReport(
+            run_ids=tuple(list(getattr(report, "run_ids", ())) + list(stalled)),
+            contended=int(getattr(report, "contended", 0) or 0),
+        )
+
+    def _reap_stalled_sessions(self) -> List[str]:
+        """回收「仍由本 supervisor 持有、但执行已无进展」的 run（S-2）。
+
+        * 只对 ``running`` 且 ``lease_owner == 本 owner`` 的行动手（条件 UPDATE
+          在 store 里裁决）；waiting_approval / cancel_requested / 已终态一律
+          不动，只把本地进度时钟重置，避免误杀等待审批的 run；
+        * 回收成功后：补一条 ``unknown/stalled_no_progress`` 终止事件、关闭事件
+          总线（订阅者不会永远等）、取消卡死的执行 task（否则「账本已收、task
+          仍挂」仍占着一条 httpcore 流）、停止心跳。
+        """
+        threshold = self._stall_seconds
+        if threshold <= 0:
+            return []
+        now = self._clock()
+        reaped: List[str] = []
+        for session in list(self._sessions.values()):
+            if session.finished or session.task is None:
+                continue
+            last = float(session.last_progress_at or 0.0)
+            if last <= 0 or (now - last) < threshold:
+                continue
+            try:
+                ok = self._store.reclaim_stalled_run(
+                    run_id=session.run_id,
+                    owner=session.owner,
+                    error_code="stalled_no_progress",
+                )
+            except Exception:  # noqa: BLE001 - 单行回收失败不阻塞其他 run
+                logger.warning(
+                    "[RunSupervisor] 无进展回收失败 run=%s（下一 tick 重试）",
+                    session.run_id, exc_info=True,
+                )
+                continue
+            if not ok:
+                # 已不是本 owner 的 running（审批等待 / 外部取消 / 已终态 / 被接管）：
+                # 不是「卡死」，重置本地时钟，交回各自的显式结清路径。
+                session.last_progress_at = now
+                continue
+            stalled_for = now - last
+            logger.error(
+                "[RunSupervisor] 无进展回收 run=%s owner=%s: %gs 无任何事件"
+                "（阈值 %gs）→ unknown/stalled_no_progress",
+                session.run_id, session.owner, stalled_for, threshold,
+            )
+            reaped.append(session.run_id)
+            # 同步补终止事件并关总线：订阅端（SSE）拿到明确 error_code 后结束。
+            self._publish_terminal(
+                session, "unknown", "stalled_no_progress",
+                history_persisted=False, extra={"stalled": True},
+            )
+            session.bus.close()
+            session.finished = True
+            self._cancel_heartbeat(session)
+            task = session.task
+            if task is not None and not task.done():
+                task.cancel()
+        return reaped
 
     def reclaim_orphans_on_startup(self) -> Any:
         """启动回收：上一次进程崩溃/被 kill -9 留下的 ``running`` 行 → ``unknown``。
@@ -826,6 +929,10 @@ class RunSupervisor:
                 agen = factory()
                 try:
                     async for chunk in agen:
+                        # S-2：任何一条事件（token/tool_result/keepalive…）都算
+                        # 执行有进展；工具执行期间 executor 每 0.5s 发 keepalive，
+                        # 因此「没有进展」= 真的卡住，而不是「跑得慢」。
+                        session.last_progress_at = self._clock()
                         name, payload = parse_sse_chunk(chunk)
                         if name == "done" and payload is not None:
                             done_payload = payload
@@ -1262,6 +1369,7 @@ __all__ = [
     "RUN_HEARTBEAT_STALE_ENV",
     "RUN_HEARTBEAT_INTERVAL_ENV",
     "RUN_REAPER_INTERVAL_ENV",
+    "RUN_STALL_STALE_ENV",
     "TERMINAL_OUTCOMES",
     "RunEventBus",
     "RunSupervisor",

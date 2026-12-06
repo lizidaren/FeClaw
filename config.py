@@ -80,6 +80,24 @@ class Settings(BaseSettings):
     FALLBACK_LLM_MODEL: str = "glm-4.7"
     DEFAULT_RECOGNITION_MODEL: str = "glm-4.6v"
 
+    # ─── LLM 请求超时 / 应用层并发闸（S-1：上游无超时挂起的兜底）────────
+    # 为什么需要：httpcore 的 HTTP/2 ``_max_streams_semaphore.acquire()`` **不在任何
+    # httpx timeout 内**（连接池 pool=10s 只包 wait_for_connection）。服务端
+    # MAX_CONCURRENT_STREAMS=100 一旦被「开了不结束」的流占满，第 101 个请求就会
+    # 永久卡住：没有 socket 活动、没有 read timeout、事件循环完全空闲。
+    # 以下四个配置把「永久」降级为「有界失败」，并让应用层并发永远够不到 100。
+    # 整体墙钟上限（秒，含连接建立 + 流式消费全程）。<=0 = 不设上限（不推荐）。
+    LLM_REQUEST_TIMEOUT: float = 300.0
+    # 流式请求相邻两块数据之间的最大静默（秒）。<=0 = 不设空闲上限。
+    # 独立的读数上限：整体 300s 内也可能中途卡死 200s，只在「无数据」时兜底。
+    LLM_STREAM_IDLE_TIMEOUT: float = 120.0
+    # 应用层并发 LLM 请求上限（自建信号量）。必须显著小于 httpcore 的
+    # MAX_CONCURRENT_STREAMS(100)；<=0 = 关闭闸门。
+    LLM_MAX_CONCURRENT_REQUESTS: int = 20
+    # 等待并发槽位的上限（秒）；超时后快速失败 ``llm_concurrency_limited``，
+    # 绝不无限排队。<0 = 不设上限。
+    LLM_CONCURRENCY_WAIT_TIMEOUT: float = 30.0
+
     # OAuth / OIDC Client 配置
     # 默认使用 FirstEntrancePlatform 兼容路径，可覆盖以接入任意 OIDC Provider
     OAUTH_PROVIDER_URL: str = ""  # OIDC Provider URL（如 https://sso.example.com）
@@ -338,6 +356,11 @@ class Settings(BaseSettings):
     # R5d：周期回收任务的间隔（秒，默认 60s）。低频只扫 ``running`` 的过期行；
     # 回收终态固定 ``unknown``（崩溃的 run 无法确认结果，不伪装成功）。
     RUN_REAPER_INTERVAL_SEC: float = 60.0
+    # S-2：无进展回收阈值（秒）。``running`` 但超过该时长没有任何执行进展
+    # （SSE 事件 / 工具 keepalive）⇒ 收成 ``unknown`` + ``stalled_no_progress``。
+    # 心跳只证明进程活着，不能证明执行有进展 —— 进程内卡死（例如等上游 HTTP/2
+    # 流槽位）时 lease 会一直新鲜，必须用这条独立判据。<=0 = 关闭。
+    RUN_STALL_STALE_SEC: float = 300.0
 
     # ─── Durable IRQ（R8b）───────────────────────────────────────────────
     # 开启后：审批/中断通知先落 ``interrupt_records``（pending）再入队/唤醒；

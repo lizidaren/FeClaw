@@ -5,8 +5,10 @@ LLM服务封装
 
 import json
 import logging
+import time
 import httpx
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Callable, Optional, Dict, Any, List
 from config import settings
 from services.model_registry import resolve
@@ -24,6 +26,228 @@ from services.execution_policy import (
 import asyncio
 
 logger = logging.getLogger(__name__)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# S-1：LLM 请求整体超时 + 应用层并发闸
+#
+# 为什么必须有：httpcore 的 HTTP/2 ``_max_streams_semaphore.acquire()``
+# （httpcore/_async/http2.py）**不在任何 httpx timeout 内**。连接池的 pool=10s
+# 只包 ``wait_for_connection()``，信号量容量等于服务端 ``MAX_CONCURRENT_STREAMS``
+# （实测 100）。100 条流被「开了不结束」的请求占满后，第 101 个请求会永久卡住：
+# 没有 socket、没有 read timeout、事件循环完全空闲、线程全 S —— 与卡死现场一致。
+#
+# 应用层兜底两层：
+#   1) 整体墙钟 + 空闲上限（``_aiter_with_deadline`` / ``_connect``），把「永久」
+#      降级为有界失败；
+#   2) 自建并发信号量（``_LLMConcurrencyGate``，容量默认 20 < 100），让应用层
+#      永远够不到 httpcore 的 100 条流上限。
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class LLMRequestTimeout(Exception):
+    """LLM 请求超时（连接建立 / 整体墙钟）。
+
+    **不继承** ``TimeoutError``：R6 的 deadline 路径用 ``except TimeoutError``
+    识别「run 截止」，把本异常混进去会把「上游卡死」误报成「预算到点」。
+    """
+
+    error_code = "llm_request_timeout"
+
+    def __init__(self, message: str, *, error_code: Optional[str] = None,
+                 timeout: Optional[float] = None):
+        super().__init__(message)
+        if error_code:
+            self.error_code = error_code
+        self.timeout = timeout
+
+
+class LLMStreamTimeout(LLMRequestTimeout):
+    """流式 LLM 请求超时（连接建立 / 整体墙钟 / 中途无数据）。"""
+
+    error_code = "llm_stream_timeout"
+
+
+class LLMConcurrencyLimited(Exception):
+    """应用层并发闸已满，排队超过上限仍未拿到槽位（快速失败，不无限等待）。"""
+
+    error_code = "llm_concurrency_limited"
+
+    def __init__(self, message: str, *, limit: Optional[int] = None,
+                 waited: Optional[float] = None):
+        super().__init__(message)
+        self.limit = limit
+        self.waited = waited
+
+
+def _float_setting(name: str, default: float) -> float:
+    try:
+        return float(getattr(settings, name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _llm_request_timeout() -> Optional[float]:
+    """整体墙钟上限（秒）；None = 不设上限。"""
+    value = _float_setting("LLM_REQUEST_TIMEOUT", 300.0)
+    return value if value > 0 else None
+
+
+def _llm_stream_idle_timeout() -> Optional[float]:
+    """流式相邻数据块之间的最大静默（秒）；None = 不设上限。"""
+    value = _float_setting("LLM_STREAM_IDLE_TIMEOUT", 120.0)
+    return value if value > 0 else None
+
+
+def _llm_max_concurrent() -> int:
+    try:
+        return int(getattr(settings, "LLM_MAX_CONCURRENT_REQUESTS", 20))
+    except (TypeError, ValueError):
+        return 20
+
+
+def _llm_concurrency_wait() -> Optional[float]:
+    """等待槽位的上限（秒）；None = 不设上限（无限排队）。"""
+    value = _float_setting("LLM_CONCURRENCY_WAIT_TIMEOUT", 30.0)
+    return value if value >= 0 else None
+
+
+def _llm_deadline() -> Optional[float]:
+    """本次请求的单调时钟截止点（None = 不设上限）。"""
+    timeout = _llm_request_timeout()
+    return None if timeout is None else time.monotonic() + timeout
+
+
+def _llm_remaining(deadline: Optional[float]) -> Optional[float]:
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
+def _llm_next_timeout(deadline: Optional[float],
+                      idle_timeout: Optional[float]) -> Optional[float]:
+    """下一次等待允许的最长时间 = min(整体剩余, 空闲上限)。"""
+    candidates: List[float] = []
+    if deadline is not None:
+        candidates.append(max(0.0, deadline - time.monotonic()))
+    if idle_timeout is not None:
+        candidates.append(float(idle_timeout))
+    return min(candidates) if candidates else None
+
+
+def _describe_llm_timeout() -> str:
+    parts: List[str] = []
+    request_timeout = _llm_request_timeout()
+    if request_timeout is not None:
+        parts.append(f"整体上限 {request_timeout:g}s")
+    idle_timeout = _llm_stream_idle_timeout()
+    if idle_timeout is not None:
+        parts.append(f"空闲上限 {idle_timeout:g}s")
+    return "、".join(parts) if parts else "未配置上限"
+
+
+async def _aiter_with_deadline(
+    source,
+    *,
+    deadline: Optional[float],
+    idle_timeout: Optional[float],
+    label: str,
+    timeout_error=LLMStreamTimeout,
+):
+    """给异步迭代器逐步加超时（整体 deadline + 相邻数据块空闲上限）。
+
+    用 ``asyncio.wait_for`` 包每一次 ``__anext__``：httpcore 在 HTTP/2
+    ``_max_streams_semaphore`` 上的等待、上游半开流上的 read、以及任何
+    「事件循环空闲但 await 不返回」的挂起，都会在这里变成有界失败。
+    """
+    iterator = source.__aiter__()
+    try:
+        while True:
+            timeout = _llm_next_timeout(deadline, idle_timeout)
+            try:
+                item = await asyncio.wait_for(iterator.__anext__(), timeout)
+            except StopAsyncIteration:
+                return
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[LLM] %s 超时（%s）：上游无数据/连接槽位等不到，已中止",
+                    label, _describe_llm_timeout(),
+                )
+                raise timeout_error(
+                    f"LLM {label} 超时（{_describe_llm_timeout()}）："
+                    "上游无数据/连接槽位等不到，已中止以避免永久挂起",
+                    timeout=timeout,
+                ) from None
+            yield item
+    finally:
+        aclose = getattr(iterator, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001 - 关闭失败不覆盖真实错误
+                logger.debug("[LLM] iterator aclose failed", exc_info=True)
+
+
+class _LLMConcurrencyGate:
+    """应用层并发闸（每个事件循环一个信号量）。
+
+    * 容量 ``LLM_MAX_CONCURRENT_REQUESTS``（默认 20），必须 < httpcore 的
+      ``MAX_CONCURRENT_STREAMS``（100）—— 否则又会把第 101 个请求送到那个
+      **没有超时**的信号量上；
+    * 等待 ``LLM_CONCURRENCY_WAIT_TIMEOUT`` 秒仍拿不到槽位 ⇒ 明确抛
+      ``LLMConcurrencyLimited``（``error_code=llm_concurrency_limited``），
+      不无限排队；
+    * 槽位在流式消费全程持有（一条流在 httpcore 里就是一个 stream），
+      生成器结束/报错/被关闭时释放。
+    """
+
+    def __init__(self) -> None:
+        self._loop = None
+        self._sem: Optional[asyncio.Semaphore] = None
+        self._capacity: Optional[int] = None
+
+    def _semaphore(self) -> Optional[asyncio.Semaphore]:
+        capacity = _llm_max_concurrent()
+        if capacity <= 0:
+            return None
+        loop = asyncio.get_running_loop()
+        # 每个事件循环独立一个信号量：测试/多 loop 场景不会串用已关闭 loop 的锁。
+        if self._sem is None or self._loop is not loop or self._capacity != capacity:
+            self._loop = loop
+            self._capacity = capacity
+            self._sem = asyncio.Semaphore(capacity)
+        return self._sem
+
+    @asynccontextmanager
+    async def slot(self, label: str = "llm"):
+        sem = self._semaphore()
+        if sem is None:
+            yield
+            return
+        wait = _llm_concurrency_wait()
+        acquired = False
+        try:
+            if wait is None:
+                await sem.acquire()
+            else:
+                try:
+                    await asyncio.wait_for(sem.acquire(), wait)
+                except asyncio.TimeoutError:
+                    capacity = _llm_max_concurrent()
+                    logger.warning(
+                        "[LLM] 并发闸已满（%s capacity=%s，等待 %.1fs）",
+                        label, capacity, wait,
+                    )
+                    raise LLMConcurrencyLimited(
+                        f"LLM 并发已达上限（{capacity}），等待 {wait:g}s 仍无空闲槽位；"
+                        "请稍后重试",
+                        limit=capacity, waited=wait,
+                    ) from None
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                sem.release()
 
 
 async def _parse_sse_events(response):
@@ -676,6 +900,8 @@ class LLMService:
         self.providers: Dict[str, LLMProvider] = {}
         # 共享 httpx 客户端（连接池复用，避免每次请求新建 TCP 连接）
         self._http_client: Optional[httpx.AsyncClient] = None
+        # S-1：应用层并发闸（容量 < httpcore MAX_CONCURRENT_STREAMS=100）
+        self._gate = _LLMConcurrencyGate()
 
         # 初始化提供商
         if settings.ZHIPU_API_KEY:
@@ -732,6 +958,9 @@ class LLMService:
         for attempt in range(max_retries):
             try:
                 return await coro_factory()
+            except LLMRequestTimeout:
+                # 超时是「上游卡死/整体到点」的明确判定，重试只会把等待乘以 3。
+                raise
             except httpx.TimeoutException as e:
                 last_error = e
                 logger.warning(f"[LLM] Timeout (attempt {attempt + 1}/{max_retries}): {e}")
@@ -802,17 +1031,26 @@ class LLMService:
         usage_holder: List[Optional[Dict[str, Any]]] = [None]
 
         try:
-            async for chunk in provider_instance.chat(
-                messages=messages,
-                stream=stream,
-                response_format=response_format,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                max_tokens=max_tokens,
-                disable_thinking=disable_thinking,
-                usage_holder=usage_holder,
-            ):
-                yield chunk
+            # S-1：并发闸 + 整体墙钟上限。非流式调用只有在 provider 产出时才
+            # 有进展，因此只设整体上限（idle=None），避免误杀慢但正常的后台调用。
+            async with self._gate.slot("chat"):
+                async for chunk in _aiter_with_deadline(
+                    provider_instance.chat(
+                        messages=messages,
+                        stream=stream,
+                        response_format=response_format,
+                        model=model,
+                        reasoning_effort=reasoning_effort,
+                        max_tokens=max_tokens,
+                        disable_thinking=disable_thinking,
+                        usage_holder=usage_holder,
+                    ),
+                    deadline=_llm_deadline(),
+                    idle_timeout=None,
+                    label="chat",
+                    timeout_error=LLMRequestTimeout,
+                ):
+                    yield chunk
         finally:
             if reservation is not None:
                 reservation.settle(usage_holder[0])
@@ -926,10 +1164,37 @@ class LLMService:
             response.raise_for_status()
             return response.json()
 
+        # S-1：非流式请求同样有整体墙钟上限；并发闸按「一次重试调用」持有，
+        # 释放后再进入 tool_filter 重试轮，不会把等待时间叠成 N 倍。
+        deadline = _llm_deadline()
+
+        async def _bounded_call():
+            async with self._gate.slot("chat_with_tools"):
+                # 剩余时间在拿到槽位之后再算：排队时间也计入整体墙钟。
+                remaining = _llm_remaining(deadline)
+                if remaining is not None and remaining <= 0:
+                    raise LLMRequestTimeout(
+                        f"LLM 非流式请求超时（整体上限 {_llm_request_timeout():g}s）",
+                        timeout=0.0,
+                    )
+                try:
+                    return await asyncio.wait_for(
+                        self._retry_call(
+                            _call, on_attempt_failed=_on_attempt_failed),
+                        remaining,
+                    )
+                except asyncio.TimeoutError:
+                    raise LLMRequestTimeout(
+                        f"LLM 非流式请求超时（{_describe_llm_timeout()}）",
+                        timeout=remaining,
+                    ) from None
+
         try:
             # 尝试主提供商，失败时 fallback 到备用提供商
             try:
-                result = await self._retry_call(_call, on_attempt_failed=_on_attempt_failed)
+                result = await _bounded_call()
+            except LLMRequestTimeout:
+                raise
             except Exception as primary_err:
                 fallback_prov = getattr(settings, "FALLBACK_LLM_PROVIDER", "")
                 if not fallback_prov or fallback_prov == provider_name:
@@ -948,7 +1213,7 @@ class LLMService:
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json"
                 }
-                result = await self._retry_call(_call, on_attempt_failed=_on_attempt_failed)
+                result = await _bounded_call()
         except BaseException:
             if reservation is not None:
                 reservation.settle(None)
@@ -1052,18 +1317,21 @@ class LLMService:
             )
         usage = None
         try:
-            async for event in self._chat_with_tools_stream_impl(
-                messages=messages,
-                provider=provider,
-                model=model,
-                tools=tools,
-                request_type=request_type,
-                reasoning_effort=reasoning_effort,
-                budget_reservation=reservation,
-            ):
-                if event.get("type") == "done":
-                    usage = event.get("usage")
-                yield event
+            # S-1：并发槽位在**整条流**期间持有（一条 LLM 流就是一个 httpcore
+            # HTTP/2 stream）；生成器结束/报错/被 aclose 时释放。
+            async with self._gate.slot("chat_with_tools_stream"):
+                async for event in self._chat_with_tools_stream_impl(
+                    messages=messages,
+                    provider=provider,
+                    model=model,
+                    tools=tools,
+                    request_type=request_type,
+                    reasoning_effort=reasoning_effort,
+                    budget_reservation=reservation,
+                ):
+                    if event.get("type") == "done":
+                        usage = event.get("usage")
+                    yield event
         finally:
             if reservation is not None:
                 reservation.settle(usage)
@@ -1116,19 +1384,48 @@ class LLMService:
         tool_calls_data = None
         usage_data = None
 
+        # S-1：整体墙钟从「开始发请求」起算（连接建立 + 流式消费全程）。
+        deadline = _llm_deadline()
+        idle_timeout = _llm_stream_idle_timeout()
+
         client = await self._ensure_http_client()
 
         async def _connect():
-            """建立流式连接（可重试）"""
-            return await client.send(
-                client.build_request(
-                    "POST",
-                    f"{base_url}/chat/completions",
-                    headers=headers,
-                    json=payload
-                ),
-                stream=True
+            """建立流式连接（可重试，带整体墙钟上限）。
+
+            关键点：httpcore 的 ``_max_streams_semaphore.acquire()`` 在
+            ``client.send()`` 内部且**不受任何 httpx timeout 约束**。这里用
+            ``wait_for`` 包住 send，把「等 HTTP/2 流槽位」的永久挂起变成
+            ``llm_stream_timeout`` 有界失败。
+            """
+            timeout = _llm_next_timeout(deadline, idle_timeout)
+            if timeout is not None and timeout <= 0:
+                raise LLMStreamTimeout(
+                    f"LLM 流式请求超时（{_describe_llm_timeout()}）：已无剩余时间",
+                    timeout=0.0,
+                )
+            request = client.build_request(
+                "POST",
+                f"{base_url}/chat/completions",
+                headers=headers,
+                json=payload
             )
+            if timeout is None:  # 显式关闭上限：保留旧行为
+                return await client.send(request, stream=True)
+            try:
+                return await asyncio.wait_for(
+                    client.send(request, stream=True), timeout)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[LLM] 流式连接 %.1fs 内未建立（%s）：疑似上游无响应/"
+                    "HTTP/2 max_streams 流槽位等不到",
+                    timeout, _describe_llm_timeout(),
+                )
+                raise LLMStreamTimeout(
+                    f"LLM 流式连接在 {timeout:g}s 内未建立（{_describe_llm_timeout()}）："
+                    "上游无响应 / HTTP/2 流槽位等不到",
+                    timeout=timeout,
+                ) from None
 
         # T07：重试的供应商请求 usage 无法确认，计入当前 run 账本（不当 0）。
         _retry_charge = getattr(settings, "RUN_BUDGET_UNKNOWN_RETRY_TOKENS", 1024)
@@ -1143,6 +1440,9 @@ class LLMService:
         # 尝试主提供商，失败时 fallback 到备用提供商
         try:
             response = await self._retry_call(_connect, on_attempt_failed=_on_attempt_failed)
+        except LLMRequestTimeout:
+            # 超时是明确判定：不再尝试备用提供商（剩余时间只会更少）。
+            raise
         except Exception as primary_err:
             fallback_prov = getattr(settings, "FALLBACK_LLM_PROVIDER", "")
             if not fallback_prov or fallback_prov == provider_name:
@@ -1167,7 +1467,12 @@ class LLMService:
         try:
             response.raise_for_status()
 
-            async for data in _parse_sse_events(response):
+            async for data in _aiter_with_deadline(
+                _parse_sse_events(response),
+                deadline=deadline,
+                idle_timeout=idle_timeout,
+                label="stream",
+            ):
                 if data == "[DONE]":
                     break
 

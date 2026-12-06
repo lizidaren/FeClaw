@@ -17,7 +17,11 @@ from typing import List, Dict, Optional, Any, AsyncGenerator
 
 from config import settings
 from models.database import SessionLocal, AgentProfile
-from services.llm_service import llm_service
+from services.llm_service import (
+    LLMConcurrencyLimited,
+    LLMRequestTimeout,
+    llm_service,
+)
 from services.smart_router import SmartRouter, RouteDecision
 from services.agent_tools_service import AgentToolsService, Step
 from services.message_compactor import MessageCompactor
@@ -1196,6 +1200,32 @@ class AgentExecutor:
                 )
                 _deadline_step.metadata["effect_state"] = "unknown"
                 yield _deadline_step
+                return
+            except LLMRequestTimeout as e:
+                # S-1：LLM 请求整体/连接超时（含 httpcore HTTP/2 流槽位等不到）。
+                # 与 R6 的 run deadline 区分：这是「上游卡死」，不是「预算到点」，
+                # 错误码必须可观测（llm_stream_timeout / llm_request_timeout）。
+                logger.error(
+                    "[AgentExecutor] LLM 请求超时 hash=%s code=%s: %s",
+                    self.agent_hash, getattr(e, "error_code", "llm_request_timeout"), e,
+                )
+                yield _make_error_step(
+                    f"LLM 请求超时（{getattr(e, 'error_code', 'llm_request_timeout')}）: {e}",
+                    error_code=getattr(e, "error_code", "llm_request_timeout"),
+                    retryable=True,
+                )
+                return
+            except LLMConcurrencyLimited as e:
+                # S-1：应用层并发闸满（容量 < 100，永不把请求送到无超时的
+                # httpcore 信号量上）。快速失败，让调用方/用户看到明确错误码。
+                logger.warning(
+                    "[AgentExecutor] LLM 并发受限 hash=%s: %s", self.agent_hash, e,
+                )
+                yield _make_error_step(
+                    f"LLM 并发已达上限（{getattr(e, 'error_code', 'llm_concurrency_limited')}）: {e}",
+                    error_code=getattr(e, "error_code", "llm_concurrency_limited"),
+                    retryable=True,
+                )
                 return
             except BudgetExceeded as _be:
                 # 预留/结算阶段的预算异常：明确终态，不吞成 llm_error。

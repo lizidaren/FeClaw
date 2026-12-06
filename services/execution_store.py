@@ -1261,6 +1261,51 @@ class ExecutionStore:
                 contended += 1
         return ReclaimReport(run_ids=tuple(reclaimed), contended=contended)
 
+    def reclaim_stalled_run(
+        self,
+        *,
+        run_id: str,
+        owner: str,
+        error_code: str = "stalled_no_progress",
+    ) -> bool:
+        """按「执行无进展」回收**仍由本 owner 持有**的 ``running`` 行（S-2）。
+
+        与 ``reclaim_orphaned_runs`` 的判据不同：后者的 ``stale_before`` 只看
+        ``lease_until``（心跳），而心跳只能证明**进程活着**，证明不了执行有进展
+        —— 进程内卡死（例如等上游 HTTP/2 流槽位）时 lease 会一直新鲜，孤儿回收
+        永远不会命中。本方法由进程内 watchdog 在观察到「超过阈值没有任何事件」后
+        调用，终态固定 ``unknown`` + ``stalled_no_progress``。
+
+        仍走 ``run_id + state=running + version + lease_owner`` 条件 UPDATE
+        （复用 ``_reclaim_one``）：与 finish / 审批 resume / 接管并发时，只命中
+        1 行才算回收；owner 不符、已终态、行不存在一律返回 ``False``（不抢）。
+        """
+        run_id = _as_text(run_id, "run_id")
+        owner = _as_text(owner, "owner")
+        session = self._session_factory()
+        try:
+            row = (
+                session.query(AgentRun)
+                .filter(AgentRun.run_id == run_id)
+                .one_or_none()
+            )
+            if row is None:
+                return False
+            version = int(row.version or 0)
+            state = row.state
+            lease_owner = row.lease_owner
+        finally:
+            session.close()
+        if state != RUNNING or lease_owner != owner:
+            return False
+        return self._reclaim_one(
+            run_id=run_id,
+            expected_version=version,
+            lease_owner=lease_owner,
+            error_code=error_code,
+            now=_utcnow(),
+        )
+
     def _reclaim_one(
         self,
         *,
