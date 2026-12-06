@@ -719,7 +719,7 @@ class _VFSScanEntry:
     def __fspath__(self):
         return self.path
 
-def _vfs_stat(path):
+def _vfs_stat(path, *, follow_symlinks=True, dir_fd=None):
     if _is_vfs_path(path):
         result = _vfs_api_call("GET", f"/api/sandbox/vfs/stat?path={{path}}")
         if result:
@@ -736,7 +736,9 @@ def _vfs_stat(path):
                 0,                           # st_ctime (not available)
             ))
         raise FileNotFoundError(f"No such file: {{path}}")
-    return _real_os_stat(path)
+    if dir_fd is not None:
+        return _real_os_stat(path, follow_symlinks=follow_symlinks, dir_fd=dir_fd)
+    return _real_os_stat(path, follow_symlinks=follow_symlinks)
 
 def _vfs_mkdir(path, mode=0o777):
     if _is_vfs_path(path):
