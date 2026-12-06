@@ -13,7 +13,9 @@ import json
 import base64
 import time
 import logging
+import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 from sqlalchemy.orm import Session
@@ -47,6 +49,60 @@ CHANNEL_MOBILE = "mobile"
 _FAILED_OUTCOMES = {"failed", "partial", "cancelled", "unknown"}
 
 logger = logging.getLogger(__name__)
+
+
+# ── P0-1：同会话串行化（进程内）───────────────────────────────────────────
+#
+# 根因：``chat_stream`` 先把 ``session.messages`` 快照成模型上下文、再写本轮
+# user 消息，且没有 per-session 串行化。同会话并发时，后到者会快照到对方刚写入
+# 的 user，模型收到两条连续 user 后按前一条作答；随后两个 assistant 互相覆盖，
+# 后到者的回答永久丢失（HTTP 200、done succeeded/history_persisted=true）。
+#
+# 修复必须在服务端做：按 ``session_id`` 的进程内 ``asyncio.Lock`` 把「快照历史 →
+# 写本轮 user → 模型 → 写 assistant → 终止 DONE」整轮串行化。锁按 event loop
+# 隔离（``asyncio.Lock`` 绑定 loop；测试会为每个 ``asyncio.run`` 新建 loop，复用
+# 别的 loop 的锁会 RuntimeError），且无人使用时从登记表移除，避免无限增长。
+# 多进程 / 多 worker 仍不共享这把锁（见交接「未验证项」）。
+
+class _SessionTurnLocks:
+    """按 ``session_id`` 的进程内串行化锁登记表（event-loop 感知）。"""
+
+    def __init__(self) -> None:
+        self._entries: Dict[str, Dict[str, Any]] = {}
+        self._guard = threading.Lock()
+
+    def _join(self, session_id: str, loop) -> Dict[str, Any]:
+        with self._guard:
+            entry = self._entries.get(session_id)
+            if entry is None or entry["loop"] is not loop:
+                # 换 loop（测试 / 多线程各自的 loop）时换一把新锁，绝不复用旧 loop 的锁。
+                entry = {"loop": loop, "lock": asyncio.Lock(), "waiters": 0}
+                self._entries[session_id] = entry
+            entry["waiters"] += 1
+            return entry
+
+    def _leave(self, session_id: str, entry: Dict[str, Any]) -> None:
+        with self._guard:
+            entry["waiters"] -= 1
+            if entry["waiters"] <= 0 and self._entries.get(session_id) is entry:
+                self._entries.pop(session_id, None)
+
+    @asynccontextmanager
+    async def hold(self, session_id: str):
+        loop = asyncio.get_running_loop()
+        entry = self._join(session_id, loop)
+        try:
+            async with entry["lock"]:
+                yield
+        finally:
+            self._leave(session_id, entry)
+
+    def active_sessions(self) -> int:
+        with self._guard:
+            return len(self._entries)
+
+
+_SESSION_TURN_LOCKS = _SessionTurnLocks()
 
 
 def compose_history_persisted(
@@ -153,6 +209,28 @@ class SessionNotFoundError(LookupError):
     """会话不存在，或会话的 Agent / channel 与当前请求不匹配。"""
 
 
+def _create_image_storage():
+    """图片落盘用的 storage 后端（P0-2）。
+
+    按 ``settings.STORAGE_MODE`` 走既有 ``create_file_storage()`` 工厂：``auto``
+    在 COS 未配置时回退 LocalStorage。若配置模式本身不可用（如强制 cos 但缺
+    bucket / 密钥），同样回退 LocalStorage —— 图片是用户本轮的核心输入，宁可落
+    本地也不能静默变成「上传失败」。两个后端都不可用时抛出，由调用方转成
+    ``image_upload_failed`` 的失败终止，绝不报 succeeded。
+    """
+    from services.file_storage import create_file_storage
+
+    mode = str(getattr(settings, "STORAGE_MODE", "auto") or "auto").strip().lower()
+    try:
+        return create_file_storage(mode=mode)
+    except Exception as exc:  # noqa: BLE001 - 配置不可用不得让图片静默丢失
+        logger.warning(
+            "[FeClaw] image storage mode %r unavailable (%s); falling back to LocalStorage",
+            mode, exc,
+        )
+    return create_file_storage(mode="local")
+
+
 async def _download_and_save_image_to_vfs(image_url: str, user_id: int, agent_hash: str = None) -> Tuple[Optional[str], Optional[bytes]]:
     """
     保存图片到 Agent VFS 工作区（与微信端共用相同逻辑）
@@ -184,8 +262,15 @@ async def _download_and_save_image_to_vfs(image_url: str, user_id: int, agent_ha
                 response.raise_for_status()
                 image_bytes = response.content
 
+        # P0-2：图片后端必须走既有 storage 工厂（按 STORAGE_MODE，COS 不可用时
+        # auto 回退 LocalStorage），不得硬用 COS-only 的 ``StorageService()``；
+        # 去重清单与图片本体使用同一个后端。
+        storage = _create_image_storage()
+
         # 🔄 图片去重检查
-        dedup = VFSImageDeduplicationService(user_id=str(user_id), agent_hash=agent_hash)
+        dedup = VFSImageDeduplicationService(
+            user_id=str(user_id), agent_hash=agent_hash, storage_service=storage,
+        )
         existing_path = dedup.find_duplicate(image_bytes)
         if existing_path:
             # 图片已存在，直接复用
@@ -198,7 +283,6 @@ async def _download_and_save_image_to_vfs(image_url: str, user_id: int, agent_ha
         vfs_path = f"/workspace/images/{filename}"
 
         # 写入文件
-        storage = StorageService()
         if agent_hash:
             abs_key = f"feclaw/agents/{agent_hash}/workspace/images/{filename}"
         else:
@@ -292,9 +376,56 @@ class WebChannelService:
         accepted: Optional[Dict[str, Any]] = None,
         budget_ledger: Any = None,
     ) -> AsyncGenerator[str, None]:
+        """流式聊天的 public 入口；同会话串行化后委派给 ``_chat_stream_turn``。
+
+        P0-1：同一 ``session_id`` 的整轮处理在本进程内串行化 —— 快照历史 →
+        写本轮 user → 模型 → 写 assistant → 终止 DONE 全部在同一把 per-session
+        锁内完成。后到请求会等前一轮结束，随后重读权威历史再开始，不会把对方的
+        user 当成自己的上下文（串答 / 后到者回答丢失）。
+
+        参数语义见 ``_chat_stream_turn``。
         """
-        流式聊天 - 调用统一的 ChatService
-        
+        effective_channel = channel or self.channel
+        if not effective_channel:
+            raise ValueError("channel required")
+
+        kwargs = dict(
+            session_id=session_id,
+            image_url=image_url,
+            file_path=file_path,
+            file_name=file_name,
+            channel=effective_channel,
+            accepted=accepted,
+            budget_ledger=budget_ledger,
+        )
+
+        _lock_key = (session_id or "").strip()
+        if not _lock_key:
+            # 新会话：服务端刚生成唯一 id，本进程内不存在同会话并发者。
+            async for chunk in self._chat_stream_turn(user_input, **kwargs):
+                yield chunk
+            return
+
+        # P0-1：同会话整轮串行化（进程内）。客户端断开 / 取消同样走 finally 释放。
+        async with _SESSION_TURN_LOCKS.hold(_lock_key):
+            async for chunk in self._chat_stream_turn(user_input, **kwargs):
+                yield chunk
+
+    async def _chat_stream_turn(
+        self,
+        user_input: str,
+        session_id: Optional[str] = None,
+        image_url: Optional[str] = None,
+        file_path: Optional[str] = None,
+        file_name: Optional[str] = None,
+        channel: Optional[str] = None,
+        accepted: Optional[Dict[str, Any]] = None,
+        budget_ledger: Any = None,
+    ) -> AsyncGenerator[str, None]:
+        """流式聊天 - 调用统一的 ChatService（``chat_stream`` 的处理体）。
+
+        调用方 ``chat_stream`` 已按 session_id 串行化；参数语义见其 docstring。
+
         Args:
             user_input: 用户输入
             session_id: 会话 ID（可选）
@@ -325,6 +456,12 @@ class WebChannelService:
 
         # 获取或创建会话；已有 session 必须同时匹配 user / agent / channel。
         session = self.get_or_create_session(session_id, channel=effective_channel)
+
+        # P0-1：拿到本会话的串行化锁后，权威 messages 必须重新读一次。
+        # 路由/前置校验可能已把这一行读进本请求的 identity map，SQLAlchemy 会直接
+        # 返回同一实例、不重读已加载的 messages 列 —— 不 refresh 就仍会用「等锁
+        # 之前」的陈旧历史快照，串答依旧发生。
+        self._refresh_session_snapshot(session)
         
         # 图片处理（与微信端相同的逻辑）
         # 如果有图片，保存到 VFS，然后告诉 Agent 图片路径和快速描述
@@ -406,9 +543,35 @@ class WebChannelService:
                     actual_user_input = prefix
                 logger.info(f"[FeClaw] Image saved to VFS: {vfs_path}" + (f", described ({len(image_desc)} chars)" if image_desc else ""))
             else:
-                # 保存失败，提示用户
-                actual_user_input = f"【图片上传失败】\n\n{user_input}" if user_input else "【图片上传失败】"
-                logger.warning(f"[FeClaw] Failed to save image to VFS")
+                # P0-2：图片是本轮请求的**核心输入**。落盘最终失败时绝不能带着
+                # 「【图片上传失败】」文本去调模型、再把终止 DONE 报成 succeeded。
+                # 这里直接以 error + 恰好一个 failed DONE 终止：不写用户消息、
+                # 不进模型，history_persisted=false（没有把半截内容说成已保存）。
+                logger.warning("[FeClaw] Failed to save image to VFS (hard failure)")
+                _img_err = {
+                    "code": "IMAGE_UPLOAD_FAILED",
+                    "message": "图片保存失败，本次请求未发送给模型，可重试。",
+                    "error_code": "image_upload_failed",
+                    "retryable": True,
+                }
+                yield (
+                    "event: error\ndata: "
+                    + json.dumps(_img_err, ensure_ascii=False)
+                    + "\n\n"
+                )
+                yield (
+                    "event: done\ndata: "
+                    + json.dumps({
+                        "session_id": session.session_id,
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "outcome": "failed",
+                        "error_code": "image_upload_failed",
+                        "retryable": True,
+                        "history_persisted": False,
+                    }, ensure_ascii=False)
+                    + "\n\n"
+                )
+                return
         
         # 文件/压缩包处理：前端已上传到 VFS，注入路径信息
         if file_path:
@@ -987,6 +1150,24 @@ class WebChannelService:
         self.db.refresh(session)
 
         return session
+
+    def _refresh_session_snapshot(self, session) -> None:
+        """（P0-1）进入会话锁后重读权威行，避免用「等锁之前」的陈旧 messages。
+
+        单会话串行化只保证「不会同时有第二个写者」，不保证本请求 ORM identity
+        map 里的 ``messages`` 是最新值（路由的 session 校验会先读一次）。刷新失败
+        时退化为现有快照，不阻断本轮（真正的写库仍以 ``add_message`` 为准）。
+        """
+        refresh = getattr(self.db, "refresh", None)
+        if refresh is None:
+            return
+        try:
+            refresh(session)
+        except Exception as exc:  # noqa: BLE001 - 刷新失败不阻断本轮
+            logger.warning(
+                "[FeClaw] refresh session before snapshot failed (session=%s): %s",
+                getattr(session, "session_id", None), exc,
+            )
     
     def _parse_messages(self, messages_json: str) -> list:
         """安全解析消息 JSON"""
