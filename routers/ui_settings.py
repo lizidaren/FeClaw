@@ -23,6 +23,10 @@
       * 通过校验的键在**一次事务**里写入（提交失败 → 全部 ``code:"db_error"``）；
       * ``base_revision`` 必填；与服务端当前 revision 不一致 → **409 +
         ``conflict:true``**，不静默覆盖；缺少 → 400 ``revision_required``。
+      * **CSRF**：写端点与其它写接口同一依赖 ``utils.csrf.csrf_protect``
+        （Origin 校验 + cookie 会话下的双提交 token）。此前该端点只挂
+        ``get_current_user``，浏览器会话可被跨站 PUT 直接改配置且返回
+        ``ok:true`` —— 属 P0，已修。GET 是安全方法，不要求 token。
 
 设计边界：
 * 只读写「设置页真正拥有」的键（白名单），不提供通用配置写入；
@@ -58,6 +62,7 @@ from utils.agent_access import (
     get_request_domain,
 )
 from utils.auth import get_current_user
+from utils.csrf import csrf_protect
 
 logger = logging.getLogger(__name__)
 
@@ -396,6 +401,9 @@ async def update_agent_settings(
     body: SettingsBatchRequest,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    # 认证在前、CSRF 在后：匿名请求仍应是 401（保持既有路由审计口径），
+    # 已登录的跨站 / 缺 token 写请求才是 403。
+    _csrf: None = Depends(csrf_protect),
 ):
     """一次提交多键：逐项结果 + 单事务写入 + revision 冲突检测。"""
     agent_hash, agent = _authorize_agent(request, body.agent_hash or "", db, user)
