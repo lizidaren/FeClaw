@@ -95,6 +95,7 @@ function makeEl(tag) {
         removeChild(c) { const i = el.children.indexOf(c); if (i >= 0) el.children.splice(i, 1); },
         addEventListener(t, fn) { (el._listeners[t] = el._listeners[t] || []).push(fn); },
         setAttribute(k, v) { el._attrs[k] = v; },
+        removeAttribute(k) { delete el._attrs[k]; },
         getAttribute(k) { return Object.prototype.hasOwnProperty.call(el._attrs, k) ? el._attrs[k] : null; },
         focus() {},
         scrollIntoView() {},
