@@ -577,6 +577,50 @@ class AgentExecutor:
 
         return None
 
+    # ========== 运行时配置读取 ==========
+
+    def _runtime_channel(self) -> Optional[str]:
+        """本次运行的渠道（来自服务端 ExecutionContext）；缺失时返回 None。
+
+        渠道决定 ``channels/<channel>/<key>`` 命名空间。上下文构造失败不向对话
+        循环抛错：退回「只看 Agent / 全局命名空间」的旧行为。
+        """
+        try:
+            context = self._authorization_context()
+        except Exception:  # noqa: BLE001 - 授权入口会 fail closed，这里只读配置
+            return None
+        channel = getattr(context, "channel", None) if context is not None else None
+        if isinstance(channel, str) and channel.strip():
+            return channel.strip()
+        return None
+
+    def _resolve_deep_thinking(self) -> bool:
+        """读取 ``deep_thinking`` 的运行时有效值（C-2）。
+
+        命名空间以**实际写入路径**为准：设置页把 Web / 微信开关写在
+        ``channels/<channel>/deep_thinking``（``routers/ui_settings.py::_apply_update``
+        与 ``AgentToolsService.set_config(channel=...)`` 同口径），而旧运行时只查
+        ``agents/<agent_hash>/deep_thinking``，且用大小写敏感的 ``== 'True'`` ——
+        设置页写的是小写 ``true``，于是「保存成功但不生效」。
+
+        现在统一走 ``get_effective_config(channel)``：``channels/<channel>/`` 最后
+        应用并覆盖 ``agents/<agent_hash>/`` / ``global/``；布尔解析也由
+        ``_parse_config_value`` 统一（大小写不敏感，``true/1/yes`` 为真）。
+        读取失败按未开启处理，不阻塞对话。
+        """
+        try:
+            config = self.tools.get_effective_config(self._runtime_channel())
+        except Exception as exc:  # noqa: BLE001 - 配置读取失败不应中断对话
+            logger.warning(
+                "[AgentExecutor] deep_thinking 读取失败 hash=%s: %s",
+                self.agent_hash, exc,
+            )
+            return False
+        # 非 mapping 的替身（测试里的 MagicMock 等）不得被当成「已开启」。
+        if not isinstance(config, dict):
+            return False
+        return config.get("deep_thinking") is True
+
     async def chat_with_tools(
         self,
         messages: List[Dict],
@@ -599,20 +643,11 @@ class AgentExecutor:
         from services.model_registry import resolve as _exec_resolve
         actual_provider = provider or _exec_resolve(actual_model)["provider"]
         actual_reasoning = reasoning_effort if reasoning_effort is not None else settings.AGENT_LLM_REASONING_EFFORT
-        # 读取 Agent 的 deep_thinking 配置
-        try:
-            from models.database import SessionLocal, AgentConfig
-            _db = SessionLocal()
-            _dt = _db.query(AgentConfig).filter(
-                AgentConfig.agent_hash == self.agent_hash,
-                AgentConfig.key == f'agents/{self.agent_hash}/deep_thinking'
-            ).first()
-            _db.close()
-            if _dt and _dt.value.strip() == 'True':
-                actual_reasoning = 'high'
-                logger.info(f"[AgentExecutor] deep_thinking=True for {self.agent_hash}")
-        except Exception:
-            pass
+        # C-2：deep_thinking 的运行时读取（命名空间 / 大小写由
+        # _resolve_deep_thinking 统一，避免「设置页保存成功但不生效」）。
+        if self._resolve_deep_thinking():
+            actual_reasoning = 'high'
+            logger.info(f"[AgentExecutor] deep_thinking=True for {self.agent_hash}")
 
         # 0. 检查 Agent 状态
         if self.agent_profile.status == "pending":

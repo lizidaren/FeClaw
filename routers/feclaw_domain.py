@@ -1525,7 +1525,13 @@ async def agent_files(agent_hash: str, request: Request):
 
 @router.get("/agent/{agent_hash}/settings", response_class=HTMLResponse)
 async def agent_settings(agent_hash: str, request: Request):
-    """Agent 设置 - 重定向到子域名"""
+    """Agent 设置页（有 FECLAW_PUBLIC_URL 时跳子域，否则根路径直接渲染）。
+
+    C-1：这里原先直接 ``return _redirect_to_subdomain(...)``，没有域名时该函数
+    返回 ``None``，FastAPI 于是给出 **200 空 body**（真实浏览器白屏）。
+    与 ``agent_chat`` / ``agent_files`` 保持一致：只在拿到重定向时才返回，
+    否则在根路径下渲染同一份模板。
+    """
     user_id = await get_user_for_page(request)
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/settings", status_code=302)
@@ -1533,7 +1539,14 @@ async def agent_settings(agent_hash: str, request: Request):
         raise HTTPException(status_code=403, detail="无权访问")
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
-    return _redirect_to_subdomain(agent_hash, "/settings")
+    sub = _redirect_to_subdomain(agent_hash, "/settings")
+    if sub:
+        return sub
+    return templates.TemplateResponse(
+        request,
+        "agent_settings_main.html",
+        {"request": request, "agent_hash": agent_hash},
+    )
 
 
 @router.get("/agent/{agent_hash}/configure", response_class=HTMLResponse)
