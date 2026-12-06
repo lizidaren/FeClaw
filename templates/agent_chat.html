@@ -584,10 +584,6 @@
                 display: block;
             }
             
-            .mobile-menu-btn {
-                display: flex;
-            }
-            
             .messages-container {
                 padding: 16px;
             }
@@ -615,6 +611,17 @@
 
         .mobile-menu-btn:hover {
             background: var(--primary);
+        }
+
+        /* U-14：≤768px 才显示「历史会话」入口。
+           这条规则必须排在基础规则 `.mobile-menu-btn { display: none }` **之后**：
+           两者特异性相同（都是单个类选择器），只有源码顺序能决定胜负。
+           旧实现把 `display: flex` 写在上面的媒体查询块里（基础规则之前），
+           于是被后面的 `display: none` 按顺序覆盖 ⇒ 手机端入口彻底消失。 */
+        @media (max-width: 768px) {
+            .mobile-menu-btn {
+                display: flex;
+            }
         }
 
         /* 滚动条 */
@@ -997,7 +1004,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             reconnectTimer: null,
             pingCheckTimer: null,
             lastPingTime: 0,
-            _pendingSend: null,
+            // N-1：排队消息必须是**队列**（多槽），单槽时「发 A → 断 → 发 B」
+            // 会把 A 永久覆盖掉（A 变成幽灵消息）。每项 {data, queuedAt, timer}。
+            _pendingQueue: [],
+            // 超过该时限仍未发出 ⇒ 标记失败并保留内容可重试（不静默丢弃）
+            PENDING_TIMEOUT_MS: 30000,
             _shuttingDown: false,
 
             // 消息回调（由 sendMessageWS 注册，done/error 时清除）
@@ -1053,12 +1064,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     self.lastPingTime = Date.now();
                     self.setStatus('connected');
 
-                    // 发送排队的消息
-                    if (self._pendingSend) {
-                        const data = self._pendingSend;
-                        self._pendingSend = null;
-                        self.ws.send(JSON.stringify(data));
-                    }
+                    // 发送排队的消息（按进入队列的顺序补发）
+                    self._flushPending();
 
                     self.pingCheckTimer = setInterval(() => {
                         if (Date.now() - self.lastPingTime > 90000) {
@@ -1113,7 +1120,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             _handleDrop() {
                 // 如果有排队消息（正在等待重连发送），不触发 onError
-                if (this._pendingSend) {
+                if (this._pendingQueue.length) {
                     this.scheduleReconnect();
                     return;
                 }
@@ -1136,13 +1143,42 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             send(data) {
                 if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-                    // WS 未就绪，排队等待发送
-                    this._pendingSend = data;
-                    console.log('WS 未就绪，已排队消息');
+                    // WS 未就绪，排队等待发送（多槽队列，绝不覆盖已有消息）
+                    this._enqueuePending(data);
+                    console.log('WS 未就绪，已排队消息，队列长度:', this._pendingQueue.length);
                     return false;
                 }
                 this.ws.send(JSON.stringify(data));
                 return true;
+            },
+
+            // 入队 + 超时兜底：30s 还没发出去就出队并回报失败（内容由调用方保留）
+            _enqueuePending(data) {
+                const self = this;
+                const item = { data: data, queuedAt: Date.now(), timer: null };
+                item.timer = setTimeout(function () {
+                    const idx = self._pendingQueue.indexOf(item);
+                    if (idx < 0) return;
+                    self._pendingQueue.splice(idx, 1);
+                    if (typeof self.onSendTimeout === 'function') self.onSendTimeout(item.data);
+                }, this.PENDING_TIMEOUT_MS);
+                this._pendingQueue.push(item);
+            },
+
+            // 连接就绪后按序补发队列里的所有消息（每条只发一次）
+            _flushPending() {
+                if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+                while (this._pendingQueue.length) {
+                    const item = this._pendingQueue.shift();
+                    if (item.timer) { clearTimeout(item.timer); item.timer = null; }
+                    try {
+                        this.ws.send(JSON.stringify(item.data));
+                    } catch (e) {
+                        console.error('WS 补发失败，消息保留在队列:', e);
+                        this._pendingQueue.unshift(item);
+                        break;
+                    }
+                }
             },
 
             disconnect() {
@@ -1179,7 +1215,16 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             // 刷新/断线恢复：若上一轮没有终止 DONE，用同一 client_request_id 重放。
             // 只有真正恢复了一轮才跳过自动打开最近会话（避免覆盖恢复视图）。
             const recovered = await recoverPendingTurn();
+            // N-1：刷新后先恢复断网期间排队的消息（持久化在 sessionStorage）
+            restoreOfflineOutbox(false);
+            outboxFlushArmed = offlineOutbox.length > 0;
+            // U-13：loadSessions 首次调用会读地址栏里的 ?session=<id>
             if (!recovered) loadSessions();
+            // N-1：恢复视图时不重开会话，直接补发断网期间排队的消息
+            else if (offlineOutbox.length && isOnline()) {
+                outboxFlushArmed = false;
+                flushOfflineOutbox();
+            }
             
             // 自动聚焦输入框
             document.getElementById('inputField').focus();
@@ -1255,8 +1300,48 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             document.getElementById('filePreviewName').textContent = '';
         }
 
+        // U-13：会话深链接 `?session=<id>`。
+        // 旧实现只认 `sessions[0]`，且切换会话从不写 URL、不响应后退/前进，
+        // 于是带 ?session= 刷新会被忽略，分享/前进后退都回不到指定会话。
+        function sessionIdFromUrl() {
+            try {
+                if (typeof location === 'undefined' || !location) return null;
+                const search = String(location.search || '');
+                if (!search) return null;
+                const id = new URLSearchParams(search).get('session');
+                return id ? String(id) : null;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        // 只改 URL（replaceState），不新增历史记录 —— 切换会话是就地替换，
+        // 这样「后退」回到的是上一个会话，而不是把每个点击都塞进历史栈。
+        function syncSessionUrl(sessionId) {
+            try {
+                if (typeof history === 'undefined' || !history
+                        || typeof history.replaceState !== 'function') return;
+                const params = new URLSearchParams(String(location.search || ''));
+                if (sessionId) params.set('session', sessionId);
+                else params.delete('session');
+                const qs = params.toString();
+                const url = String(location.pathname || '') + (qs ? '?' + qs : '')
+                    + String(location.hash || '');
+                history.replaceState({ session: sessionId || null }, '', url);
+            } catch (e) {
+                // 历史 API 不可用（file:// / 沙箱）时不能影响会话加载
+            }
+        }
+
+        // 首屏只认一次 URL 里的 ?session=（后续 loadSessions 不再把旧深链接抢回来）
+        let deepLinkPending = true;
+
         // 加载会话列表
-        async function loadSessions() {
+        async function loadSessions(preferredSessionId) {
+            let wanted = (typeof preferredSessionId === 'string' && preferredSessionId)
+                ? preferredSessionId : null;
+            if (!wanted && deepLinkPending) wanted = sessionIdFromUrl();
+            deepLinkPending = false;
             try {
                 const response = await fetch('/api/chat/sessions?agent_hash=' + encodeURIComponent(AGENT_HASH));
 
@@ -1266,12 +1351,31 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 
                 const sessions = await response.json();
                 renderSessionList(sessions);
+                // 深链接：优先打开 URL 指定的会话；找不到时回退最新并明确提示
+                if (wanted && !recoveringTurn) {
+                    const hit = sessions.some(function (s) {
+                        return s && s.session_id === wanted;
+                    });
+                    if (hit) {
+                        await loadSession(wanted);
+                        return;
+                    }
+                    showError('未找到会话“' + wanted + '”，已打开最近会话');
+                }
                 // 自动加载最近会话（恢复未完成轮次期间不切走，避免覆盖恢复视图）
                 if (sessions.length > 0 && !currentSessionId && !recoveringTurn) {
-                    loadSession(sessions[0].session_id);
+                    await loadSession(sessions[0].session_id);
                 }
             } catch (error) {
                 console.error('加载会话列表失败:', error);
+            } finally {
+                // N-1：会话视图渲染完成后再补发断网队列 —— 否则补发的气泡会被
+                // renderMessages() 的整块重绘覆盖掉（消息发出去了但看不见）。
+                if (outboxFlushArmed && !recoveringTurn && offlineOutbox.length
+                        && isOnline() && !isStreaming) {
+                    outboxFlushArmed = false;
+                    flushOfflineOutbox();
+                }
             }
         }
 
@@ -1327,6 +1431,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 document.querySelectorAll('.session-item').forEach(el => {
                     el.classList.toggle('active', el.dataset.sessionId === sessionId);
                 });
+
+                // U-13：地址栏跟着当前会话走（replaceState，不新增历史项）
+                syncSessionUrl(currentSessionId);
             } catch (error) {
                 console.error('加载会话失败:', error);
             }
@@ -2146,6 +2253,281 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             return true;
         }
 
+        // ======== N-1：断网消息队列（多槽 + 持久化 + 超时兜底） ========
+        // 旧实现只有内存单槽 `_pendingSend`：发 A → 断网 → 发 B，A 被覆盖成永久幽灵；
+        // 刷新后队列消失，也没有任何文字提示。现在队列按序补发，并落 sessionStorage，
+        // 刷新不丢；30s 发不出去就标记失败、内容保留可重试（不静默丢弃）。
+        const OFFLINE_OUTBOX_KEY = 'feclaw_offline_outbox_v1:' + AGENT_HASH;
+        const OUTBOX_SEND_TIMEOUT_MS = 30000;
+        let offlineOutbox = [];        // [{turn, queuedAt, firstAttemptAt, failed, aiEl}]
+        let flushingOutbox = false;
+        // 首屏补发只武装一次：避免每次 loadSessions 都去重试同一批失败队列
+        let outboxFlushArmed = false;
+
+        // 只有浏览器明确报告离线才算离线（navigator.onLine 缺失/undefined 时按在线处理，
+        // 不改变既有发送路径与契约测试的行为）。
+        function isOnline() {
+            return !(typeof navigator !== 'undefined' && navigator && navigator.onLine === false);
+        }
+
+        function outboxPersist() {
+            try {
+                if (typeof sessionStorage === 'undefined' || !sessionStorage) return;
+                if (!offlineOutbox.length) {
+                    sessionStorage.removeItem(OFFLINE_OUTBOX_KEY);
+                    return;
+                }
+                const payload = offlineOutbox.map(function (it) {
+                    const copy = {};
+                    for (const k in it.turn) {
+                        if (Object.prototype.hasOwnProperty.call(it.turn, k)) copy[k] = it.turn[k];
+                    }
+                    copy.failed = !!it.failed;
+                    copy.queued_at = it.queuedAt;
+                    // 首次尝试时间一并持久化：刷新后不把「已经试过很久」的时钟清零
+                    copy.first_attempt_at = it.firstAttemptAt || null;
+                    return copy;
+                });
+                sessionStorage.setItem(OFFLINE_OUTBOX_KEY, JSON.stringify(payload));
+            } catch (e) {
+                // 隐私模式 / 配额不足：退化成内存队列，至少本次不丢
+            }
+        }
+
+        function hideOutboxNotice() {
+            const el = document.getElementById('offlineNotice');
+            if (!el) return;
+            try { el.remove(); } catch (e) { /* 桩环境 */ }
+            el.textContent = '';
+        }
+
+        function showOutboxNotice(text) {
+            let el = document.getElementById('offlineNotice');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'offlineNotice';
+                el.className = 'error-message';
+                document.getElementById('messagesContainer').appendChild(el);
+            }
+            el.className = 'error-message';
+            el.textContent = text;
+            const failed = offlineOutbox.filter(function (it) { return it.failed; }).length;
+            el.dataset.pending = String(offlineOutbox.filter(function (it) { return !it.failed; }).length);
+            el.dataset.failed = String(failed);
+            if (failed) {
+                el.title = '点击重试未发出的消息';
+                el.onclick = retryQueuedMessages;
+            } else {
+                el.title = '';
+                el.onclick = null;
+            }
+            scrollToBottom();
+            return el;
+        }
+
+        function renderOutboxNotice() {
+            if (!offlineOutbox.length) {
+                hideOutboxNotice();
+                return;
+            }
+            const pending = offlineOutbox.filter(function (it) { return !it.failed; }).length;
+            const failed = offlineOutbox.length - pending;
+            const total = offlineOutbox.length;
+            let text;
+            if (!isOnline()) {
+                text = '网络已断开，消息待发送（' + total + ' 条排队，恢复后自动补发）';
+            } else if (pending) {
+                text = '正在补发排队消息（' + pending + ' 条待发送）';
+            } else {
+                text = '排队消息发送失败（' + failed + ' 条），内容已保留';
+            }
+            if (failed && isOnline()) {
+                text += '；' + failed + ' 条超时未发出，点击重试';
+            }
+            showOutboxNotice(text);
+        }
+
+        function addOfflineTurn(turn, aiEl) {
+            turn.queued_at = Date.now();
+            offlineOutbox.push({
+                turn: turn,
+                queuedAt: turn.queued_at,
+                firstAttemptAt: null,
+                failed: false,
+                aiEl: aiEl || null
+            });
+            outboxPersist();
+        }
+
+        // 入队（同一内容不重复入队：输入框被保留时连点发送不会变成两条）
+        function queueOfflineTurn(turn, aiEl) {
+            const dup = offlineOutbox.some(function (it) {
+                return !it.failed
+                    && it.turn.content === turn.content
+                    && (it.turn.image_url || null) === (turn.image_url || null)
+                    && (it.turn.file_path || null) === (turn.file_path || null);
+            });
+            if (dup) {
+                renderOutboxNotice();
+                return false;
+            }
+            addOfflineTurn(turn, aiEl);
+            renderOutboxNotice();
+            return true;
+        }
+
+        // 超时/多次失败：标记失败但保留内容（回填输入框，可重试；刷新后仍在队列里）
+        function markOutboxFailed(item) {
+            item.failed = true;
+            if (item.aiEl) {
+                renderDeliveryStatus(item.aiEl, { run_id: null, outcome: null, history_persisted: null }, true);
+                removeCursor(item.aiEl);
+                finalizeMessage(item.aiEl, true);
+                item.aiEl = null;
+            }
+            const input = document.getElementById('inputField');
+            const text = String((item.turn && item.turn.content) || '');
+            if (input && text && !input.value) input.value = text;
+            outboxPersist();
+        }
+
+        function retryQueuedMessages() {
+            offlineOutbox.forEach(function (it) {
+                it.failed = false;
+                it.firstAttemptAt = null;
+            });
+            outboxPersist();
+            flushOfflineOutbox();
+        }
+
+        // 恢复联网后按序补发：每条只发一次（拿到终止 DONE 才出队）
+        async function flushOfflineOutbox() {
+            if (flushingOutbox) return;
+            if (!offlineOutbox.length) { hideOutboxNotice(); return; }
+            if (!isOnline()) { renderOutboxNotice(); return; }
+            if (isStreaming) { renderOutboxNotice(); return; }  // 不打断正在进行的轮次
+            flushingOutbox = true;
+            setStreaming(true);
+            renderOutboxNotice();
+            try {
+                while (isOnline()) {
+                    const item = offlineOutbox.filter(function (it) { return !it.failed; })[0];
+                    if (!item) break;
+                    // 首次尝试后 30s 仍发不出去 ⇒ 标记失败，内容保留可重试
+                    if (item.firstAttemptAt
+                            && (Date.now() - item.firstAttemptAt) > OUTBOX_SEND_TIMEOUT_MS) {
+                        markOutboxFailed(item);
+                        renderOutboxNotice();
+                        continue;
+                    }
+                    if (!item.turn.session_id && currentSessionId) {
+                        item.turn.session_id = currentSessionId;
+                    }
+                    if (!item.firstAttemptAt) item.firstAttemptAt = Date.now();
+                    if (!item.aiEl) {
+                        appendMessage('user', item.turn.content || '', false,
+                            item.turn.image_url || null, item.turn.file_name || null);
+                        item.aiEl = appendMessage('assistant', '', true);
+                    }
+                    let result = null;
+                    try {
+                        result = await streamChatTurn(item.turn, item.aiEl);
+                    } catch (e) {
+                        console.error('[offline] 补发失败:', e);
+                    }
+                    if (result && result.doneData) {
+                        const idx = offlineOutbox.indexOf(item);
+                        if (idx >= 0) offlineOutbox.splice(idx, 1);
+                        outboxPersist();
+                        // 后续排队消息接续到同一会话
+                        if (currentSessionId) {
+                            offlineOutbox.forEach(function (it) {
+                                if (!it.failed && !it.turn.session_id) it.turn.session_id = currentSessionId;
+                            });
+                        }
+                        renderOutboxNotice();
+                    } else {
+                        // 没拿到终止事件：交给下一次 online / 重试，不无限循环
+                        item.aiEl = null;
+                        break;
+                    }
+                }
+            } finally {
+                flushingOutbox = false;
+                setStreaming(false);
+                outboxPersist();
+                renderOutboxNotice();
+            }
+        }
+
+        // 刷新后从 sessionStorage 恢复队列（autoFlush=true 时联网即自动补发）
+        function restoreOfflineOutbox(autoFlush) {
+            offlineOutbox = [];
+            try {
+                const raw = (typeof sessionStorage !== 'undefined' && sessionStorage)
+                    ? sessionStorage.getItem(OFFLINE_OUTBOX_KEY) : null;
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (Array.isArray(parsed)) {
+                        parsed.forEach(function (t) {
+                            if (!t || typeof t.client_request_id !== 'string') return;
+                            if (DURABLE_RUN && DURABLE_RUN.ID_RE
+                                    && !DURABLE_RUN.ID_RE.test(t.client_request_id)) return;
+                            offlineOutbox.push({
+                                turn: t,
+                                queuedAt: Number(t.queued_at) || Date.now(),
+                                firstAttemptAt: Number(t.first_attempt_at) || null,
+                                failed: !!t.failed,
+                                aiEl: null
+                            });
+                        });
+                    }
+                }
+            } catch (e) {
+                offlineOutbox = [];
+            }
+            if (!offlineOutbox.length) return false;
+            renderOutboxNotice();
+            if (autoFlush !== false && isOnline()) flushOfflineOutbox();
+            return true;
+        }
+
+        // 事件绑定兜底：桩环境 / 无 window 时不让整段脚本挂掉
+        function onWindowEvent(type, handler) {
+            try {
+                if (typeof window !== 'undefined' && window
+                        && typeof window.addEventListener === 'function') {
+                    window.addEventListener(type, handler);
+                }
+            } catch (e) {
+                // 忽略：聊天主流程不依赖这些监听
+            }
+        }
+
+        // 断网/恢复都由浏览器事件驱动：恢复后立即补发，断网时立即提示
+        onWindowEvent('online', function () {
+            renderOutboxNotice();
+            // 首屏渲染还没结束：交给 loadSessions 结束时补发，避免气泡被重绘覆盖
+            if (outboxFlushArmed) return;
+            flushOfflineOutbox();
+        });
+        onWindowEvent('offline', function () {
+            if (offlineOutbox.length) renderOutboxNotice();
+        });
+
+        // 断网入队的一轮：素材（文字/图片/文件）取自当前输入区，ID 只生成一次
+        function beginOfflineTurn(content) {
+            return DURABLE_RUN.begin({
+                agentHash: AGENT_HASH,
+                sessionId: currentSessionId,
+                content: content || '',
+                imageUrl: selectedImageBase64,
+                filePath: selectedFilePath,
+                fileName: selectedFileName,
+                transport: 'sse'
+            });
+        }
+
         // 发送消息
         async function sendMessage() {
             if (USE_WEBSOCKET) {
@@ -2162,6 +2544,21 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             // 如果有文件但没有文字，自动添加提示
             const msgContent = (!content && selectedFilePath) ? '请查看并处理这个文件：' + selectedFileName : content;
+
+            // N-1：断网时绝不再「静默排队」——
+            // 旧实现把待发消息塞进内存单槽 `_pendingSend`（后来者覆盖前者，刷新即丢），
+            // 界面上一个字都不提示。现在：明确提示 + 持久化队列 + 保留输入。
+            if (!isOnline()) {
+                if (!DURABLE_RUN) {
+                    showError('页面组件未加载完整，请刷新后重试');
+                    return;
+                }
+                const offlineTurn = beginOfflineTurn(msgContent);
+                queueOfflineTurn(offlineTurn);
+                // 不清空输入框 / 不清空已选图片：用户能看见「这条还没发出去」，
+                // 也能在恢复后确认内容（队列本身已持久化，刷新不丢）。
+                return;
+            }
 
             // 清空输入
             input.value = '';
@@ -2206,7 +2603,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             _persistTurn(turn);
 
             try {
-                await streamChatTurn(turn, aiMessageEl);
+                const result = await streamChatTurn(turn, aiMessageEl);
+                // 发送过程中断网：转入持久化队列，恢复联网后按序补发（同一条只发一次）
+                if (result && !result.doneData && !isOnline()) {
+                    queueOfflineTurn(turn, aiMessageEl);
+                }
             } catch (error) {
                 console.error('发送消息失败:', error);
                 showError('发送失败，请重试');
@@ -2218,6 +2619,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 setStreaming(false);
                 if (currentTurn === turn) currentTurn = null;
                 loadSessions();
+                // N-1：本轮结束后如果还有断网排队消息且已恢复联网，继续按序补发
+                if (offlineOutbox.length && isOnline()) flushOfflineOutbox();
             }
         }
 
@@ -2477,6 +2880,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         // 新建对话
         function newChat() {
             currentSessionId = null;
+            // U-13：新建会话后地址栏不再指向旧会话
+            syncSessionUrl(null);
             stickToBottom = true;
             document.getElementById('chatTitle').textContent = '新对话';
             document.getElementById('messagesContainer').innerHTML = `
@@ -2516,6 +2921,16 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
+        // U-13：后退/前进按地址栏里的 ?session= 恢复会话（没有该参数则回到新对话）
+        onWindowEvent('popstate', function () {
+            const id = sessionIdFromUrl();
+            if (id) {
+                loadSession(id);
+            } else if (currentSessionId) {
+                newChat();
+            }
+        });
+
         // 删除会话
         async function deleteSession(event, sessionId) {
             event.stopPropagation();
@@ -2547,19 +2962,46 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
+        // U-2：服务端时间串是「无时区的 UTC」（如 "2026-12-06T04:32:25"，
+        // 由 datetime.utcnow().isoformat() 产生）。浏览器 `new Date(str)` 会把
+        // 这种「日期时间型」串按**本地时区**解释 ⇒ 东八区里刚创建的会话立刻显示
+        // 「8 小时前」。修复只在显示层：无时区的时间串补 `Z` 再解析；不改后端字段。
+        function parseServerTime(value) {
+            if (value === null || value === undefined || value === '') return null;
+            if (value instanceof Date) return isNaN(value.getTime()) ? null : value;
+            let s = String(value).trim();
+            if (!s) return null;
+            // 纯日期（无时间部分）：按本地日历日处理，没有 UTC 语义可补
+            if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+                const dOnly = new Date(s + 'T00:00:00');
+                return isNaN(dOnly.getTime()) ? null : dOnly;
+            }
+            // 已带时区标记（Z / ±HH:MM / GMT/UTC 字样）：浏览器能正确解析，原样交给它
+            if (/[zZ]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(s) || /\b(?:GMT|UTC)\b/.test(s)) {
+                const aware = new Date(s);
+                return isNaN(aware.getTime()) ? null : aware;
+            }
+            // 「YYYY-MM-DD HH:MM:SS」→ ISO 的 T 分隔，再按「无时区 = UTC」补 Z
+            s = s.replace(/^(\d{4}-\d{2}-\d{2})[ ]+/, '$1T');
+            if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) s += 'Z';
+            const date = new Date(s);
+            return isNaN(date.getTime()) ? null : date;
+        }
+
         // 格式化日期
         function formatDate(dateStr) {
             if (!dateStr) return '';
-            
-            const date = new Date(dateStr);
+
+            const date = parseServerTime(dateStr);
+            if (!date) return '';
             const now = new Date();
             const diff = now - date;
-            
+
             if (diff < 60000) return '刚刚';
             if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
             if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`;
             if (diff < 604800000) return `${Math.floor(diff / 86400000)} 天前`;
-            
+
             return date.toLocaleDateString('zh-CN');
         }
 

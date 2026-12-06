@@ -878,6 +878,28 @@
             } catch(e) { document.getElementById('totpTestResult').textContent = '❌ 请求失败'; }
         }
 
+        // U-2：服务端时间是无时区的 UTC（"2026-12-06T04:32:25"），
+        // `new Date(str)` 会按本地时区解析 ⇒ 东八区整体早 8 小时。
+        // 只在显示层把无时区串补成 UTC 再解析（不改后端字段）。
+        function parseServerTime(value) {
+            if (value === null || value === undefined || value === '') return null;
+            if (value instanceof Date) return isNaN(value.getTime()) ? null : value;
+            let s = String(value).trim();
+            if (!s) return null;
+            if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+                const dOnly = new Date(s + 'T00:00:00');
+                return isNaN(dOnly.getTime()) ? null : dOnly;
+            }
+            if (/[zZ]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(s) || /\b(?:GMT|UTC)\b/.test(s)) {
+                const aware = new Date(s);
+                return isNaN(aware.getTime()) ? null : aware;
+            }
+            s = s.replace(/^(\d{4}-\d{2}-\d{2})[ ]+/, '$1T');
+            if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) s += 'Z';
+            const date = new Date(s);
+            return isNaN(date.getTime()) ? null : date;
+        }
+
         // ===== Sessions =====
         async function loadSessions() {
             const list = document.getElementById('sessionList');
@@ -897,7 +919,8 @@
                 // 又是未转义插值），归档按钮也改 addEventListener（session_id 不再拼进属性）。
                 list.innerHTML = '';
                 sessionsData.forEach(s => {
-                    const created = s.created_at ? new Date(s.created_at).toLocaleString('zh-CN') : '-';
+                    const createdDate = parseServerTime(s.created_at);
+                    const created = createdDate ? createdDate.toLocaleString('zh-CN') : '-';
                     const msgCount = s.message_count || 0;
 
                     const item = document.createElement('div');
