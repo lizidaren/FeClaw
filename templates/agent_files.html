@@ -561,7 +561,12 @@
         }
 
         async function fetchVFSFile(path) {
-            const res = await fetch('/api/file?path=' + encodeURIComponent(path));
+            // P0（D-2）：与删除修复同一模式 —— 单站点模式（/agent/{hash}/files）的 Host
+            // 没有子域 hash，get_authorized_agent_hash 只能从 query 解析；漏传 agent_hash
+            // ⇒ 400「Invalid agent hash from domain」，config/ 预览白屏但「保存」仍可点，
+            // 一键就把配置值清成空串。
+            const hashParam = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
+            const res = await fetch('/api/file?path=' + encodeURIComponent(path) + hashParam);
             if (!res.ok) throw new Error('HTTP ' + res.status);
             return await res.json();
         }
@@ -896,6 +901,8 @@
                                 initEditor(saved || '', detectCodeMirrorMode(path));
                             }
                             dirtyFile = true;
+                            // 草稿内容已进入编辑器（用户可见、可改）⇒ 允许保存
+                            allowSave();
                         };
                         // 覆盖 discardDraft：清除草稿，加载服务器内容
                         window.__draftDiscardCallback = function() {
@@ -906,15 +913,19 @@
                             pendingDraftPath = null;
                             // 用服务器内容打开
                             if (category === 'markdown') {
-                                fetch(url).then(function(r) { return r.text(); }).then(function(content) {
-                                    initEditor(content, 'markdown');
-                                    showMarkdownPreview(content);
+                                fetchPreviewText(url).then(function(preview) {
+                                    if (preview.binary) { blockSave('文件不是可安全编辑的 UTF-8 文本'); showUnsupportedPreview(); return; }
+                                    initEditor(preview.text, 'markdown');
+                                    showMarkdownPreview(preview.text);
+                                    allowSave();
                                 }).catch(function() {});
                             } else {
-                                fetch(url).then(function(r) { return r.text(); }).then(function(content) {
+                                fetchPreviewText(url).then(function(preview) {
+                                    if (preview.binary) { blockSave('文件不是可安全编辑的 UTF-8 文本'); showUnsupportedPreview(); return; }
                                     document.getElementById('editorContainer').style.display = 'block';
                                     document.getElementById('modeToggleBtn').style.display = 'none';
-                                    initEditor(content || '', detectCodeMirrorMode(path));
+                                    initEditor(preview.text || '', detectCodeMirrorMode(path));
+                                    allowSave();
                                 }).catch(function() {});
                             }
                         };
@@ -1001,6 +1012,8 @@
             document.getElementById('editorPaneHeader').style.display = '';
             currentMode = 'edit';
             currentFileType = 'text';
+            configBaseline = null;
+            allowSave();
         }
 
         function updateFileHistory() {
@@ -1103,13 +1116,41 @@
 
         // --- 文件类型检测 ---
 
+        // P0（D-1）：二进制扩展名清单 —— 这些文件**禁止文本预览与文本保存**。
+        // PDF 之前落在默认 'text' 分支：/api/file/raw 的原始字节被 response.text()
+        // 按 UTF-8 解码成含 U+FFFD 的乱码串塞进编辑器；不改内容点「保存」就会把
+        // 乱码重新编码写回（632B → 640B，sha 变了），文件静默损坏。
+        const BINARY_EXTENSIONS = [
+            // 文档 / 电子书
+            'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+            'odt', 'ods', 'odp', 'rtf', 'epub', 'mobi',
+            // 压缩包 / 归档
+            'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'jar',
+            // 可执行 / 字节码 / 固件
+            'exe', 'dll', 'so', 'dylib', 'bin', 'msi', 'pyc', 'class', 'wasm', 'o', 'a',
+            // 字体
+            'ttf', 'otf', 'woff', 'woff2', 'eot',
+            // 数据库 / 列存 / 模型权重
+            'sqlite', 'sqlite3', 'db', 'parquet', 'pkl', 'pickle', 'npy', 'npz',
+            'h5', 'onnx', 'pt', 'pth', 'safetensors',
+            // 列表之外的媒体容器（同样不能进文本编辑器回写）
+            'mkv', 'avi', 'flv', 'wmv', 'm4v', 'aac', 'wma', 'opus'
+        ];
+
         function getFileCategory(path) {
-            const ext = path.split('.').pop().toLowerCase();
+            const base = String(path || '').split('/').pop();
+            const ext = base.split('.').pop().toLowerCase();
             if (['md', 'markdown'].includes(ext)) return 'markdown';
             if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico'].includes(ext)) return 'image';
             if (['mp4', 'webm', 'ogg', 'mov'].includes(ext)) return 'video';
             if (['mp3', 'wav', 'flac', 'm4a'].includes(ext)) return 'audio';
+            // 二进制：只读预览 + 下载，绝不进文本编辑器、绝不做文本回写
+            if (BINARY_EXTENSIONS.includes(ext)) return 'binary';
             return 'text';
+        }
+
+        function isBinaryCategory(category) {
+            return category === 'binary';
         }
 
         function detectCodeMirrorMode(path) {
@@ -1142,7 +1183,39 @@
 
         function isBinaryContent(text) {
             // 检查字符串是否包含 null 字节（二进制特征）
-            return text.indexOf('\0') !== -1;
+            return String(text == null ? '' : text).indexOf('\0') !== -1;
+        }
+
+        // 字节级二进制嗅探：NUL 或非常见控制字符 ⇒ 不是可安全回写的文本
+        function looksBinaryBytes(bytes) {
+            const n = Math.min(bytes.length, 8192);
+            for (let i = 0; i < n; i++) {
+                const b = bytes[i];
+                if (b === 0) return true;
+                // 允许 \t(9) \n(10) \v(11) \f(12) \r(13) 与可打印字符
+                if (b < 9 || (b > 13 && b < 32) || b === 127) return true;
+            }
+            return false;
+        }
+
+        // P0（D-1）：文本预览统一走字节级读取 + 严格 UTF-8 解码。
+        // 字节级二进制或非法 UTF-8 ⇒ 判定为 binary，**绝不**把解码后的乱码放进编辑器：
+        // 否则「不改内容点保存」就会用 U+FFFD 重新编码写回，文件静默损坏。
+        async function fetchPreviewText(url) {
+            const res = await fetch(url);
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            if (typeof TextDecoder === 'undefined') {
+                // 极老浏览器没有严格解码能力：退回 .text()（TextDecoder 是 ES2015+ 标准）
+                return { binary: false, text: await res.text() };
+            }
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            if (looksBinaryBytes(bytes)) return { binary: true, text: '' };
+            try {
+                return { binary: false, text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
+            } catch (e) {
+                // 非 UTF-8 编码的文本同样不可能被安全回写（回写必然改变字节）
+                return { binary: true, text: '' };
+            }
         }
 
         // --- 隐藏所有预览/编辑区域 ---
@@ -1159,6 +1232,31 @@
             document.getElementById('editorPaneHeader').style.display = '';
         }
 
+        // --- 保存守卫（P0 D-1 / D-2）---
+        // 任何「内容不可信」的时刻（加载中、加载失败、二进制只读预览）都必须禁用
+        // 「保存」，并让 saveFile() 自己再拒绝一次：空白编辑器写回等于把原文件清空。
+        let saveBlockReason = '';
+        // 打开 config 时的「原值 + 控件初始值」快照：用户没改动时原样回写，
+        // 避免把 "False" 归一化成 "false"、或把 JSON 重排格式（往返不改值）。
+        let configBaseline = null;
+
+        function setSaveButtonState(enabled) {
+            const btn = document.getElementById('btnSave');
+            if (!btn) return;
+            btn.disabled = !enabled;
+            btn.title = enabled ? '' : (saveBlockReason || '');
+        }
+
+        function blockSave(reason) {
+            saveBlockReason = reason || '文件内容未能安全加载';
+            setSaveButtonState(false);
+        }
+
+        function allowSave() {
+            saveBlockReason = '';
+            setSaveButtonState(true);
+        }
+
         // --- 打开文件（按类型分发）---
 
         async function openFile(path) {
@@ -1171,6 +1269,11 @@
             editingFile = path;
             // S5：刚打开（或刚新建）的文件没有「相对服务端版本」的未保存编辑
             dirtyFile = false;
+            // P0：打开即封锁「保存」，只有内容确认加载成功（showCodeEditor / config
+            // 成功分支 / 新建文件）才解锁 —— 否则「加载失败 → 空白编辑器」时点保存
+            // 就会清空原文件（D-1 的 PDF 静默损坏、D-2 的 config 清空都是这条路）。
+            configBaseline = null;
+            blockSave('文件内容尚未加载完成');
             document.getElementById('editFileName').textContent = path;
             document.getElementById('editModal').classList.add('active');
 
@@ -1184,7 +1287,16 @@
 
             // config/ 虚拟目录走独立配置编辑器（不使用 CodeMirror）
             if (path === 'config' || path.startsWith('config/')) {
-                openConfigFile(path);
+                // await：让「加载成功/失败 → 保存可用性」在 openFile 返回前落定
+                await openConfigFile(path);
+                return;
+            }
+
+            // P0（D-1）：二进制文件（PDF / Office / 压缩包…）禁止文本预览与文本保存，
+            // 只走只读预览；下载走三点菜单（/api/file/raw 或签名 URL，字节原样）。
+            if (isBinaryCategory(category)) {
+                blockSave('二进制文件（如 PDF / Office）不支持在线文本编辑');
+                showUnsupportedPreview();
                 return;
             }
 
@@ -1218,6 +1330,7 @@
                 // 那是**加载**而不是用户编辑，内容已在服务端，故加载完成后复位。
                 dirtyFile = false;
             } catch (e) {
+                blockSave('文件内容加载失败：' + ((e && e.message) || e));
                 alert('加载失败: ' + e.message);
             }
         }
@@ -1241,9 +1354,14 @@
 
         async function openMarkdownFile(url, path) {
             try {
-                const contentRes = await fetch(url);
-                if (!contentRes.ok) throw new Error('HTTP ' + contentRes.status);
-                var content = await contentRes.text();
+                // P0（D-1）：与文本预览同一字节级判定，非 UTF-8 / 二进制不进编辑器
+                const preview = await fetchPreviewText(url);
+                if (preview.binary) {
+                    blockSave('文件不是可安全编辑的 UTF-8 文本');
+                    showUnsupportedPreview();
+                    return;
+                }
+                var content = preview.text;
                 // 检查草稿，延迟弹窗询问（由 openFile 统一处理）
                 // （草稿恢复逻辑在 draftConfirm 流程中处理）
 
@@ -1253,6 +1371,7 @@
                 // 显示预览
                 showMarkdownPreview(content);
             } catch (e) {
+                blockSave('Markdown 加载失败：' + ((e && e.message) || e));
                 alert('加载 Markdown 失败: ' + e.message);
             }
         }
@@ -1276,21 +1395,27 @@
         }
 
         async function openTextFile(url, path) {
+            // P0（D-1）二次守卫：即使调用方漏判类别，二进制也绝不进文本编辑器。
+            if (isBinaryCategory(getFileCategory(path))) {
+                blockSave('该文件是二进制文件，不支持文本编辑');
+                showUnsupportedPreview();
+                return;
+            }
             try {
-                const contentRes = await fetch(url);
-                if (!contentRes.ok) throw new Error('HTTP ' + contentRes.status);
-                var content = await contentRes.text();
+                const preview = await fetchPreviewText(url);
 
                 // 草稿恢复逻辑统一在 openFile → draftConfirm 中处理
 
-                // 检查是否为二进制内容
-                if (isBinaryContent(content)) {
+                // 字节级判定为二进制，或解码后仍含 NUL 字节 ⇒ 只读预览
+                if (preview.binary || isBinaryContent(preview.text)) {
+                    blockSave('文件不是可安全编辑的 UTF-8 文本（二进制或非 UTF-8 编码）');
                     showUnsupportedPreview();
                     return;
                 }
 
-                showCodeEditor(content, path);
+                showCodeEditor(preview.text, path);
             } catch (e) {
+                blockSave('文件内容加载失败：' + ((e && e.message) || e));
                 alert('加载文件失败: ' + e.message);
             }
         }
@@ -1310,6 +1435,8 @@
             document.getElementById('modeToggleBtn').style.display = 'none';
             initEditor(content || '', detectCodeMirrorMode(path));
             currentMode = 'edit';
+            // 内容已确认是合法 UTF-8 文本并写入编辑器 ⇒ 允许保存
+            allowSave();
         }
 
         // --- 预览/编辑切换（Markdown）---
@@ -1327,6 +1454,8 @@
                 document.getElementById('modeToggleBtn').classList.remove('active');
                 if (editor) editor.refresh();
                 currentMode = 'edit';
+                // 回到编辑器模式时内容已加载 ⇒ 恢复保存能力
+                allowSave();
             } else {
                 // 切换到预览模式
                 const mdContent = editor ? editor.getValue() : '';
@@ -1346,10 +1475,17 @@
             document.getElementById('modalActions').style.display = 'flex';
             document.getElementById('btnSave').style.display = '';
 
+            // P0（D-2）：值加载成功前「保存」必须不可用（成功分支才 allowSave）。
+            // 预览 400 时弹窗是空白的，允许点保存就会把空白写回 ——
+            // config/deep_thinking 就是这样从 False 被清成 ""。
+            configBaseline = null;
+            blockSave('配置值尚未加载完成');
+            const metaEl = document.getElementById('configMeta');
+            if (metaEl) metaEl.textContent = '加载中…';
+
             try {
                 const data = await fetchVFSFile(path);
                 document.getElementById('configKeyDisplay').textContent = '📋 ' + path;
-                document.getElementById('configMeta').textContent = '大小: ' + data.size + ' bytes';
 
                 const rawVal = data.content || '';
                 const keyName = path.split('/').pop();
@@ -1390,19 +1526,57 @@
                     textareaEl.value = JSON.stringify(JSON.parse(rawVal), null, 2) || rawVal;
                     textareaEl.style.minHeight = '200px';
                     widgetEl.style.display = 'none';
+                    widgetEl.innerHTML = '';   // 清掉上一个 bool/number 控件，避免读到残留值
                 } else if (type === 'longtext') {
                     textareaEl.style.display = 'block';
                     textareaEl.value = rawVal;
                     textareaEl.style.minHeight = '300px';
                     widgetEl.style.display = 'none';
+                    widgetEl.innerHTML = '';
                 } else {
                     textareaEl.style.display = 'block';
                     textareaEl.value = rawVal;
                     textareaEl.style.minHeight = '80px';
                     widgetEl.style.display = 'none';
+                    widgetEl.innerHTML = '';
                 }
+
+                // 记录「原值 + 控件初始值」：用户未改动时原样回写（"False" 不会被
+                // 归一化成 "false"、JSON 不会被重排格式）—— 往返不改值。
+                configBaseline = {
+                    path: path,
+                    raw: rawVal,
+                    widget: readConfigWidgetValue(path)
+                };
+                if (metaEl) metaEl.textContent = '大小: ' + data.size + ' bytes';
+                // 值已确认加载成功 ⇒ 这时才允许保存
+                allowSave();
             } catch (e) {
+                resetConfigWidgets();
+                if (metaEl) metaEl.textContent = '⚠️ 加载失败: ' + ((e && e.message) || e) + '（已禁用保存）';
+                blockSave('配置值加载失败，空白内容不会写回');
                 alert('加载配置失败: ' + e.message);
+            }
+        }
+
+        // 读取 config 控件当前值（saveFile 回写与「是否改动过」判定共用同一口径）
+        function readConfigWidgetValue(path) {
+            const toggle = document.getElementById('configBoolToggle');
+            const numberInput = document.getElementById('configNumberInput');
+            if (toggle) return toggle.checked ? 'true' : 'false';
+            if (numberInput) return String(numberInput.value);
+            const textareaEl = document.getElementById('configValueEdit');
+            return textareaEl ? String(textareaEl.value) : '';
+        }
+
+        // 加载失败时清掉上一次打开残留的控件值，避免把 A 配置的值存到 B 上
+        function resetConfigWidgets() {
+            const widgetEl = document.getElementById('configTypeWidget');
+            if (widgetEl) widgetEl.innerHTML = '';
+            const textareaEl = document.getElementById('configValueEdit');
+            if (textareaEl) {
+                textareaEl.value = '';
+                textareaEl.style.display = 'block';
             }
         }
 
@@ -1474,6 +1648,9 @@
             editingFile = null;
             currentMode = 'edit';
             currentFileType = 'text';
+            // 关闭后复位保存守卫，避免下一次打开被上一次的失败态卡住
+            configBaseline = null;
+            allowSave();
         }
 
         // FIX-D：Esc 关闭各对话框（编辑/新建/草稿/未保存确认）
@@ -1517,17 +1694,28 @@
         async function saveFile() {
             if (!editingFile) return false;
 
+            // P0（D-1）：保存前按路径重新判定类别 —— 二进制文件（PDF / Office /
+            // 压缩包…）无论从哪条路径进的编辑器，都拒绝文本回写。
+            if (isBinaryCategory(getFileCategory(editingFile))) {
+                alert('该文件是二进制文件（如 PDF / Office / 压缩包），不支持在线文本编辑保存；'
+                    + '请下载后修改，再上传覆盖');
+                return false;
+            }
+
+            // P0（D-1/D-2）：内容未成功加载（空白编辑器 / 只读预览）时拒绝写回。
+            // 这是「预览 400 后一键把 config 清成空串」与「PDF 乱码回写」的共同闸门。
+            if (saveBlockReason) {
+                alert('已阻止保存：' + saveBlockReason);
+                return false;
+            }
+
             // config/ 虚拟目录走独立配置编辑器
             if (editingFile === 'config' || editingFile.startsWith('config/')) {
-                let content;
-                const toggle = document.getElementById('configBoolToggle');
-                const numberInput = document.getElementById('configNumberInput');
-                if (toggle) {
-                    content = toggle.checked ? 'true' : 'false';
-                } else if (numberInput) {
-                    content = String(numberInput.value);
-                } else {
-                    content = document.getElementById('configValueEdit').value;
+                let content = readConfigWidgetValue(editingFile);
+                if (configBaseline && configBaseline.path === editingFile
+                    && content === configBaseline.widget) {
+                    // 控件值没变 ⇒ 原样回写打开时的字符串（往返不改值）
+                    content = configBaseline.raw;
                 }
                 try {
                     await saveVFSFile(editingFile, content);
@@ -1624,6 +1812,9 @@
             initEditor('', cmode);
             currentMode = 'edit';
             currentFileType = 'text';
+            // 新建文件：空内容就是用户要写的初始内容（不是「加载失败」）⇒ 允许保存
+            configBaseline = null;
+            allowSave();
         }
 
         // --- 上传文件 ---
