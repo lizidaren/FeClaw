@@ -80,6 +80,26 @@ CHARS_PER_TOKEN = 2
 MAX_CHARS = MAX_TOKENS * CHARS_PER_TOKEN
 
 
+def embedding_configured_reason() -> Optional[str]:
+    """检查 embedding provider 是否具备可用凭据（不发网络请求）。
+
+    返回 ``None`` 表示已配置；否则返回人类可读原因。用于在写入回执 /
+    索引入口**提前**区分「语义检索未配置」与「检索无匹配」，避免浪费一次
+    LLM 分块后才发现 embed 不可用。
+    """
+    try:
+        emb_info = _reg_resolve(settings.MAIN_EMBEDDING_MODEL)
+        api_key_attr = emb_info.get("api_key_attr", "") or ""
+        api_key = getattr(settings, api_key_attr, "") or os.getenv(api_key_attr, "")
+        if not api_key:
+            return f"{api_key_attr or 'embedding API key'} not configured"
+        if emb_info.get("provider") not in ("qwen", "zhipuai"):
+            return f"Unsupported embedding provider: {emb_info.get('provider')}"
+        return None
+    except Exception as exc:  # noqa: BLE001 - 未配置必须表达，不能抛给写入方
+        return f"embedding provider resolve failed: {exc}"
+
+
 TEXTBOOK_SUBJECT_INDEXES = [
     "idx-public-chemistry-textbook",
     "idx-public-math-rja-textbook",
@@ -612,7 +632,7 @@ class NumpyVecStorage(VectorStorage):
         idx_dir = self._index_dir(index)
         if not os.path.exists(idx_dir):
             os.makedirs(idx_dir, exist_ok=True)
-            with open(self._entries_path(index), 'w') as f:
+            with open(self._entries_path(index), 'w', encoding="utf-8") as f:
                 json.dump([], f)
             open(self._lock_path(index), 'w').close()
 
@@ -662,9 +682,11 @@ class NumpyVecStorage(VectorStorage):
             tmp_npy = npy_path.replace('.npy', '.tmp.npy')
             tmp_json = entries_path + ".tmp"
             np.save(tmp_npy, all_vecs)
-            with open(tmp_npy, "rb") as f:
+            # Windows：只读 fd 上 fsync 会抛 OSError(EBADF)，本地 numpy 索引
+            # 会 100% 失败（Linux 上 O_RDONLY fsync 可用）。用 rb+ 保持持久化语义。
+            with open(tmp_npy, "rb+") as f:
                 os.fsync(f.fileno())
-            with open(tmp_json, 'w') as f:
+            with open(tmp_json, 'w', encoding="utf-8") as f:
                 json.dump(entries, f, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
@@ -693,7 +715,7 @@ class NumpyVecStorage(VectorStorage):
             dots = np.dot(embeddings, query_np)
             similarities = dots / (norms * query_norm + 1e-8)
 
-            with open(entries_path, 'r') as f:
+            with open(entries_path, 'r', encoding="utf-8") as f:
                 entries = json.load(f)
 
             min_count = min(len(embeddings), len(entries))
@@ -736,7 +758,7 @@ class NumpyVecStorage(VectorStorage):
             return
 
         with self._write_lock(index):
-            with open(entries_path, 'r') as f:
+            with open(entries_path, 'r', encoding="utf-8") as f:
                 entries = json.load(f)
 
             key_set = set(keys)
@@ -748,7 +770,7 @@ class NumpyVecStorage(VectorStorage):
 
             if changed:
                 tmp = entries_path + ".tmp"
-                with open(tmp, 'w') as f:
+                with open(tmp, 'w', encoding="utf-8") as f:
                     json.dump(entries, f, ensure_ascii=False)
                 os.rename(tmp, entries_path)
                 self._cleanup_tmp(index)
@@ -762,7 +784,7 @@ class NumpyVecStorage(VectorStorage):
             return []
 
         with self._read_lock(index):
-            with open(entries_path, 'r') as f:
+            with open(entries_path, 'r', encoding="utf-8") as f:
                 entries = json.load(f)
 
         return [
@@ -791,11 +813,15 @@ def _get_local_storage() -> VectorStorage:
 class VectorSearchService:
     """向量搜索服务（对外 API 层）。"""
 
-    __slots__ = ('agent_hash', 'storage')
+    __slots__ = ('agent_hash', 'storage', 'last_embed_error', 'last_search_error')
 
     def __init__(self, agent_hash: str = None):
         self.agent_hash = agent_hash
         self.storage = self._create_storage()
+        # P0：embedding / 检索失败必须可被调用方看见（不能把「不可用」伪装成
+        # 「没有匹配结果」）。最近一次失败原因，成功后清空。
+        self.last_embed_error = None
+        self.last_search_error = None
 
     def _create_storage(self) -> VectorStorage:
         """根据配置创建存储后端。"""
@@ -831,6 +857,7 @@ class VectorSearchService:
         api_key = getattr(settings, api_key_attr, "") or os.getenv(api_key_attr, "")
         if not api_key:
             logger.error(f"{api_key_attr} not configured")
+            self.last_embed_error = f"{api_key_attr} not configured"
             return None
 
         # provider → endpoint
@@ -841,6 +868,7 @@ class VectorSearchService:
             api_url = f"{base}/embeddings"
         else:
             logger.error(f"Unsupported embedding provider: {emb_provider}")
+            self.last_embed_error = f"Unsupported embedding provider: {emb_provider}"
             return None
 
         for attempt in range(MAX_RETRIES):
@@ -865,6 +893,7 @@ class VectorSearchService:
                             await asyncio.sleep(RETRY_DELAY)
                             continue
                         logger.error("Embedding API 429, exhausted retries")
+                        self.last_embed_error = "Embedding API 429, exhausted retries"
                         return None
 
                     resp.raise_for_status()
@@ -873,7 +902,9 @@ class VectorSearchService:
                     embeddings = [item.get("embedding", []) for item in data.get("data", [])]
                     if not embeddings:
                         logger.error("Empty embedding response data")
+                        self.last_embed_error = "Empty embedding response data"
                         return None
+                    self.last_embed_error = None
                     return embeddings
 
             except Exception as e:
@@ -882,6 +913,7 @@ class VectorSearchService:
                     await asyncio.sleep(RETRY_DELAY)
                 else:
                     logger.error("Embedding API exhausted retries")
+                    self.last_embed_error = f"Embedding API call failed: {e}"
                     return None
 
         return None
@@ -910,6 +942,24 @@ class VectorSearchService:
 
         return all_embeddings
 
+    # ----- Failure visibility -----
+
+    def embedding_unavailable_status(self) -> Optional[dict]:
+        """embedding/检索不可用时的结构化状态；可用时返回 None。
+
+        供 HTTP 端点与工具层把「不可用」和「没有匹配结果」区分开：
+        ``status`` ∈ ``unconfigured``（缺 key）/ ``error``（调用失败）。
+        """
+        reason = self.last_search_error or self.last_embed_error
+        if not reason:
+            return None
+        status = "unconfigured" if "not configured" in str(reason).lower() else "error"
+        return {
+            "status": status,
+            "message": f"语义检索不可用：{reason}",
+            "reason": str(reason),
+        }
+
     # ----- Search -----
 
     async def search(self, query: str, index: str = None, top_k: int = 5) -> List[dict]:
@@ -925,8 +975,15 @@ class VectorSearchService:
         """
         vec = await self.embed(query)
         if not vec:
-            logger.warning("embed() returned empty vector for query=%r", query[:60])
+            self.last_search_error = (
+                self.last_embed_error or "embedding 返回空向量"
+            )
+            logger.warning(
+                "search() skipped (%s): query=%r",
+                self.last_search_error, query[:60],
+            )
             return []
+        self.last_search_error = None
 
         # 确定搜索 index 列表
         if index:
@@ -1151,7 +1208,11 @@ class VectorSearchService:
         """Search all 9 high-quality per-subject textbook indexes + trends + agent KB. Parallel, merge, dedup, return."""
         vec = await self.embed(query)
         if not vec:
+            self.last_search_error = (
+                self.last_embed_error or "embedding 返回空向量"
+            )
             return []
+        self.last_search_error = None
         tasks = [self._query_index(vec, idx, top_k) for idx in TEXTBOOK_SUBJECT_INDEXES]
         if agent_hash:
             tasks.append(self._query_index(vec, f"idx-{agent_hash}-kb", 10))
@@ -1257,7 +1318,11 @@ class VectorSearchService:
 
         vec = await vec_task
         if not vec:
+            self.last_search_error = (
+                self.last_embed_error or "embedding 返回空向量"
+            )
             return []
+        self.last_search_error = None
 
         routes, should_all = await route_task
         # Qwen routing: determine which subjects to search and allocate budget

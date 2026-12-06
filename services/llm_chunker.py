@@ -11,16 +11,44 @@ LlmChunker — LLM 驱动的语义分块器
 """
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
 import re
+import threading
 from datetime import datetime
 from typing import List, Optional
 
 from services.vfs_markdown_chunker import Chunk
 
 logger = logging.getLogger(__name__)
+
+
+def _run_coroutine_in_thread(coro):
+    """在独立线程里用**新建事件循环**运行协程，并回传结果/异常。
+
+    仅用于「当前线程已经有 running loop、但调用方是同步函数」的场景。
+    contextvars 显式复制：服务层依赖 Runtime ContextVar 解析存储/向量目录，
+    裸 ``threading.Thread`` 会丢上下文。
+    """
+    ctx = contextvars.copy_context()
+    box = {}
+
+    def _target():
+        try:
+            box["result"] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001 - 原样回传给调用线程
+            box["error"] = exc
+
+    thread = threading.Thread(target=ctx.run, args=(_target,), daemon=True)
+    thread.start()
+    thread.join()
+
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
 
 SYSTEM_PROMPT = """你是一个文本分块助手。请分析以下文本，在主题切换处分割成语义连贯的内容块。
 
@@ -63,8 +91,28 @@ class LlmChunker:
         self._model = model
 
     def chunk(self, content: str, file_path: str = "", agent_hash: str = "") -> List[Chunk]:
-        """同步入口：asyncio.run 包装"""
-        return asyncio.run(self._async_chunk(content, file_path, agent_hash))
+        """同步入口。
+
+        P0-1：调用方可能**已经在一个事件循环里**（生产路径是
+        ``thread → asyncio.run(VfsIndexer.run()) → chunk()``），此时这里再
+        ``asyncio.run()`` 会抛 ``RuntimeError: asyncio.run() cannot be called
+        from a running event loop``。有 loop 时把协程放到独立线程里跑（并在
+        新线程里复制当前 contextvars，保留 Runtime），无 loop 时保持原行为。
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self._async_chunk(content, file_path, agent_hash))
+
+        return _run_coroutine_in_thread(
+            self._async_chunk(content, file_path, agent_hash)
+        )
+
+    async def achunk(
+        self, content: str, file_path: str = "", agent_hash: str = ""
+    ) -> List[Chunk]:
+        """异步入口：已在事件循环内时直接用，避免任何嵌套 ``asyncio.run``。"""
+        return await self._async_chunk(content, file_path, agent_hash)
 
     async def _async_chunk(
         self, content: str, file_path: str, agent_hash: str

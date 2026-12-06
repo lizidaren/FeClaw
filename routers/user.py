@@ -1444,6 +1444,11 @@ async def search_all(
                         "timestamp": 0,
                         "source": "vfs",
                     })
+            # 语义检索不可用 ≠ 没有匹配结果：必须让调用方看到明确状态
+            # （P0：旧实现返回 status:"ok" + items:[]，前端误以为「0 条结果」）。
+            unavailable = svc.embedding_unavailable_status()
+            if not items and unavailable:
+                return {**unavailable, "items": []}
             return {"status": "ok", "items": items[:limit]}
         except asyncio.TimeoutError:
             return {"status": "timeout", "items": []}
@@ -1483,6 +1488,9 @@ async def search_all(
                     "timestamp": 0,
                     "source": "textbook",
                 })
+            unavailable = svc.embedding_unavailable_status()
+            if not items and unavailable:
+                return {**unavailable, "items": []}
             return {"status": "ok", "items": items}
         except asyncio.TimeoutError:
             return {"status": "timeout", "items": []}

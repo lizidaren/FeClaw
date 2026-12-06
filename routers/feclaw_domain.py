@@ -654,6 +654,28 @@ def _is_public_path(path: str) -> bool:
     return path == "public" or path.startswith("public/")
 
 
+def _schedule_vfs_index(agent_hash: str, path: str) -> Optional[dict]:
+    """写入可索引文本后触发后台向量索引（P0-2）。
+
+    上传/写入接口原先直接 ``upload_file()`` / ``put_object()``，从不经过
+    VfsIndexer，导致「文件能读回、但永远搜不到」。这里复用 VFS 侧同一套
+    可索引判定，后台线程执行；失败不阻断写入，但结果进入索引状态表，
+    可用 ``services.vfs_indexer.get_index_status`` / ``wait_for_index`` 查询。
+    """
+    from services.vfs_indexer import is_indexable_path, schedule_index
+
+    if not is_indexable_path(path):
+        return None
+    try:
+        return schedule_index(agent_hash, path)
+    except Exception as exc:  # noqa: BLE001 - 索引失败不能把写入变成 500
+        logger.error(
+            "[File] 触发向量索引失败 agent=%s path=%s: %s",
+            agent_hash, path, exc, exc_info=True,
+        )
+        return {"scheduled": False, "status": "error", "error": str(exc)}
+
+
 def _assert_writable_vfs_path(agent_hash: str, path: str) -> str:
     """FIX-B/N20：写型路径守卫 —— 所有能产生**写入**（PUT/DELETE/upload/签名 URL）的入口共用。
 
@@ -1003,7 +1025,11 @@ async def update_file(
     content_bytes = body.content.encode('utf-8')
     s().put_object(full_path, content_bytes)
 
-    return {"status": "success", "path": path, "size": len(content_bytes)}
+    result = {"status": "success", "path": path, "size": len(content_bytes)}
+    index_info = _schedule_vfs_index(agent_hash, path)
+    if index_info:
+        result["index"] = index_info
+    return result
 
 
 @router.delete("/api/file")
@@ -1948,4 +1974,8 @@ async def upload_file_vfs(
     content = b"".join(chunks)
     full_path = _vfs_path(agent_hash, path)
     s().upload_file(content, full_path)
-    return {"status": "success", "path": path, "size": len(content)}
+    result = {"status": "success", "path": path, "size": len(content)}
+    index_info = _schedule_vfs_index(agent_hash, path)
+    if index_info:
+        result["index"] = index_info
+    return result

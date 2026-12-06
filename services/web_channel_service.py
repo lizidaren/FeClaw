@@ -13,6 +13,7 @@ import json
 import base64
 import time
 import logging
+import os
 import threading
 import uuid
 from contextlib import asynccontextmanager
@@ -209,14 +210,17 @@ class SessionNotFoundError(LookupError):
     """会话不存在，或会话的 Agent / channel 与当前请求不匹配。"""
 
 
-def _create_image_storage():
-    """图片落盘用的 storage 后端（P0-2）。
+def _create_attachment_storage():
+    """附件（图片 / 文档）读写的 storage 后端。
 
     按 ``settings.STORAGE_MODE`` 走既有 ``create_file_storage()`` 工厂：``auto``
     在 COS 未配置时回退 LocalStorage。若配置模式本身不可用（如强制 cos 但缺
-    bucket / 密钥），同样回退 LocalStorage —— 图片是用户本轮的核心输入，宁可落
-    本地也不能静默变成「上传失败」。两个后端都不可用时抛出，由调用方转成
-    ``image_upload_failed`` 的失败终止，绝不报 succeeded。
+    bucket / 密钥），同样回退 LocalStorage —— 附件是用户本轮的核心输入，宁可
+    落本地也不能静默变成「上传失败」。两个后端都不可用时抛出，由调用方转成
+    明确失败，绝不报 succeeded。
+
+    P0-4：文档自动解析原先硬用 COS-only 的 ``StorageService()``，本地部署下
+    ``.md/.pdf`` 附件必然读不到内容、被误送进 OCR 分支；改为与图片同源的工厂。
     """
     from services.file_storage import create_file_storage
 
@@ -229,6 +233,11 @@ def _create_image_storage():
             mode, exc,
         )
     return create_file_storage(mode="local")
+
+
+def _create_image_storage():
+    """图片落盘用的 storage 后端（历史名，等价于附件工厂）。"""
+    return _create_attachment_storage()
 
 
 async def _download_and_save_image_to_vfs(image_url: str, user_id: int, agent_hash: str = None) -> Tuple[Optional[str], Optional[bytes]]:
@@ -660,16 +669,22 @@ class WebChannelService:
                 
                 # 自动提取文档内容
                 parsed_content = None
-                _ext = (file_path or "").lower()
+                # 注意：这里必须是**后缀**（".md"），不是整条路径 —— 旧实现把
+                # 整个 file_path 当 suffix 传给 tempfile.mktemp()，会拼出
+                # <tmp>/workspace/uploads/note.md 这种不存在的目录（P0-4 实测）。
+                _ext = os.path.splitext(file_path or "")[1].lower()
                 _doc_exts = {".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".md", ".json", ".csv", ".yaml", ".xml"}
+                abs_key = None
+                _storage = None
                 if any(_ext.endswith(e) for e in _doc_exts):
                     try:
                         import tempfile
                         from services.tools.universal_parser import _extract_text
                         agent_hash = self.agent_hash
                         abs_key = f"feclaw/agents/{agent_hash}/{file_path.lstrip('/')}"
-                        from services.storage_service import StorageService
-                        _storage = StorageService()
+                        # P0-4：按 STORAGE_MODE 选后端（本地部署直接读本地文本），
+                        # 不再硬用 COS-only 的 StorageService()。
+                        _storage = _create_attachment_storage()
                         _data = _storage.get_file_content(abs_key)
                         if _data:
                             _tmp = tempfile.mktemp(suffix=_ext)
@@ -718,10 +733,11 @@ class WebChannelService:
                     yield f"event: pipeline\ndata: {_pipe_data_1}\n\n"
                     
                     try:
-                        from services.storage_service import StorageService as _SS
                         from services.tools.universal_parser import _vlm_chat
                         import fitz as _fitz
-                        _data = _SS().get_file_content(abs_key)
+                        if _storage is None:
+                            _storage = _create_attachment_storage()
+                        _data = _storage.get_file_content(abs_key) if abs_key else None
                         if _data:
                             import tempfile as _tf
                             _tmp = _tf.mktemp(suffix=_ext)
