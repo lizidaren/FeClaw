@@ -316,15 +316,16 @@
         </style>
 </head>
 <body>
-    <div class="header">
+    <header class="header">
         <div>
             <h1>📁 FeClaw 文件管理</h1>
             <span class="agent" id="agentHash">加载中...</span>
         </div>
         <button onclick="logout()">🚪 退出</button>
-    </div>
+    </header>
     <a href="{{ home_url }}" class="back-link">← 返回主页</a>
-    <div class="breadcrumb" id="breadcrumb"></div>
+    <nav class="breadcrumb" id="breadcrumb" aria-label="路径导航"></nav>
+    <main class="files-main">
     <div class="toolbar">
         <button class="primary" onclick="newFile()" id="btnNewFile">📝 新建文件</button>
         <button class="primary" onclick="newFolder()" id="btnNewDir" style="margin-left:6px">📁 新建目录</button>
@@ -335,9 +336,10 @@
         <input type="file" id="fileUploadInput" style="display: none;" onchange="handleFileUpload(event)" aria-label="上传文件">
     </div>
     <div class="upload-progress" id="uploadProgress" style="display: none;"></div>
-    <div class="file-list" id="fileList">
+    <div class="file-list" id="fileList" aria-live="polite">
         <div class="empty-state"><div class="icon">⏳</div><p>加载中...</p></div>
     </div>
+    </main>
 
     <!-- 三点菜单浮层 -->
     <div class="dot-menu-panel" id="dotMenuPanel">
@@ -752,9 +754,14 @@
                 const htmlPath = escapeHtml(f.path);
                 const htmlName = escapeHtml(f.name);
                 if (f.type === 'dir') {
+                    // FIX-A11Y：目录项原为可点不可聚焦的 DIV（实测 H3：3 个 file-item DIV
+                    // 无 role/tabindex）。改 role=button + tabindex=0 + Enter/Space。
                     return `
-                <div class="file-item" data-path="${escapeAttr(f.path)}" onclick="navigate(this.dataset.path)" style="cursor:pointer">
-                    <span class="icon">📁</span>
+                <div class="file-item" data-path="${escapeAttr(f.path)}" role="button" tabindex="0"
+                     onclick="navigate(this.dataset.path)"
+                     onkeydown="handleFileItemKeydown(event, this.dataset.path, 'dir')"
+                     style="cursor:pointer">
+                    <span class="icon" aria-hidden="true">📁</span>
                     <span class="name">${htmlName}</span>
                     <span class="size">${escapeHtml(f.size_text || '-')}</span>
                 </div>`;
@@ -762,14 +769,26 @@
                 // 文件：名称可点击 + 三点按钮
                 return `
                 <div class="file-item">
-                    <span class="icon">📄</span>
-                    <div class="file-item-wrap" data-path="${escapeAttr(f.path)}" onclick="openFile(this.dataset.path)">
+                    <span class="icon" aria-hidden="true">📄</span>
+                    <div class="file-item-wrap" data-path="${escapeAttr(f.path)}" role="button" tabindex="0"
+                         onclick="openFile(this.dataset.path)"
+                         onkeydown="handleFileItemKeydown(event, this.dataset.path, 'file')">
                         <span class="name">${htmlName}</span>
                     </div>
                     <span class="size">${escapeHtml(f.size_text || '-')}</span>
-                    <button class="three-dot-btn" data-path="${escapeAttr(f.path)}" onclick="event.stopPropagation();toggleDotMenu(event, this.dataset.path)" title="更多操作">⋯</button>
+                    <button class="three-dot-btn" data-path="${escapeAttr(f.path)}" onclick="event.stopPropagation();toggleDotMenu(event, this.dataset.path)" title="更多操作" aria-label="更多操作：${htmlName}">⋯</button>
                 </div>`;
             }).join('');
+        }
+
+        // FIX-A11Y：文件/目录项的键盘激活（与鼠标点击等价，Space 需阻止滚动）
+        function handleFileItemKeydown(event, path, action) {
+            if (event.target !== event.currentTarget) return;
+            if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                event.preventDefault();
+                if (action === 'dir') navigate(path);
+                else openFile(path);
+            }
         }
 
         function isReadonlyPath() {
@@ -1670,6 +1689,85 @@
             }
         });
 
+        // ===== FIX-A11Y：弹窗焦点圈定（复用聊天页搜索弹窗的 Tab 循环模型） =====
+        // 之前这些 role="dialog" aria-modal="true" 只有视觉遮罩：Tab 两次就跑到
+        // 背景的 BODY / 退出 / 返回链接上（实测 H1 / 移动端 D10）。下面把 Tab /
+        // Shift+Tab 限制在当前最上层弹窗内，离开弹窗时拉回第一个可聚焦元素。
+        // A11Y-DIALOG-TRAP-BEGIN
+        function _a11yFocusables(root) {
+            if (!root || !root.querySelectorAll) return [];
+            var nodes = root.querySelectorAll(
+                'a[href], button:not([disabled]), input:not([disabled]), ' +
+                'select:not([disabled]), textarea:not([disabled]), ' +
+                '[tabindex]:not([tabindex="-1"])'
+            );
+            return Array.prototype.slice.call(nodes).filter(function (el) {
+                if (el.getClientRects && el.getClientRects().length > 0) return true;
+                return el.offsetParent !== null;
+            });
+        }
+
+        function _a11yTrapTab(event, dialog, active) {
+            var focusables = _a11yFocusables(dialog);
+            if (!focusables.length) { event.preventDefault(); return; }
+            var first = focusables[0];
+            var last = focusables[focusables.length - 1];
+            var inside = !!(dialog.contains && active && dialog.contains(active));
+            if (event.shiftKey) {
+                if (!inside || active === first) { event.preventDefault(); last.focus(); }
+            } else if (!inside || active === last) {
+                event.preventDefault(); first.focus();
+            }
+        }
+        // A11Y-DIALOG-TRAP-END
+
+        function _a11yTopActiveDialog() {
+            var overlays = document.querySelectorAll('.unsaved-overlay.active');
+            if (overlays.length) return overlays[overlays.length - 1];
+            var editModal = document.getElementById('editModal');
+            if (editModal && editModal.classList.contains('active')) return editModal;
+            return null;
+        }
+
+        // capture 阶段拦截 Tab：即使焦点已在背景元素上也能拉回弹窗
+        document.addEventListener('keydown', function(e) {
+            if (e.key !== 'Tab') return;
+            var dialog = _a11yTopActiveDialog();
+            if (!dialog) return;
+            _a11yTrapTab(e, dialog, document.activeElement);
+        }, true);
+
+        // 弹窗打开时记住来源焦点并移入弹窗，关闭时恢复（MutationObserver 覆盖
+        // 所有 open/close 调用点，避免逐个改 newFile/closeModal/...）。
+        // 注意：本 <script> 在弹窗 DOM 之前，必须等 DOMContentLoaded 再安装。
+        document.addEventListener('DOMContentLoaded', installDialogFocusRestore);
+        function installDialogFocusRestore() {
+            var ids = ['editModal', 'newFileOverlay', 'draftOverlay', 'unsavedOverlay'];
+            var lastFocus = {};
+            ids.forEach(function (id) {
+                var el = document.getElementById(id);
+                if (!el) return;
+                new MutationObserver(function () {
+                    var open = el.classList.contains('active');
+                    if (open) {
+                        if (!lastFocus[id]) lastFocus[id] = document.activeElement;
+                        if (!el.contains(document.activeElement)) {
+                            var f = _a11yFocusables(el);
+                            if (f.length) f[0].focus();
+                        }
+                        return;
+                    }
+                    if (!lastFocus[id]) return;
+                    var prev = lastFocus[id];
+                    lastFocus[id] = null;
+                    // 另一层弹窗接管焦点时不抢（如「新建」确认后直接开编辑器）
+                    if (prev && prev.focus && document.contains(prev) && !_a11yTopActiveDialog()) {
+                        prev.focus();
+                    }
+                }).observe(el, { attributes: true, attributeFilter: ['class'] });
+            });
+        }
+
         // --- 保存文件 ---
 
         /**
@@ -1886,7 +1984,7 @@
         <div class="unsaved-dialog" style="text-align:left;max-width:380px;">
             <h3 style="margin:0 0 12px;color:#1a1a2e;font-size:16px;font-weight:600;" id="newFileDialogTitle">新建文件</h3>
             <p style="margin:0 0 4px;color:#5f5f6b;font-size:13px;">文件名</p>
-            <input type="text" id="newFileNameInput" placeholder="example.md" aria-label="文件名" style="width:100%;padding:10px 14px;border:1px solid #ddd;border-radius:8px;font-size:14px;outline:none;box-sizing:border-box;margin-bottom:16px;" autofocus>
+            <input type="text" id="newFileNameInput" placeholder="example.md" aria-label="文件名" style="width:100%;padding:10px 14px;border:1px solid #ddd;border-radius:8px;font-size:16px;outline:none;box-sizing:border-box;margin-bottom:16px;" autofocus>
             <div style="display:flex;gap:12px;justify-content:flex-end;">
                 <button class="btn-discard" onclick="document.getElementById('newFileOverlay').classList.remove('active')">取消</button>
                 <button class="btn-save-close" id="btnNewFileConfirm" onclick="newFileConfirm()">创建</button>

@@ -266,8 +266,8 @@
                     <div class="grid grid-auto-fit gap-md" id="agent-cards">
                         <p class="text-muted" style="grid-column:1/-1;text-align:center;padding:2rem;">正在加载 Agent...</p>
 
-                        <!-- 创建新 Agent 卡片 -->
-                        <div class="glass-card glass-card-transparent hover-lift flex items-center justify-center min-h-150" style="min-height: 150px; cursor: pointer;" onclick="openCreateModal();">
+                        <!-- 创建新 Agent 卡片（FIX-A11Y：可点必须可聚焦，Enter/Space 等价点击） -->
+                        <div class="glass-card glass-card-transparent hover-lift flex items-center justify-center min-h-150" style="min-height: 150px; cursor: pointer;" role="button" tabindex="0" aria-label="创建新 Agent" onclick="openCreateModal();" onkeydown="if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') { event.preventDefault(); openCreateModal(); }">
                             <div class="flex flex-col items-center text-center">
                                 <div class="glass-badge mb-md" style="width: 48px; height: 48px; display: flex; align-items: center; justify-content: center;">
                                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">

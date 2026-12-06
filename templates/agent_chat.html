@@ -67,14 +67,14 @@
             align-items: center;
         }
 
-        .sidebar-header h2 {
+        .sidebar-header .sidebar-title {
             font-size: 18px;
             font-weight: 600;
         }
 
         .new-chat-btn {
-            width: 36px;
-            height: 36px;
+            width: 44px;
+            height: 44px;
             border-radius: 10px;
             background: var(--gradient);
             border: none;
@@ -170,10 +170,25 @@
             font-size: 14px;
             flex-shrink: 0;
             padding: 4px;
+            min-width: 44px;
+            min-height: 44px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
         }
 
+        /* FIX-A11Y：仅 hover 才显示的删除按钮，键盘聚焦时必须同样可见，
+           否则焦点环落在一个 opacity:0 的透明元素上（实测 C5）。 */
         .session-item:hover .delete-btn {
             opacity: 1;
+        }
+
+        /* focus 必须**立即**可见：基础规则带 opacity 过渡，仅改 opacity 会让
+           聚焦后的第一帧（含 getComputedStyle）仍是 0，故这里关掉过渡。 */
+        .session-item .delete-btn:focus,
+        .session-item .delete-btn:focus-visible {
+            opacity: 1;
+            transition: none;
         }
 
         .session-item .delete-btn:hover {
@@ -214,6 +229,13 @@
 
         .back-link:hover {
             color: var(--primary);
+        }
+
+        /* FIX-A11Y：应用内导航（返回控制台 / 文件），此前唯一链接是营销页 "/" */
+        .chat-nav {
+            display: flex;
+            align-items: center;
+            gap: 16px;
         }
 
         /* WebSocket 连接状态指示器 */
@@ -348,7 +370,8 @@
             border-radius: 16px;
             padding: 14px 18px;
             color: var(--text-light);
-            font-size: 15px;
+            /* FIX-A11Y：≥16px 避免 iOS 聚焦输入框时自动放大页面（实测 D7） */
+            font-size: 16px;
             font-family: inherit;
             resize: none;
             min-height: 50px;
@@ -459,8 +482,8 @@
 
         /* 图片按钮 */
         .image-btn {
-            width: 40px;
-            height: 40px;
+            width: 44px;
+            height: 44px;
             border-radius: 12px;
             background: var(--bg-message);
             border: 1px solid var(--border);
@@ -552,6 +575,27 @@
             font-size: 14px;
         }
 
+        /* 手机端菜单按钮（基础规则必须在媒体查询之前：同优先级下后写者生效，
+           之前放在 @media 之后导致 390px 下 display:none 覆盖了 flex —— 实测 D1） */
+        .mobile-menu-btn {
+            display: none;
+            width: 44px;
+            height: 44px;
+            border-radius: 10px;
+            background: var(--bg-message);
+            border: 1px solid var(--border);
+            color: var(--text-light);
+            font-size: 20px;
+            cursor: pointer;
+            align-items: center;
+            justify-content: center;
+            transition: background 0.2s;
+        }
+
+        .mobile-menu-btn:hover {
+            background: var(--primary);
+        }
+
         /* 响应式 */
         @media (max-width: 768px) {
             .sidebar {
@@ -591,26 +635,11 @@
             .message {
                 max-width: 90%;
             }
-        }
 
-        /* 手机端菜单按钮 */
-        .mobile-menu-btn {
-            display: none;
-            width: 40px;
-            height: 40px;
-            border-radius: 10px;
-            background: var(--bg-message);
-            border: 1px solid var(--border);
-            color: var(--text-light);
-            font-size: 20px;
-            cursor: pointer;
-            align-items: center;
-            justify-content: center;
-            transition: background 0.2s;
-        }
-
-        .mobile-menu-btn:hover {
-            background: var(--primary);
+            /* 移动端没有 hover，状态提示只占布局宽度；隐藏后视觉不变 */
+            .ws-status-tooltip {
+                display: none;
+            }
         }
 
         /* U-14：≤768px 才显示「历史会话」入口。
@@ -917,24 +946,25 @@
     </style>
 </head>
 <body>
-    <!-- 手机端侧边栏遮罩 -->
-    <div class="sidebar-overlay" id="sidebarOverlay" onclick="toggleSidebar()"></div>
+    <!-- 手机端侧边栏遮罩（纯视觉/点击关闭；键盘用 Esc，故不进 Tab 顺序与无障碍树） -->
+    <div class="sidebar-overlay" id="sidebarOverlay" aria-hidden="true"></div>
     
-    <!-- 侧边栏 -->
-    <div class="sidebar" id="sidebar">
+    <!-- 侧边栏：<nav> 提供 navigation landmark，标题降级为非标题文本，
+         避免 H2 出现在页面唯一 H1 之前（实测 C8） -->
+    <nav class="sidebar" id="sidebar" aria-label="会话历史">
         <div class="sidebar-header">
-            <h2>对话历史</h2>
+            <div class="sidebar-title">对话历史</div>
             <button class="new-chat-btn" onclick="newChat()" title="新建对话" aria-label="新建对话">+</button>
         </div>
         <div class="session-list" id="sessionList">
             <!-- 动态加载 -->
         </div>
-    </div>
+    </nav>
 
     <!-- 主聊天区域 -->
-    <div class="chat-main">
-        <div class="chat-header">
-            <button class="mobile-menu-btn" onclick="toggleSidebar()" title="历史会话" aria-label="打开历史会话">☰</button>
+    <main class="chat-main">
+        <header class="chat-header">
+            <button class="mobile-menu-btn" onclick="toggleSidebar()" title="历史会话" aria-label="打开历史会话" aria-expanded="false" aria-controls="sidebar">☰</button>
             <div style="display: flex; align-items: center;">
                 <h1 id="chatTitle">新对话</h1>
                 <span class="ws-status" id="wsStatus">
@@ -942,8 +972,11 @@
                     <span class="ws-status-tooltip" id="wsStatusTooltip">WebSocket 已断开</span>
                 </span>
             </div>
-            <a href="/" class="back-link">返回主页</a>
-        </div>
+            <nav class="chat-nav" aria-label="应用导航">
+                <a href="/agent/{{ agent_hash }}/files" class="back-link">📁 文件</a>
+                <a href="/agent/{{ agent_hash }}" class="back-link">← 控制台</a>
+            </nav>
+        </header>
 
         <div class="messages-container" id="messagesContainer" role="log" aria-live="polite" aria-atomic="false">
             <div class="empty-state">
@@ -980,7 +1013,7 @@
             <!-- 隐藏的图片输入 -->
             <input type="file" id="imageInput" aria-label="选择图片" style="display: none;" onchange="handleImageSelect(event)">
         </div>
-    </div>
+    </main>
 
     <script>
         // ======== 配置 ========
@@ -1196,6 +1229,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // 初始化
         document.addEventListener('DOMContentLoaded', async () => {
+            // FIX-A11Y：首屏即同步侧栏 inert/aria-hidden，避免 Tab 进入屏幕外按钮
+            _syncSidebarA11y();
             // 唯一的登录判据：服务端 cookie 会话（401 统一由 Auth.checkAuthBeforeRender
             // / Auth.fetch 处理）。不再用 localStorage.feclaw_jwt 做门禁 ——
             // T18a 起该键没有写入方，cookie-only 用户会被误踢回 /login。
@@ -1379,6 +1414,33 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
+        // FIX-A11Y / P2-7：会话标题兜底。
+        // 服务端 topic 目前是 "[web]"（topic_display 为空串），若直接 `topic_display || '对话'`
+        // 则所有会话都叫「对话」（实测 D3 截图）。这里不改后端，用前端已有字段兜底：
+        //   1) topic_display（服务端拆掉渠道前缀后的正文）
+        //   2) 该会话首条用户消息摘要（详情接口加载后缓存，见 loadSession）
+        //   3) 列表接口的 last_message 摘要
+        //   4) 「新对话」
+        const sessionFirstMessageCache = {};  // session_id -> 首条用户消息摘要
+
+        function sessionDisplayTitle(session, messages) {
+            const candidates = [];
+            if (session) {
+                candidates.push(session.topic_display);
+                if (Array.isArray(messages)) {
+                    const firstUser = messages.find(m => m && m.role === 'user' && m.content);
+                    if (firstUser) candidates.push(firstUser.content);
+                }
+                candidates.push(sessionFirstMessageCache[session.session_id]);
+                candidates.push(session.last_message);
+            }
+            for (const raw of candidates) {
+                const text = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+                if (text) return text.length > 30 ? text.slice(0, 30) + '…' : text;
+            }
+            return '新对话';
+        }
+
         // 渲染会话列表
         function renderSessionList(sessions) {
             const container = document.getElementById('sessionList');
@@ -1392,16 +1454,32 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 // S6（§3.16）：渠道前缀不是正文，标题/预览都只渲染服务端拆好的 topic_display
                 const preview = session.last_message || session.topic_display || '新对话';
                 const isActive = session.session_id === currentSessionId;
-                return `<div class="session-item ${isActive ? 'active' : ''}" data-session-id="${session.session_id}" onclick="loadSessionAndClose('${session.session_id}')">
-                    <div class="session-avatar">💬</div>
+                const title = sessionDisplayTitle(session);
+                // FIX-A11Y：会话项本身可聚焦（role=button + tabindex=0，Enter/Space 激活），
+                // 不再只有内部那个默认 opacity:0 的删除按钮能拿到焦点（实测 C3/C4）。
+                return `<div class="session-item ${isActive ? 'active' : ''}" data-session-id="${session.session_id}"
+                    role="button" tabindex="0"${isActive ? ' aria-current="true"' : ''}
+                    aria-label="打开会话：${escapeAttr(title)}"
+                    onclick="loadSessionAndClose('${session.session_id}')"
+                    onkeydown="handleSessionItemKeydown(event, '${session.session_id}')">
+                    <div class="session-avatar" aria-hidden="true">💬</div>
                     <div class="session-info">
-                        <div class="session-title">${escapeHtml(session.topic_display || '对话')}</div>
+                        <div class="session-title">${escapeHtml(session.topic_display || title)}</div>
                         <div class="session-preview">${escapeHtml(preview.slice(0, 50))}</div>
                         <div class="session-time">${formatDate(session.updated_at)}</div>
                     </div>
-                    <button class="delete-btn" onclick="deleteSession(event, '${session.session_id}')" aria-label="删除会话">🗑️</button>
+                    <button class="delete-btn" onclick="deleteSession(event, '${session.session_id}')" aria-label="删除会话：${escapeAttr(title)}">🗑️</button>
                 </div>`;
             }).join('');
+        }
+
+        // FIX-A11Y：会话项键盘激活（Enter / Space，Space 需阻止页面滚动）
+        function handleSessionItemKeydown(event, sessionId) {
+            if (event.target !== event.currentTarget) return;
+            if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                event.preventDefault();
+                loadSessionAndClose(sessionId);
+            }
         }
 
         // 加载会话
@@ -1414,22 +1492,35 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 const session = await response.json();
                 currentSessionId = session.session_id;
                 
-                // 更新标题（S6：只渲染服务端派生的 topic_display，不再出现 `[web]`）
-                document.getElementById('chatTitle').textContent = session.topic_display || '对话';
-                
                 // 解析消息（后端存的是 JSON 字符串）
                 let messages = session.messages;
                 if (typeof messages === 'string') {
                     try { messages = JSON.parse(messages); } catch(e) { messages = []; }
                 }
                 if (!Array.isArray(messages)) messages = [];
+
+                // 缓存首条用户消息（下次渲染侧栏标题时优先用「首条消息摘要」）
+                try {
+                    const firstUser = messages.find(m => m && m.role === 'user' && String(m.content || '').trim());
+                    if (firstUser) {
+                        sessionFirstMessageCache[session.session_id] =
+                            String(firstUser.content).replace(/\s+/g, ' ').trim().slice(0, 50);
+                    }
+                } catch (e) { /* 缓存失败不影响标题兜底 */ }
+
+                // 更新标题（S6：只渲染服务端派生的 topic_display；FIX-A11Y：为空时用
+                // 首条用户消息兜底，不再一律显示「对话」）
+                document.getElementById('chatTitle').textContent = sessionDisplayTitle(session, messages);
                 
                 // 渲染消息
                 renderMessages(messages);
                 
-                // 更新侧边栏选中状态
+                // 更新侧边栏选中状态（含 aria-current）
                 document.querySelectorAll('.session-item').forEach(el => {
-                    el.classList.toggle('active', el.dataset.sessionId === sessionId);
+                    const active = el.dataset.sessionId === sessionId;
+                    el.classList.toggle('active', active);
+                    if (active) el.setAttribute('aria-current', 'true');
+                    else el.removeAttribute('aria-current');
                 });
 
                 // U-13：地址栏跟着当前会话走（replaceState，不新增历史项）
@@ -2892,26 +2983,94 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             `;
             
             // 更新侧边栏选中状态
-            document.querySelectorAll('.session-item').forEach(el => el.classList.remove('active'));
+            document.querySelectorAll('.session-item').forEach(el => {
+                el.classList.remove('active');
+                el.removeAttribute('aria-current');
+            });
             
             // 手机端关闭侧边栏
             closeSidebar();
         }
 
         // 手机端侧边栏切换
+        // FIX-A11Y：关闭态（移动端 off-canvas）必须同时退出无障碍树与 Tab 顺序。
+        // 旧实现只用 left:-280px 把侧栏移出屏幕，元素仍可聚焦（实测 Tab 落到 x=-57
+        // 的「新建对话」和删除按钮）。桌面端侧栏常驻可见，不能 inert。
+        function _isMobileLayout() {
+            // 防御无 matchMedia 的宿主（如离线 DOM 契约测试的 node harness）
+            return !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+        }
+
+        function _syncSidebarA11y() {
+            const sidebar = document.getElementById('sidebar');
+            if (!sidebar) return;
+            const mobile = _isMobileLayout();
+            const open = sidebar.classList.contains('show');
+            const hidden = mobile && !open;
+            if (hidden) {
+                sidebar.setAttribute('inert', '');
+                sidebar.setAttribute('aria-hidden', 'true');
+            } else {
+                sidebar.removeAttribute('inert');
+                sidebar.removeAttribute('aria-hidden');
+            }
+            const menuBtn = document.querySelector('.mobile-menu-btn');
+            if (menuBtn) menuBtn.setAttribute('aria-expanded', (mobile && open) ? 'true' : 'false');
+            const overlay = document.getElementById('sidebarOverlay');
+            if (overlay) overlay.setAttribute('aria-hidden', open ? 'false' : 'true');
+        }
+
         function toggleSidebar() {
             const sidebar = document.getElementById('sidebar');
             const overlay = document.getElementById('sidebarOverlay');
+            const opening = !sidebar.classList.contains('show');
             sidebar.classList.toggle('show');
-            overlay.classList.toggle('show');
+            if (overlay) overlay.classList.toggle('show');
+            _syncSidebarA11y();
+            if (opening) {
+                // 焦点移入侧栏，键盘用户可立即浏览/切换会话
+                const target = sidebar.querySelector('.session-item') || sidebar.querySelector('.new-chat-btn');
+                if (target) target.focus();
+            } else if (_isMobileLayout()) {
+                const menuBtn = document.querySelector('.mobile-menu-btn');
+                if (menuBtn) menuBtn.focus();
+            }
         }
 
         function closeSidebar() {
             const sidebar = document.getElementById('sidebar');
             const overlay = document.getElementById('sidebarOverlay');
+            // 移动端：先把焦点移出侧栏，再设置 inert/aria-hidden（否则浏览器拒绝
+            // 隐藏聚焦元素）。桌面端侧栏常驻可见、不会 inert，保持焦点不动。
+            if (_isMobileLayout() && sidebar.contains(document.activeElement)) {
+                const menuBtn = document.querySelector('.mobile-menu-btn');
+                if (menuBtn) menuBtn.focus();
+                else if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+            }
             sidebar.classList.remove('show');
-            overlay.classList.remove('show');
+            if (overlay) overlay.classList.remove('show');
+            _syncSidebarA11y();
         }
+
+        // FIX-A11Y：Esc 关闭移动端侧栏（遮罩点击之外的第二条关闭路径）
+        document.addEventListener('keydown', function (e) {
+            if (e.key !== 'Escape') return;
+            const sidebar = document.getElementById('sidebar');
+            if (sidebar && sidebar.classList.contains('show')) {
+                e.preventDefault();
+                closeSidebar();
+            }
+        });
+
+        // 遮罩点击关闭（原内联 onclick 在 [onclick] 扫描里会被判为「可点击不可聚焦」）
+        (function bindSidebarOverlay() {
+            const overlay = document.getElementById('sidebarOverlay');
+            if (overlay) overlay.addEventListener('click', toggleSidebar);
+            // 防御无 window.addEventListener 的宿主（离线 DOM 契约测试）
+            if (typeof window !== 'undefined' && window.addEventListener) {
+                window.addEventListener('resize', _syncSidebarA11y);
+            }
+        })();
 
         // 加载会话后关闭侧边栏（仅手机端）
         function loadSessionAndClose(sessionId) {
@@ -3010,6 +3169,12 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             const div = document.createElement('div');
             div.textContent = text;
             return div.innerHTML;
+        }
+
+        // 属性值转义：escapeHtml 不处理引号，写进 aria-label/data-* 前必须再过一遍
+        // （标题可能来自用户消息，避免 `"` 逃出属性 —— 同 agent_files 的 escapeAttr）
+        function escapeAttr(text) {
+            return escapeHtml(text).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         }
 
         // Markdown 渲染（用于 assistant 消息）

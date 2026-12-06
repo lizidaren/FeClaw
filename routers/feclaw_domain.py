@@ -78,6 +78,46 @@ templates = Jinja2Templates(env=_env)
 # 导入，保持向后兼容。
 
 
+def wants_html(request: Request) -> bool:
+    """请求是否来自页面导航（Accept 含 text/html）。
+
+    P1-1（E2E-8 G1）：页面路由的 403/404 此前由 FastAPI 默认渲染成裸 JSON
+    ``{"detail": "..."}``，普通用户看到的是机器文档。这里做内容协商：
+    浏览器导航 → 品牌错误页；API / fetch（``Accept: */*`` 或 json）→ 仍 JSON。
+    """
+    accept = (request.headers.get("accept") or "").lower()
+    return "text/html" in accept
+
+
+def brand_error_page(status_code: int, message: str = "", heading: str = "") -> HTMLResponse:
+    """渲染 FeClaw 品牌错误页（复用 static_site_public 的 404 模板）。
+
+    ``static_site_public`` 在模块级 import 本模块，所以这里必须**延迟导入**
+    以避免循环依赖；请求期两模块均已加载，代价可忽略。
+    """
+    from routers.static_site_public import render_feclaw_error
+
+    return HTMLResponse(
+        content=render_feclaw_error(
+            status_code,
+            heading=heading or str(status_code),
+            message=message,
+        ),
+        status_code=status_code,
+    )
+
+
+def _forbidden_page(request: Request, message: str = "无权访问该页面") -> HTMLResponse:
+    """页面路由的所有权校验失败 → 品牌 403 页（而不是裸 JSON）。
+
+    仅对浏览器导航（``Accept: text/html``）生效；API/fetch 请求保持原有
+    ``HTTPException(403, "无权访问")`` JSON 契约不变。
+    """
+    if not wants_html(request):
+        raise HTTPException(status_code=403, detail="无权访问")
+    return brand_error_page(403, message=message, heading="403")
+
+
 def get_agent_info(agent_hash: str) -> Optional[dict]:
     """获取 Agent 信息"""
     db = SessionLocal()
@@ -1191,7 +1231,7 @@ async def home(request: Request):
             return RedirectResponse(url=f"/login?redirect_to=/{agent_hash}", status_code=302)
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         return templates.TemplateResponse(request, "agent_dashboard.html", {"request": request, "agent_hash": agent_hash})
     else:
         # 检查是否为无效子域名（非 4–8 位 hex 的子域名）→ 302 回主域名
@@ -1321,7 +1361,7 @@ async def dashboard_page(request: Request, agent: Optional[int] = Query(None)):
     if agent_hash:
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         return templates.TemplateResponse(
             request, "agent_dashboard.html",
             {"request": request, "agent_hash": agent_hash, "is_admin": is_admin},
@@ -1346,7 +1386,7 @@ async def files_page(request: Request, path: str = ""):
             return RedirectResponse(url="/login", status_code=302)
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         rendered = templates.TemplateResponse(request, "agent_files.html", {
             "request": request,
             "agent_hash": agent_hash,
@@ -1382,7 +1422,7 @@ async def chat_page(request: Request, agent: Optional[int] = Query(None)):
             return RedirectResponse(url="/login", status_code=302)
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         return templates.TemplateResponse(request, "agent_chat.html", {
             "request": request,
             "agent_hash": agent_hash
@@ -1418,7 +1458,7 @@ async def settings_page(request: Request):
     if agent_hash:
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         return templates.TemplateResponse(request, "agent_settings_main.html", {"request": request, "agent_hash": agent_hash, "is_admin": is_admin})
     return templates.TemplateResponse(request, "settings.html", {"request": request, "is_admin": is_admin})
 
@@ -1440,7 +1480,7 @@ async def configure_page(request: Request):
         # 根域名没有独立的 /configure 页面，回控制台
         return RedirectResponse(url="/dashboard", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     # 有域名用子域名，无域名 fallback 到当前请求 host（与 /agent/{hash}/configure 一致）
     if settings.FECLAW_PUBLIC_URL and settings.FECLAW_SUBDOMAIN_ENABLED:
         agent_base_url = f"https://{agent_hash}.{settings.FECLAW_PUBLIC_URL}"
@@ -1500,7 +1540,7 @@ async def agent_dashboard(agent_hash: str, request: Request):
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
     # 有子域名则重定向，无则渲染主域名下的 Agent 页面
@@ -1517,7 +1557,7 @@ async def agent_chat(agent_hash: str, request: Request):
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/chat", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
     sub = _redirect_to_subdomain(agent_hash, "/chat")
@@ -1533,7 +1573,7 @@ async def agent_files(agent_hash: str, request: Request):
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/files", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
     sub = _redirect_to_subdomain(agent_hash, "/files")
@@ -1557,7 +1597,7 @@ async def agent_settings(agent_hash: str, request: Request):
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/settings", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
     sub = _redirect_to_subdomain(agent_hash, "/settings")
@@ -1577,7 +1617,7 @@ async def agent_configure(agent_hash: str, request: Request):
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/configure", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     from urllib.parse import urlparse
     # 有域名用子域名，无域名 fallback 到当前请求 host
     if settings.FECLAW_PUBLIC_URL and settings.FECLAW_SUBDOMAIN_ENABLED:
