@@ -810,7 +810,13 @@ class SandboxManager:
             _py_mounts.add(os.path.dirname(_py_lib))
 
         opts = [
-            "bwrap", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+            # 2026-12-06 红队：显式 unshare-user。bwrap 以非 root 运行时默认会建
+            # userns，但以 root 运行时**不会**——那样沙箱内就是宿主 root + 全部
+            # capability（实测 CapEff=000001ffffffffff，可 mount、可 setrlimit
+            # 解除全部资源限制）。显式声明后与运行身份无关，始终进 userns。
+            # 配套：main.py 默认拒绝 root 启动（FECLAW_ALLOW_ROOT=1 才放行）。
+            "bwrap", "--unshare-user",
+            "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--unshare-cgroup", "--die-with-parent",
             # Q20/H6：清空继承自服务端的全部环境变量（含 JWT_SECRET / DB 口令 / API Key）。
             # 注意：--clearenv 需要 bwrap ≥0.5，本机 0.4.0 不支持 —— 改由

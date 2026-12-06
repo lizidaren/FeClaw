@@ -1067,6 +1067,33 @@ def _normal_router_plan(desktop_enabled: bool):
     return plan
 
 
+def _assert_not_root() -> None:
+    """禁止以 root 启动（2026-12-06 红队修复）。
+
+    沙箱依赖 user namespace：bwrap 以 root 运行时**不会**自动 unshare-user，
+    沙箱内会成为宿主 root + 全部 capability（实测 ``CapEff=000001ffffffffff``，
+    可 mount、可 ``setrlimit`` 解除全部资源限制）。``sandbox_manager`` 已显式
+    加 ``--unshare-user`` 作为根修；这里再做一层纵深防御，默认拒绝 root 启动。
+
+    容器等受控场景可设 ``FECLAW_ALLOW_ROOT=1`` 显式放行（仍会走 --unshare-user）。
+    """
+    if not hasattr(os, "geteuid"):  # Windows 没有 setuid 语义
+        return
+    if os.geteuid() != 0:
+        return
+    if os.environ.get("FECLAW_ALLOW_ROOT", "").strip().lower() in {"1", "true", "yes"}:
+        logger.warning(
+            "[security] 以 root 启动（FECLAW_ALLOW_ROOT=1）：沙箱已显式 --unshare-user，"
+            "但请确认这是受控容器环境"
+        )
+        return
+    raise RuntimeError(
+        "FeClaw 不允许以 root 启动：沙箱依赖 user namespace，root 启动会让沙箱内"
+        "成为宿主 root（可 mount、可解除全部 rlimit）。请用非特权用户运行"
+        "（systemd: User=lch）；确需容器内 root 时设 FECLAW_ALLOW_ROOT=1。"
+    )
+
+
 def create_app(
     mode=None,
     *,
@@ -1093,6 +1120,8 @@ def create_app(
     每次调用都返回全新实例：routes / user_middleware / state / lifespan_context
     互相独立，关闭一个 app 的 app 级资源不影响另一个。
     """
+    # 2026-12-06 红队：默认拒绝 root 启动（沙箱必须走 user namespace）。
+    _assert_not_root()
     # 进程级补丁：幂等 no-op（导入时已装一次），绝不随 create_app 叠加。
     install_process_patches()
     # 确定性工具 bootstrap：与路由模式解耦，重复调用 no-op。
