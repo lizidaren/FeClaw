@@ -25,6 +25,7 @@ T05 目标契约测试：运行终态与持久化真相先于幂等（R3 前半�
 """
 
 import asyncio
+import time
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -133,6 +134,47 @@ def _llm_always_tools(n=1):
     return _stream
 
 
+class _AdvancingClock:
+    """替换 agent_executor 命名空间里的 time：让「3 分钟」不必真等 3 分钟。
+
+    只替换被测模块内的 time 名字，不污染全局 time.time（asyncio/日志仍走真时钟）。
+    """
+
+    def __init__(self, start: float = 1000.0):
+        self.now = float(start)
+
+    def time(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += float(seconds)
+
+
+def _slow_multi_step_llm(clock, *, rounds_with_tools=3, seconds_per_round=60.0,
+                         final_text="final answer"):
+    """每轮模型调用推进假时钟；前 N 轮要工具，最后一轮给最终回答。"""
+    calls = {"n": 0}
+
+    async def _stream(*args, **kwargs):
+        clock.advance(seconds_per_round)
+        calls["n"] += 1
+        if calls["n"] <= rounds_with_tools:
+            yield {
+                "type": "done",
+                "content": "",
+                "tool_calls": [{
+                    "id": f"c{calls['n']}",
+                    "type": "function",
+                    "function": {"name": "web_search", "arguments": "{}"},
+                }],
+            }
+            return
+        yield {"type": "token", "content": final_text}
+        yield {"type": "done", "content": final_text, "tool_calls": None}
+
+    return _stream
+
+
 async def _collect_steps(executor, stream_func, *, tool_result=None):
     """同步驱动真实 AgentExecutor.chat_with_tools，收集全部 Step。"""
     steps = []
@@ -221,6 +263,65 @@ class TestExecutorTerminalContract:
         assert md.get("error_code")
         assert md.get("terminal") is True
         assert not any(s.step_type == "final" for s in steps), "超时不得是普通 final"
+
+    @pytest.mark.asyncio
+    async def test_3min_multi_step_tool_run_is_not_cut_by_tool_loop_timeout(
+            self, monkeypatch):
+        """P0：工具循环时限必须与 run 预算对齐，不再是 120s 硬顶。
+
+        4 轮工具任务，每轮推进 60s：第 3 轮开始时累计已过 180s（>120 且 <900）。
+        基线会在这一轮以 partial/tool_loop_timeout 截断；与
+        RUN_BUDGET_MAX_SECONDS（900s）对齐后应正常完成。用注入假时钟推进，
+        不真实等待 3 分钟；模型是 fake，executor 是真实实现。
+        """
+        from services.execution_policy import RunBudget, RunBudgetLedger
+        from services.execution_context import build_context
+
+        clock = _AdvancingClock()
+        monkeypatch.setattr(ae, "time", clock)
+
+        now = time.time()
+        ledger = RunBudgetLedger(
+            budget=RunBudget(max_seconds=900.0),
+            run_id="run-toolloop",
+            deadline=now + 900.0,
+            output_reserve_tokens=8,
+            label="toolloop",
+        )
+        ctx = build_context(
+            "42", "abcd", "web", policy_mode="full",
+            budget=ledger.budget, budget_ledger=ledger, deadline=ledger.deadline,
+        )
+        executor = _make_executor()
+        executor.set_execution_context(ctx)
+
+        steps = await _collect_steps(
+            executor, _slow_multi_step_llm(clock), tool_result="ok result")
+
+        terminals = [s for s in steps if s.step_type in ("terminal", "error")]
+        assert not terminals, (
+            "3 分钟的多步工具 run 在 900s run 预算内不得被工具循环超时截断，"
+            f"实际终态={[(s.step_type, (s.metadata or {}).get('error_code')) for s in terminals]}"
+        )
+        text = "".join(s.content for s in steps if s.step_type == "token")
+        assert "final answer" in text, "预算内应正常完成并输出最终内容"
+        assert sum(1 for s in steps if s.step_type == "tool_result") == 3, (
+            "3 轮工具都应真正执行完，不得提前退出")
+
+        resolve = getattr(ae, "_resolve_tool_loop_timeout", None)
+        assert resolve is not None, "缺少工具循环时限解析入口"
+        assert ae.TOOL_LOOP_TIMEOUT == pytest.approx(900.0), (
+            "工具循环时限缺省值必须与 run 预算（900s）对齐，不得留 120s 硬编码")
+        effective = resolve(ledger)
+        assert effective is not None and effective <= 900.0, (
+            "工具循环时限不得超过 run 时间预算")
+        assert effective > 890.0, (
+            "默认工具循环时限应与 900s run 预算同量级，不能退回 120s")
+        tighter = RunBudgetLedger(
+            budget=RunBudget(max_seconds=300.0), run_id="run-smaller",
+            deadline=now + 300.0, output_reserve_tokens=8, label="tighter",
+        )
+        assert resolve(tighter) <= 300.0, "工具循环时限不得超过 run 时间预算"
 
     @pytest.mark.asyncio
     async def test_round_exhaustion_is_terminal_partial_not_final(self, monkeypatch):

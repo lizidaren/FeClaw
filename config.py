@@ -286,6 +286,13 @@ class Settings(BaseSettings):
     # 缓存配置
     CACHE_TTL: int = 300  # 搜索结果缓存 TTL（秒）
     TOOL_TIMEOUT: int = 300  # 工具调用超时（秒）
+    # 工具循环整体时限（秒）：一次 run 内所有工具轮次的总时限。与 RunBudget 的
+    # 时间预算（RUN_BUDGET_MAX_SECONDS）同层，**不是**单条工具调用超时（见
+    # TOOL_TIMEOUT）。基线是 120s 硬顶，比 900s 的 run 预算先到，导致预算内可
+    # 跑完的多步工具任务被误判超时；缺省与 run 预算对齐为 900，可用同名环境变量
+    # TOOL_LOOP_TIMEOUT 覆盖。真实生效值还会与 run 时间预算/剩余时间取更小者，
+    # 因此配置得更宽也不会超过一次 run 的时间预算。
+    TOOL_LOOP_TIMEOUT: float = 900.0
     SESSION_CLEANUP_DAYS: int = 7  # 会话历史保留天数
 
     # ─── 上下文 / 压缩限制（P1.1: 魔法数字收口） ───

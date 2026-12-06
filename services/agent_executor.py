@@ -45,7 +45,12 @@ CONTEXT_LIMIT = settings.CONTEXT_LIMIT_TOKENS
 # === T05：运行终态与预算（先于幂等）===================================
 # 移到模块级以便在目标契约测试中注入；默认值与基线完全一致，正常路径行为不变。
 MAX_TOOL_ROUNDS = 25
-TOOL_LOOP_TIMEOUT = 120  # 整体工具循环超时（秒）
+# 工具循环整体时限（秒）。基线是 120s 硬顶，比 900s 的 run 预算先到：预算内
+# 本来能跑完的多步工具任务会在 2 分钟被误判超时（partial/tool_loop_timeout）。
+# 现与 RunBudget 的时间预算同层（settings.TOOL_LOOP_TIMEOUT，缺省 900 = 与
+# RUN_BUDGET_MAX_SECONDS 对齐），并可用同名环境变量覆盖；真实生效值再与本次
+# run 的时间预算/剩余时间取更小者（_resolve_tool_loop_timeout），不会更宽。
+TOOL_LOOP_TIMEOUT = float(getattr(settings, "TOOL_LOOP_TIMEOUT", 900.0))
 # 累计工具调用防御性上限。远高于任何正常轮次（25 轮 × 常规并行工具数），
 # 正常输入不会触发，只在异常循环时给出真实终态；整体超时通常也会先行触发。
 # 注意：这是 T05 的「终态守护」，不是 T07 的完整 RunBudget（token/成本/时间
@@ -150,6 +155,53 @@ def _make_error_step(content: str, *, error_code: str,
             "terminal": True,
         },
     )
+
+
+def _resolve_tool_loop_timeout(ledger=None) -> Optional[float]:
+    """工具循环整体时限（秒）：与 run 预算同层，且不超过本次 run 的时间预算。
+
+    * 以模块常量 ``TOOL_LOOP_TIMEOUT`` 为准（缺省 900 = 与
+      ``RUN_BUDGET_MAX_SECONDS`` 对齐；环境变量 ``TOOL_LOOP_TIMEOUT`` 可覆盖，
+      目标契约测试也可直接 monkeypatch）；
+    * 有 RunBudget 账本时，再与账本的时间预算（``budget.max_seconds``）和
+      本次 run 剩余时间取更小者，保证工具循环不会比 run 的 deadline 活得更久；
+    * 返回 ``None`` 表示不限（仅显式注入 None 时）。
+    """
+    limit = TOOL_LOOP_TIMEOUT
+    if limit is None:
+        return None
+    try:
+        limit = float(limit)
+    except (TypeError, ValueError):
+        logger.warning(
+            "[AgentExecutor] TOOL_LOOP_TIMEOUT 非法(%r)，回落到 run 预算 900s", limit)
+        limit = 900.0
+    # 显式注入 <=0：保留「立即到点」的测试/熔断语义。
+    if limit <= 0:
+        return limit
+    if ledger is not None:
+        try:
+            budget_seconds = getattr(getattr(ledger, "budget", None),
+                                     "max_seconds", None)
+        except Exception:  # noqa: BLE001 - 账本异常不改变工具循环语义
+            budget_seconds = None
+        try:
+            remaining = (
+                ledger.seconds_remaining()
+                if hasattr(ledger, "seconds_remaining") else None
+            )
+        except Exception:  # noqa: BLE001
+            remaining = None
+        for value in (budget_seconds, remaining):
+            if value is None:
+                continue
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                limit = min(limit, value)
+    return limit
 
 
 # === Subagent 权限体系 ===
@@ -261,6 +313,27 @@ class AgentExecutor:
             "spent": dict(getattr(ledger, "spent", {}) or {}),
             "usage_unknown": bool(getattr(ledger, "usage_unknown", False)),
             "run_id": getattr(ledger, "run_id", None),
+        }
+        return step
+
+    @staticmethod
+    def _tool_loop_terminal(*, elapsed: float, limit: Optional[float],
+                            round_num: int, tool_calls: int,
+                            emitted: bool) -> Step:
+        """工具循环到点终态：如实 partial/failed，已产生内容保留，绝不伪装 succeeded。"""
+        produced = bool(emitted or tool_calls)
+        step = _make_terminal_step(
+            "partial" if produced else "failed",
+            "tool_loop_timeout",
+            "抱歉，本次运行的工具有效时间已达上限，已保留已产生的部分内容；"
+            "请简化请求后重试。",
+        )
+        step.metadata["tool_loop"] = {
+            "elapsed_seconds": round(float(elapsed), 3),
+            "limit_seconds": None if limit is None else round(float(limit), 3),
+            "round": int(round_num),
+            "tool_calls": int(tool_calls),
+            "partial_content_retained": produced,
         }
         return step
 
@@ -804,16 +877,15 @@ class AgentExecutor:
 
         _loop_start = time.time()
         _total_tool_calls = 0
+        # P0：工具循环时限与 run 预算对齐（缺省 900s，不再是 120s 硬顶），
+        # 且不会超过本次 run 的时间预算/剩余时间。
+        _tool_loop_limit = _resolve_tool_loop_timeout(_ledger)
+        _tool_loop_deadline = (
+            _loop_start + _tool_loop_limit
+            if _tool_loop_limit is not None else None
+        )
         yield Step(step_type="pipeline", content="💬 准备生成回答...")
         for round_num in range(MAX_TOOL_ROUNDS):
-            # 整体超时检查
-            if time.time() - _loop_start > TOOL_LOOP_TIMEOUT:
-                yield _make_terminal_step(
-                    "partial", "tool_loop_timeout",
-                    "抱歉，工具执行超时，请简化请求后重试。",
-                )
-                return
-
             # T07：每轮（每次模型调用前）重新检查 deadline / 上下文累计大小 /
             # 剩余预算。不能只在第一轮压缩，也不能超预算静默继续。
             if _ledger is not None:
@@ -852,6 +924,27 @@ class AgentExecutor:
                         detail=str(_be),
                     )
                     return
+
+            # P0：工具循环整体时限。放在 run 的 cancel/deadline 检查之后：
+            # 真有 run deadline 时由 deadline_exceeded 表达（更准确）；这里是
+            # 无账本或显式配置更紧时的兜底，到点如实返回 tool_loop_timeout，
+            # 已产生的文本/工具结果按 partial 保留，绝不伪装完成。
+            if _tool_loop_deadline is not None and time.time() > _tool_loop_deadline:
+                _elapsed = time.time() - _loop_start
+                logger.warning(
+                    "[AgentExecutor] tool loop timeout hash=%s elapsed=%.1fs "
+                    "limit=%.1fs round=%s tool_calls=%s",
+                    self.agent_hash, _elapsed, _tool_loop_limit,
+                    round_num, _total_tool_calls,
+                )
+                yield self._tool_loop_terminal(
+                    elapsed=_elapsed,
+                    limit=_tool_loop_limit,
+                    round_num=round_num,
+                    tool_calls=_total_tool_calls,
+                    emitted=_emitted_text,
+                )
+                return
 
             # 如果是第二轮及以后（即工具执行后），先输出分隔空行
             if round_num > 0:
