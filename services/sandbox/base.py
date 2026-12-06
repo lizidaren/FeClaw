@@ -421,11 +421,14 @@ class VFSBootstrap:
     def build(user_id: str, agent_hash: str = None,
               rate_limiter_read=None, rate_limiter_write=None,
               max_file_size: int = 100 * 1024 * 1024,
-              sandbox_token: str = "") -> str:
+              sandbox_token: str = "",
+              vfs_uds_path: str = "") -> str:
         """
         生成 VFS monkey-patch bootstrap 代码
 
-        VFS 通过 Unix Domain Socket 调用内部 API（不走 TCP），消除 SSRF 风险
+        VFS 通过 Unix Domain Socket 调用内部 API（不走 TCP）：沙箱内 seccomp
+        只放行 AF_UNIX（见本模块 G3 注释），且沙箱 netns 里没有宿主端口。
+        ``vfs_uds_path`` 为空时保留 legacy TCP 回退（旧部署/未启用 UDS）。
         非 /workspace/ 路径放行到真实文件系统
         """
         # 将速率限制器参数序列化
@@ -443,7 +446,11 @@ from pathlib import Path as _Path
 
 _USER_ID = {json.dumps(user_id)}
 _AGENT_HASH = {json.dumps(agent_hash)}
-_VFS_API_BASE = f"http://127.0.0.1:{settings.PORT}"
+_VFS_UDS_PATH = {json.dumps(vfs_uds_path or "")}
+# UDS 模式的 httpx base_url（真实地址由 socket 决定，不需要 host:port）
+_VFS_API_BASE = "http://localhost"
+# 仅当 VFS_UDS_PATH 为空时使用的 legacy TCP 回退
+_VFS_TCP_BASE = f"http://127.0.0.1:{settings.PORT}"
 _SANDBOX_TOKEN = {json.dumps(sandbox_token)}
 _MAX_FILE_SIZE = {max_file_size}
 _READ_RATE = {read_rate}  # bytes/sec
@@ -509,21 +516,39 @@ def _vfs_path_to_api(path):
     """将 /workspace/x 映射为 VFS API 路径"""
     return path  # API 端接受 /workspace 前缀路径
 
-def _vfs_api_call(method, endpoint, data=None):
-    """通过 HTTP 调用 FeClaw 内部 VFS API"""
+def _vfs_query_path(endpoint):
+    """给 endpoint 拼上 agent_hash + token（UDS/TCP 共用）。"""
     import urllib.parse
+    sep = "&" if "?" in endpoint else "?"
+    return f"{{endpoint}}{{sep}}agent_hash={{urllib.parse.quote(_AGENT_HASH or '')}}&token={{urllib.parse.quote(_SANDBOX_TOKEN)}}"
+
+def _vfs_api_call(method, endpoint, data=None):
+    """通过 UDS（优先）或 legacy TCP 调用 FeClaw 内部 VFS API"""
     if not _HTTPX_AVAILABLE:
         raise OSError("httpx not available for VFS access")
+    path = _vfs_query_path(endpoint)
     try:
-        url = f"{{_VFS_API_BASE}}{{endpoint}}"
-        sep = "&" if "?" in endpoint else "?"
-        url = f"{{url}}{{sep}}agent_hash={{urllib.parse.quote(_AGENT_HASH or '')}}&token={{urllib.parse.quote(_SANDBOX_TOKEN)}}"
-
-        with httpx.Client(timeout=30) as client:
-            if method == "GET":
-                r = client.get(url, timeout=30)
-            else:
-                r = client.request(method, url, json=data, timeout=30)
+        if _VFS_UDS_PATH:
+            if not _real_os_path_exists(_VFS_UDS_PATH):
+                raise OSError(
+                    "VFS 通道不可用（UDS socket 缺失），请启用 FUSE 或检查部署"
+                )
+            # AF_UNIX：seccomp 已放行，不需要 socket(AF_INET)
+            transport = httpx.HTTPTransport(uds=_VFS_UDS_PATH)
+            with httpx.Client(transport=transport, base_url=_VFS_API_BASE,
+                              timeout=30) as client:
+                if method == "GET":
+                    r = client.get(path, timeout=30)
+                else:
+                    r = client.request(method, path, json=data, timeout=30)
+        else:
+            # legacy TCP 回退：仅用于未配置 UDS 的旧部署
+            url = f"{{_VFS_TCP_BASE}}{{path}}"
+            with httpx.Client(timeout=30) as client:
+                if method == "GET":
+                    r = client.get(url, timeout=30)
+                else:
+                    r = client.request(method, url, json=data, timeout=30)
 
         if r.status_code == 200:
             return r.json()
@@ -531,8 +556,61 @@ def _vfs_api_call(method, endpoint, data=None):
             return None
         else:
             raise OSError(f"VFS API error: {{r.status_code}}")
-    except httpx.RequestError:
-        raise OSError("VFS API unavailable")
+    except httpx.RequestError as exc:
+        raise OSError(f"VFS API unavailable: {{exc}}") from None
+
+def _vfs_put_file(path, content):
+    """上传文件到 VFS。
+
+    大文件不能 ``json.dumps`` 整个 base64（100MB 文件 ≈ 134MB 字符串，在
+    512MB 沙箱里会 MemoryError）：UDS 模式下改为流式产出 base64 分片，并用
+    **显式 Content-Length** 声明总长（服务端 UDS 前门仍能按 body 上限拦截）。
+    """
+    import base64 as _b64
+    if not _VFS_UDS_PATH:
+        # legacy TCP：保持旧行为
+        return _vfs_api_call("PUT", "/api/sandbox/vfs/file", {{
+            "path": path,
+            "content": _b64.b64encode(content).decode(),
+            "mode": "upload",
+        }})
+    if not _real_os_path_exists(_VFS_UDS_PATH):
+        raise OSError("VFS 通道不可用（UDS socket 缺失），请启用 FUSE 或检查部署")
+    if len(content) < 4 * 1024 * 1024:
+        return _vfs_api_call("PUT", "/api/sandbox/vfs/file", {{
+            "path": path,
+            "content": _b64.b64encode(content).decode(),
+            "mode": "upload",
+        }})
+
+    prefix = ('{{"path": ' + json.dumps(path) + ', "mode": "upload", "content": "').encode("utf-8")
+    suffix = b'"}}'
+    b64_len = 4 * ((len(content) + 2) // 3)
+    total = len(prefix) + b64_len + len(suffix)
+
+    def _body():
+        yield prefix
+        step = 3 * 1024 * 1024  # 必须是 3 的倍数，分片 base64 才能直接拼接
+        for _i in range(0, len(content), step):
+            yield _b64.b64encode(content[_i:_i + step])
+        yield suffix
+
+    transport = httpx.HTTPTransport(uds=_VFS_UDS_PATH)
+    try:
+        with httpx.Client(transport=transport, base_url=_VFS_API_BASE,
+                          timeout=30) as client:
+            r = client.request(
+                "PUT", _vfs_query_path("/api/sandbox/vfs/file"),
+                content=_body(),
+                headers={{"Content-Type": "application/json",
+                          "Content-Length": str(total)}},
+                timeout=120,
+            )
+    except httpx.RequestError as exc:
+        raise OSError(f"VFS API unavailable: {{exc}}") from None
+    if r.status_code == 200:
+        return r.json()
+    raise OSError(f"VFS API error: {{r.status_code}}")
 
 # ============================================================
 # Monkey-patch builtins.open
@@ -555,16 +633,22 @@ class _VFSFileIO(io.RawIOBase):
         self._pos = 0
         self._dirty = False
 
-        # 从 VFS 读取文件内容
-        result = _vfs_api_call("GET", f"/api/sandbox/vfs/file?path={{path}}")
-        if result and result.get("exists"):
-            self._content = base64.b64decode(result["content"])
-            self._size = len(self._content)
-        elif 'w' in mode or 'a' in mode or '+' in mode:
+        # 'w' 语义是截断：不需要（也不能）先读回旧内容。读回 100MB 文件会在
+        # 512MB 沙箱里多占 100MB(原始) + 134MB(base64) 并可能 MemoryError。
+        if 'w' in mode:
             self._content = b''
             self._size = 0
         else:
-            raise FileNotFoundError(f"No such file: {{path}}")
+            # 从 VFS 读取文件内容（r / a / r+ / a+）
+            result = _vfs_api_call("GET", f"/api/sandbox/vfs/file?path={{path}}")
+            if result and result.get("exists"):
+                self._content = base64.b64decode(result["content"])
+                self._size = len(self._content)
+            elif 'a' in mode or '+' in mode:
+                self._content = b''
+                self._size = 0
+            else:
+                raise FileNotFoundError(f"No such file: {{path}}")
         self._size = len(self._content)
 
     def readable(self):
@@ -636,13 +720,9 @@ class _VFSFileIO(io.RawIOBase):
         # 如果被修改过，写回 VFS
         if self._dirty and self._content is not None:
             try:
-                _vfs_api_call("PUT", "/api/sandbox/vfs/file", {{
-                    "path": self._path,
-                    "content": base64.b64encode(self._content).decode(),
-                    "mode": "upload"
-                }})
+                _vfs_put_file(self._path, self._content)
             except Exception as e:
-                logger.warning(f"[VFS] 写回失败 {{self._path}}: {{e}}")
+                print(f"[VFS] 写回失败 {{self._path}}: {{e}}", file=sys.stderr)
         self._content = None
         super().close()
 

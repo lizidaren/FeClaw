@@ -280,6 +280,8 @@ def register_sandbox_token(agent_hash: str) -> str:
         db.commit()
     finally:
         db.close()
+    # 极端情况下（token 碰撞/回滚重试）确保旧缓存不残留
+    invalidate_sandbox_token_cache(token)
     return token
 
 
@@ -293,20 +295,70 @@ def unregister_sandbox_token(token: str):
         db.commit()
     finally:
         db.close()
+    # 立即失效：不能靠 TTL 让已注销 token 再活最多 5s
+    invalidate_sandbox_token_cache(token)
+
+
+# ---------------------------------------------------------------------------
+# Token 校验进程内缓存（DoS 防御）
+# ---------------------------------------------------------------------------
+#
+# 沙箱内代码可以直接向 UDS 发请求；每次 VFS 调用都会走
+# ``validate_sandbox_token``（UDS 前门 + 路由 ``_get_manager_from_request``
+# 各一次）。若每次都查 DB，单个沙箱就能把「一次文件操作」放大成 2 次
+# ``SELECT ... FROM sandbox_tokens``，20–100× 放大本地实例负载。
+#
+# 缓存策略：
+#   * 正/负结果都缓存 5s（token 是 32 hex 随机串，负缓存不会误伤新注册的
+#     token —— 新 token 不可能事先被猜中探测过）；
+#   * 注册/注销时显式失效；
+#   * 有界（4096 项），防止伪造 token 撑爆内存。
+TOKEN_CACHE_TTL = 5.0
+_TOKEN_CACHE_MAX = 4096
+_token_cache: Dict[tuple, tuple[bool, float]] = {}
+_token_cache_lock = threading.Lock()
+
+
+def invalidate_sandbox_token_cache(token: Optional[str] = None) -> None:
+    """失效 token 校验缓存：``token=None`` 清空全部，否则只删该 token。"""
+    with _token_cache_lock:
+        if token is None:
+            _token_cache.clear()
+            return
+        stale = [key for key in _token_cache if key[1] == token]
+        for key in stale:
+            _token_cache.pop(key, None)
 
 
 def validate_sandbox_token(agent_hash: str, token: str) -> bool:
-    """验证 token 是否匹配 agent_hash"""
+    """验证 token 是否匹配 agent_hash（带进程内 5s 缓存，见上方 DoS 说明）"""
     if not agent_hash or not token:
         return False
+    key = (agent_hash, token)
+    now = time.monotonic()
+    with _token_cache_lock:
+        cached = _token_cache.get(key)
+        if cached is not None:
+            ok, expires_at = cached
+            if expires_at > now:
+                return ok
+            _token_cache.pop(key, None)
+
     db = SessionLocal()
     try:
-        return db.query(SandboxToken).filter(
+        ok = db.query(SandboxToken).filter(
             SandboxToken.token == token,
             SandboxToken.agent_hash == agent_hash,
         ).first() is not None
     finally:
         db.close()
+
+    with _token_cache_lock:
+        if len(_token_cache) >= _TOKEN_CACHE_MAX:
+            # 简单有界：清空而不是做 LRU（命中率不是安全属性）。
+            _token_cache.clear()
+        _token_cache[key] = (ok, now + TOKEN_CACHE_TTL)
+    return ok
 
 
 def _cleanup_expired_tokens():

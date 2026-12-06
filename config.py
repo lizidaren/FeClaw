@@ -409,6 +409,20 @@ class Settings(BaseSettings):
     # Q25: 沙箱内存上限（MB）。deploy/helper/helper.c 读这同一个变量，
     # 默认 128MB 对 numpy/matplotlib 不够；helper 硬上限 512MB。
     FECLAW_RLIMIT_MEM_MB: int = 512
+    # VFS 内部 API 的 Unix Domain Socket 路径（沙箱内 seccomp 只放行 AF_UNIX）。
+    # 留空 = 禁用 UDS（仅保留 legacy TCP 回退）。目录不可写时运行时回退到
+    # /tmp/feclaw-vfs.sock。
+    VFS_UDS_PATH: str = "/run/feclaw/vfs.sock"
+    # UDS 防 DoS：每 token 限速（req/s）、进程级总闸、请求体上限、连接上限。
+    VFS_UDS_RATE_LIMIT: int = 200            # 每 token 每秒请求数
+    VFS_UDS_GLOBAL_RATE_LIMIT: int = 1000    # 全进程每秒请求数（兜住无效 token 洪泛）
+    # 0 = 自动：SANDBOX_MAX_FILE_SIZE * 1.4。bootstrap 的 _VFSFileIO.close()
+    # 会把整个文件 base64 后一次性 PUT，100MB 文件的 body ≈ 134MB，不能按 1MB 砍。
+    VFS_UDS_MAX_BODY_BYTES: int = 0
+    VFS_UDS_MAX_CONNECTIONS: int = 64        # uvicorn limit_concurrency
+    # 同时进行的大 body 上传数（>8MB 视为大 body）。每个 100MB 上传在服务端
+    # 解析 JSON 时可能占用数百 MB，必须单独限并发，否则 64 连接可打爆内存。
+    VFS_UDS_MAX_LARGE_UPLOADS: int = 2
 
     # FUSE 文件系统配置
     FUSE_ENABLED: bool = True

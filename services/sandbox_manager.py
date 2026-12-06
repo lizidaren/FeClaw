@@ -65,6 +65,42 @@ from .tool_log_service import is_tool_log_cos_key
 logger = logging.getLogger(__name__)
 
 
+def _vfs_uds_bind_opts() -> List[str]:
+    """UDS 模式下把 VFS socket bind 进沙箱（socket 必须真实存在才加）。
+
+    seccomp 只放行 AF_UNIX，且沙箱 netns 里没有宿主端口 —— 沙箱内的
+    VFSBootstrap 只能走同进程 UDS listener。FUSE 分支不受影响。
+    """
+    try:
+        from services.vfs_uds_server import get_active_uds_path
+
+        path = get_active_uds_path()
+    except Exception:  # noqa: BLE001 - UDS 模块异常不能拖垮 bwrap 构建
+        return []
+    if path and os.path.exists(path):
+        return ["--bind", path, path]
+    return []
+
+
+def _vfs_uds_path_for_bootstrap() -> str:
+    """注入 bootstrap 的 UDS 路径；listener 不可用时返回配置候选路径，
+    让沙箱内报出明确的「UDS socket 缺失」错误（而不是静默退回 TCP）。"""
+    try:
+        from services.vfs_uds_server import get_sandbox_uds_path
+
+        return get_sandbox_uds_path()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _restrict_script_permissions(path: str) -> None:
+    """注入脚本含 sandbox token，尽量收紧为 0600；失败只告警（平台/测试桩）。"""
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        logger.warning("[Sandbox] chmod 0600 %s 失败: %s", path, exc)
+
+
 # ============================================================================
 # T07 / R6：受管理进程登记（取消后必须能证明“没有残留写进程”）
 # ============================================================================
@@ -342,7 +378,8 @@ class SandboxManager:
                     user_id=self.user_id,
                     agent_hash=self.agent_hash,
                     max_file_size=settings.SANDBOX_MAX_FILE_SIZE,
-                    sandbox_token=sandbox_token
+                    sandbox_token=sandbox_token,
+                    vfs_uds_path=_vfs_uds_path_for_bootstrap(),
                 )
                 full_code = bootstrap + "\n\n" + SECCOMP_SETUP_CODE_SHORT + "\n\n# === User Code ===\n" + code
 
@@ -735,6 +772,8 @@ class SandboxManager:
             os.makedirs(os.path.dirname(script_path), exist_ok=True)
             with open(script_path, "w", encoding="utf-8") as f:
                 f.write(code)
+            # 注入脚本含 sandbox token（可调用 VFS API），不能给宿主其它用户读
+            _restrict_script_permissions(script_path)
 
             # 构建 bwrap 命令
             bwrap_cmd = self._build_bwrap_command(script_path, timeout, cwd)
@@ -867,6 +906,10 @@ class SandboxManager:
             self._ensure_sandbox_fuse()
             opts += ["--bind", self._get_fuse_bind_source(), "/workspace"]
             # FECLAW_USE_FUSE 改由 _build_sandbox_env() 统一注入（env -i 白名单）
+        else:
+            # 非 FUSE 模式：把同进程 VFS UDS listener 的 socket bind 进沙箱。
+            # 沙箱内 seccomp 只放行 AF_UNIX；bootstrap 的 httpx 走 UDS。
+            opts += _vfs_uds_bind_opts()
 
         # /public 只读挂载（独立于 workspace，只要全局 FUSE 存活即可）
         if _global_fuse_ok:
@@ -984,7 +1027,8 @@ class SandboxManager:
                     user_id=self.user_id,
                     agent_hash=self.agent_hash,
                     max_file_size=settings.SANDBOX_MAX_FILE_SIZE,
-                    sandbox_token=sandbox_token
+                    sandbox_token=sandbox_token,
+                    vfs_uds_path=_vfs_uds_path_for_bootstrap(),
                 )
                 full_code = bootstrap + "\n\n" + SECCOMP_SETUP_CODE_SHORT + "\n\n# === Background Task ===\n" + code
 
@@ -992,6 +1036,8 @@ class SandboxManager:
             os.makedirs(os.path.dirname(script_path), exist_ok=True)
             with open(script_path, "w", encoding="utf-8") as f:
                 f.write(full_code)
+            # 注入脚本含 sandbox token（可调用 VFS API），不能给宿主其它用户读
+            _restrict_script_permissions(script_path)
 
             # Q20/H4：与前台同构 —— 走 bwrap（含 env -i 白名单 + netns 前缀）
             bwrap_cmd = self._build_bwrap_command(script_path, None)

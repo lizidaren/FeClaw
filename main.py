@@ -372,6 +372,20 @@ async def lifespan(app: FastAPI):
             logger.error("FUSE 不可用，请检查环境（/dev/fuse, fusermount3, pyfuse3）")
             raise RuntimeError("FUSE is required but not available")
 
+    # VFS UDS listener：同进程 Unix Domain Socket，供沙箱内 VFSBootstrap 调用
+    # /api/sandbox/vfs/*。沙箱 seccomp 只放行 AF_UNIX，且沙箱 netns 里没有宿主
+    # 端口，所以 UDS 是唯一可用通道。启动失败只记 warning，不阻塞主服务。
+    try:
+        from services.vfs_uds_server import start_vfs_uds
+
+        _vfs_uds = await start_vfs_uds(app)
+        if _vfs_uds is None:
+            logger.warning(
+                "[VFS-UDS] VFS 通道不可用（沙箱内 /workspace 读写需要 FUSE 或可用 UDS）"
+            )
+    except Exception as _uds_exc:  # noqa: BLE001 - 不阻塞主服务启动
+        logger.warning("[VFS-UDS] listener 启动异常（VFS 通道不可用）: %s", _uds_exc)
+
     # 启动定期清理任务
     import asyncio
     from services.share_service import cleanup_expired_references
@@ -458,6 +472,15 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        # 先停 VFS UDS listener（停止接受新连接 + 删除 socket 文件），再收尾
+        # 其余后台任务。关闭失败不影响其它资源清理。
+        try:
+            from services.vfs_uds_server import stop_vfs_uds
+
+            await stop_vfs_uds()
+        except Exception as _uds_exc:  # noqa: BLE001
+            logger.warning("[VFS-UDS] listener 关闭失败: %s", _uds_exc)
+
         # R5c：先取消/结清本 app 的 run task（未确认完成一律 unknown），
         # 再关闭其余后台任务；顺序保证 run task 不会在 supervisor 之外被先杀掉。
         try:
