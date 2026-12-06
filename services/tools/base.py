@@ -430,6 +430,13 @@ class AgentToolsServiceBase:
           用的是默认值（不是从 DB 读到了默认值）。
         * **失败时抛** :class:`ConfigReadError`，绝不回落 ``DEFAULT_CONFIG`` 冒充成功；
           调用方必须把失败表达出来。
+
+        P0（配置串读）：``channels/{channel}/`` 行必须按 ``agent_hash`` 命名空间
+        过滤。此前不带 ``agent_hash`` 条件，所有用户的同名渠道行都会被 ``.all()``
+        读到并互相覆盖 —— 两个用户各有一条 ``channels/web/deep_thinking`` 时，
+        读取结果取决于行顺序，表现为「保存成功、刷新又变回别人的值」。
+        ``AgentConfig`` 没有 ``user_id`` 列，归属经 ``AgentProfile.user_id`` 建立，
+        因此命名空间就是 ``agent_hash``。
         """
         from models.database import AgentConfig, SessionLocal
 
@@ -479,9 +486,20 @@ class AgentToolsServiceBase:
 
             if channel:
                 channel_prefix = f"channels/{channel}/"
-                channel_configs = db.query(AgentConfig).filter(
+                channel_query = db.query(AgentConfig).filter(
                     AgentConfig.key.like(f"{channel_prefix}%"),
-                ).all()
+                )
+                # 只读本 Agent 的渠道行（无 agent_hash 的遗留/全局渠道行不参与，
+                # 否则又会变成跨用户共享）。
+                if self.agent_hash:
+                    channel_query = channel_query.filter(
+                        AgentConfig.agent_hash == self.agent_hash
+                    )
+                else:
+                    channel_query = channel_query.filter(
+                        AgentConfig.agent_hash.is_(None)
+                    )
+                channel_configs = channel_query.all()
                 for cfg in channel_configs:
                     original_key = cfg.key.replace(channel_prefix, "")
                     if cfg.value:
