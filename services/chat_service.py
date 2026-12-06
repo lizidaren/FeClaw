@@ -19,7 +19,9 @@
 import asyncio
 import json
 import logging
+import re
 import sys
+import threading
 import time
 import uuid
 import warnings
@@ -183,9 +185,61 @@ def _terminal_outcome_from_step(step) -> Optional[Dict[str, Any]]:
 
 
 # VFS 文件内容缓存 { path: (content, expiry_timestamp) }
-# 避免每次对话都从 COS 重新读取静态文件
+# 避免每次对话都从 COS 重新读取静态文件。
+# 注意：TTL 只是兜底；任何写入必须走 invalidate_vfs_cache() 立即失效，
+# 否则「刚写进 memory.md，新会话却看不到」会一直复现（M-1）。
 _VFS_FILE_CACHE: Dict[str, tuple] = {}  # key="{agent_hash}:{path}"
-_VFS_CACHE_TTL = 60  # 缓存存活秒数
+_VFS_CACHE_TTL = 60  # 缓存存活秒数（仅兜底，写入应立即失效）
+_VFS_CACHE_LOCK = threading.Lock()
+
+
+def _normalize_vfs_cache_path(path: str) -> str:
+    """把缓存路径归一成不含前导 / 的形式，统一读写两侧的 key 形态。"""
+    return (path or "").replace("\\", "/").strip().lstrip("/")
+
+
+def _vfs_cache_key(agent_hash: str, path: str) -> str:
+    return f"{agent_hash}:{_normalize_vfs_cache_path(path)}"
+
+
+def invalidate_vfs_cache(agent_hash: Optional[str] = None, path: Optional[str] = None) -> int:
+    """立即清除 system prompt 的 VFS 读缓存（写路径调用）。
+
+    M-1 根因：``_VFS_FILE_CACHE`` 只在读路径填充、写路径从不失效，写入
+    ``memory.md`` / ``user.md`` 后最长 60s 内新会话仍读到旧内容。本函数由
+    ``VirtualFileSystem.echo``（file_write / 画像 / 会话笔记 / 管理 API 写）
+    在落盘成功后调用，保证同一进程内下一次读立即拿到新值。
+
+    Args:
+        agent_hash: 目标 Agent；为 None 时只按 path 清理。
+        path: VFS 路径（如 ``/workspace/agent/memory.md``）；为 None 时清理该
+            Agent 的全部缓存。
+
+    Returns:
+        实际删除的缓存条数。
+    """
+    removed = 0
+    with _VFS_CACHE_LOCK:
+        if path is None:
+            if agent_hash:
+                prefix = f"{agent_hash}:"
+                keys = [k for k in _VFS_FILE_CACHE if k.startswith(prefix)]
+            else:
+                keys = list(_VFS_FILE_CACHE)
+        elif agent_hash:
+            keys = [_vfs_cache_key(agent_hash, path)]
+        else:
+            normalized = _normalize_vfs_cache_path(path)
+            keys = [k for k in _VFS_FILE_CACHE if k.split(":", 1)[-1] == normalized]
+        for key in keys:
+            if _VFS_FILE_CACHE.pop(key, None) is not None:
+                removed += 1
+    if removed:
+        logger.debug(
+            "[ChatService] VFS cache invalidated: agent=%s path=%s removed=%s",
+            agent_hash, path, removed,
+        )
+    return removed
 
 
 @contextmanager
@@ -228,6 +282,60 @@ def _has_meaningful_content(text: str) -> bool:
     placeholders = {'暂无记录', '暂无信息', ''}
     content_lines = [l for l in content_lines if l not in placeholders]
     return len(content_lines) > 0
+
+
+_MEMORY_PRIORITY_NOTE = """【记忆优先级】
+长期记忆（/workspace/agent/memory.md）是权威来源；【用户信息】只是用户画像，非权威。
+同一事实同时出现在两处时，一律以【长期记忆】为准；服务端已省略【用户信息】中与
+长期记忆重复或冲突的条目。不要在两份来源之间自行挑选或猜测。"""
+
+
+def _prompt_line_key(line: str) -> str:
+    """提取一行事实的归一化键，用于跨文件去重。
+
+    ``- 暗号：MEM-A111`` 与 ``- 暗号：MEM-B222`` 视为同一事实键 ``暗号``；
+    没有冒号的行则退化为整行文本。标题行不参与去重（保留结构）。
+    """
+    text = (line or "").strip()
+    if not text or text.startswith("#"):
+        return ""
+    text = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", text).strip()
+    for sep in ("：", ":"):
+        if sep in text:
+            head, _, tail = text.partition(sep)
+            head = head.strip()
+            if 0 < len(head) <= 40 and tail.strip():
+                return head.casefold()
+    return text.casefold()
+
+
+def _dedupe_user_profile(user_content: str, memory_content: str):
+    """按「长期记忆优先」去重用户画像，返回 (去重后的画像, 被省略的行)。
+
+    M-2：memory.md 与 user.md 同时含不同事实时，此前两份都注入、服务端不仲裁，
+    模型有时答 memory、有时答 user。这里按事实键把画像里已被长期记忆覆盖的
+    条目直接省略，再在 prompt 里显式声明优先级，消除模型的自由选择空间。
+    """
+    if not user_content:
+        return user_content, []
+    memory_keys = {
+        _prompt_line_key(line)
+        for line in (memory_content or "").splitlines()
+    }
+    memory_keys.discard("")
+    if not memory_keys:
+        return user_content, []
+
+    kept, removed = [], []
+    for line in user_content.splitlines():
+        key = _prompt_line_key(line)
+        if key and key in memory_keys:
+            stripped = line.strip()
+            if stripped:
+                removed.append(stripped)
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip(), removed
 
 
 def _aggregate_tool_calls(structured_events: Optional[List[Dict[str, Any]]]):
@@ -905,19 +1013,20 @@ class ChatService:
         if identity_content:
             parts.append(f"【身份配置】\n{identity_content}")
 
-        # 读取用户信息
-        if user_content:
-            parts.append(f"【用户信息】\n{user_content}")
-
-            # 检查并注入画像摘要
-            try:
-                from services.user_profile_service import UserProfileService
-                if UserProfileService.has_learning_profile(user_content):
-                    injection = UserProfileService.build_injection(user_content)
-                    if injection:
-                        parts.append(injection)
-            except Exception as e:
-                logger.debug(f"[ChatService] User profile injection skipped: {e}")
+        # 用户画像（M-2）：不再先于长期记忆注入。若 memory.md 有实质内容，
+        # 先按事实键去掉画像里被长期记忆覆盖的条目，稍后在【长期记忆】之后
+        # 统一注入，并显式声明「长期记忆优先」。
+        effective_user_content = user_content
+        if (user_content and memory_content
+                and _has_meaningful_content(memory_content)):
+            effective_user_content, _profile_omitted = _dedupe_user_profile(
+                user_content, memory_content
+            )
+            if _profile_omitted:
+                logger.info(
+                    "[ChatService] user.md 中 %d 条事实已由 memory.md 覆盖并省略",
+                    len(_profile_omitted),
+                )
 
         # 读取长期记忆（跳过纯标题的空模板）
         if memory_content and _has_meaningful_content(memory_content):
@@ -948,6 +1057,28 @@ class ChatService:
 - 用户偏好、重要决策、修正反馈、任务状态
 保持简洁，按标题分类，不要保存代码路径或临时对话状态。
 """)
+
+        # M-2：memory.md 与 user.md 同时有实质内容时，显式声明长期记忆优先；
+        # 画像里的冲突/重复条目已在上面按事实键省略，模型不需要也不应该在
+        # 两份来源之间「碰运气」。
+        if (memory_content and _has_meaningful_content(memory_content)
+                and effective_user_content
+                and _has_meaningful_content(effective_user_content)):
+            parts.append(_MEMORY_PRIORITY_NOTE)
+
+        # 用户画像：排在【长期记忆】之后注入（非权威来源）。
+        if (effective_user_content or "").strip():
+            parts.append(f"【用户信息】\n{effective_user_content}")
+
+            # 检查并注入画像摘要
+            try:
+                from services.user_profile_service import UserProfileService
+                if UserProfileService.has_learning_profile(effective_user_content):
+                    injection = UserProfileService.build_injection(effective_user_content)
+                    if injection:
+                        parts.append(injection)
+            except Exception as e:
+                logger.debug(f"[ChatService] User profile injection skipped: {e}")
 
         # 会话笔记（自动记录，按需读取）
         session_note_path = "/workspace/agent/session_memory.md"
@@ -1061,19 +1192,24 @@ class ChatService:
         return None
 
     async def _read_vfs_files_async(self, *paths: str) -> Dict[str, Optional[str]]:
-        """并行读取多个 VFS 文件（带 60s TTL 缓存，key 含 agent_hash 防跨 Agent 泄露）"""
+        """并行读取多个 VFS 文件（带 TTL 缓存，key 含 agent_hash 防跨 Agent 泄露）。
+
+        写入路径（``VirtualFileSystem.echo``）会立即调用 ``invalidate_vfs_cache``，
+        因此 TTL 只兜底静态内容，不会让刚写好的 memory.md 在新会话里陈旧 60s。
+        """
         now = time.time()
 
         # 先检查缓存（带 agent_hash 前缀，防止不同 Agent 读到对方的文件）
         result = {}
         uncached = []
         for p in paths:
-            cache_key = f"{self.agent_hash}:{p}"
-            cached = _VFS_FILE_CACHE.get(cache_key)
-            if cached and cached[1] > now:
-                result[p] = cached[0]
-            else:
-                uncached.append(p)
+            cache_key = _vfs_cache_key(self.agent_hash, p)
+            with _VFS_CACHE_LOCK:
+                cached = _VFS_FILE_CACHE.get(cache_key)
+                if cached and cached[1] > now:
+                    result[p] = cached[0]
+                    continue
+            uncached.append(p)
 
         if not uncached:
             return result
@@ -1097,8 +1233,9 @@ class ChatService:
                 if raw:
                     content = raw.decode("utf-8", errors="ignore").strip()
                     if content:
-                        cache_key = f"{self.agent_hash}:{path}"
-                        _VFS_FILE_CACHE[cache_key] = (content, now + _VFS_CACHE_TTL)
+                        cache_key = _vfs_cache_key(self.agent_hash, path)
+                        with _VFS_CACHE_LOCK:
+                            _VFS_FILE_CACHE[cache_key] = (content, now + _VFS_CACHE_TTL)
                         return (path, content)
             except Exception as e:
                 logger.debug(f"[ChatService] VFS read error for {path}: {e}")

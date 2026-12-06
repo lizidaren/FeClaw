@@ -9,7 +9,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from models.database import get_db, User
+from models.database import get_db, User, AgentProfile
 from utils.auth import (
     get_current_user,
     decode_jwt_token,
@@ -144,17 +144,29 @@ async def get_memory_files(user: User = Depends(get_current_user), db: Session =
 async def get_memory(
     user_id: str,
     filename: Optional[str] = None,
+    agent_hash: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
     获取记忆文件内容
     如果不指定 filename，返回 memory.md 内容
+
+    M-3：读取 Agent 运行时命名空间（agents/<hash>/workspace/agent/memory.md）。
+    多 Agent 用户可用 ``?agent_hash=`` 明确指定；缺省取该用户的默认 Agent。
     """
     # 验证用户只能访问自己的数据
     if str(current_user.id) != str(user_id):
         raise HTTPException(status_code=403, detail="无权访问其他用户的数据")
-    content = get_memory_content(user_id, filename)
+    if agent_hash:
+        # 显式指定时必须属于该用户，避免跨用户读他人 Agent 记忆
+        owned = db.query(AgentProfile).filter(
+            AgentProfile.hash == agent_hash,
+            AgentProfile.user_id == int(user_id),
+        ).first()
+        if not owned:
+            raise HTTPException(status_code=404, detail="Agent not found for this user")
+    content = get_memory_content(user_id, filename, agent_hash=agent_hash)
     return MemoryContentResponse(
         user_id=str(user_id),
         filename=filename,

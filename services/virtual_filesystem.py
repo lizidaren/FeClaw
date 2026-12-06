@@ -1322,6 +1322,21 @@ class VirtualFileSystem:
             if lock_acquired:
                 locker.release(self.user_id or "", cos_key, lock_owner)
 
+            # M-1：写路径必须立即失效 ChatService 的 system prompt 读缓存。
+            # memory.md / user.md 等文件写完若只等 60s TTL，用户切到新会话会
+            # 「刚记住却答不知道」。这里以 cos_key 反推 VFS 路径，覆盖 file_write、
+            # 用户画像、会话笔记蒸馏、bash 重定向等所有经 VFS 的写入。
+            try:
+                from services.chat_service import invalidate_vfs_cache
+                if cos_key.startswith(self.base_path):
+                    rel_path = cos_key[len(self.base_path):]
+                else:
+                    rel_path = path
+                invalidate_vfs_cache(self.agent_id, "/" + rel_path.lstrip("/"))
+            except Exception as cache_err:
+                # 缓存失效失败不能影响已经成功的写入
+                logger.debug(f"[VFS] VFS 读缓存失效失败: {cache_err}")
+
             # 写入成功后注册新版本
             try:
                 self.versioning.register_version(path, content.encode("utf-8"), 

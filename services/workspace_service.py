@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 from models.database import UserWorkspace, SessionLocal, AgentProfile
-from services.storage_service import get_storage_service
+from services.file_storage import create_file_storage
 from services.virtual_filesystem import VirtualFileSystem
 
 
@@ -38,8 +38,63 @@ DEFAULT_MEMORY_HEADER = """# 长期记忆
 
 
 def _get_vfs_for_user(user_id: str) -> VirtualFileSystem:
-    """获取用户的 VFS 实例"""
+    """获取用户级 VFS 实例（旧的 user_workspaces 命名空间，仅初始化/兼容用）。"""
     return VirtualFileSystem(user_id=str(user_id))
+
+
+# 运行时的长期记忆文件都在 Agent 命名空间下：
+#   feclaw/agents/<agent_hash>/workspace/agent/memory.md
+# 用户侧/管理侧 API 必须读同一命名空间，否则恒返回空串（M-3）。
+AGENT_MEMORY_FILE = "/workspace/agent/memory.md"
+AGENT_PROFILE_FILE = "/workspace/agent/user.md"
+AGENT_SESSION_MEMORY_FILE = "/workspace/agent/session_memory.md"
+_AGENT_MEMORY_FILES = {
+    "memory.md": AGENT_MEMORY_FILE,
+    "user.md": AGENT_PROFILE_FILE,
+    "session_memory.md": AGENT_SESSION_MEMORY_FILE,
+}
+
+
+def _get_agent_vfs_for_user(
+    user_id: str,
+    agent_hash: Optional[str] = None,
+    storage=None,
+) -> VirtualFileSystem:
+    """获取读取 Agent 运行时文件（memory.md/user.md）的 VFS。
+
+    运行时注入链路使用 ``VirtualFileSystem(agent_hash=...)``，物理路径为
+    ``agents/<hash>/workspace/agent/memory.md``。管理 API 此前误用
+    ``VirtualFileSystem(user_id=...)``（``user_workspaces/...``），导致永远读空。
+
+    Args:
+        user_id: 用户 ID
+        agent_hash: 可选的 Agent hash；缺省取该用户的默认 Agent
+        storage: 可选的存储后端（测试注入；缺省按当前部署自动选择）
+    """
+    storage = storage or create_file_storage()
+    agent_hash = agent_hash or _get_agent_hash_for_user(user_id)
+    if agent_hash:
+        # 显式传 user_id，避免 VFS 构造时再查一次 DB
+        return VirtualFileSystem(
+            user_id=str(user_id), agent_hash=agent_hash, storage=storage
+        )
+    # 没有任何 Agent 时退回旧命名空间，至少不抛错（返回空内容由调用方表达）
+    return VirtualFileSystem(user_id=str(user_id), storage=storage)
+
+
+def _agent_memory_vfs_path(filename: Optional[str]) -> Optional[str]:
+    """把记忆文件名映射到 Agent 命名空间下的 VFS 路径。
+
+    ``memory.md`` / ``user.md`` / ``session_memory.md`` 是 Agent 根目录文件；
+    其他名字视为 ``/workspace/agent/memory/`` 下的每日记忆文件。含路径分隔符
+    或 ``..`` 的名字直接拒绝（防目录穿越）。
+    """
+    name = (filename or "").strip()
+    if not name:
+        return AGENT_MEMORY_FILE
+    if "/" in name or "\\" in name or ".." in name:
+        return None
+    return _AGENT_MEMORY_FILES.get(name, f"/workspace/agent/memory/{name}")
 
 
 def _get_agent_hash_for_user(user_id: str) -> Optional[str]:
@@ -210,7 +265,8 @@ def sync_daily_memory_to_memory(user_id: str, db: Session) -> dict:
     将每日记忆文件合并到长期记忆文件
     """
     user_id = str(user_id)
-    vfs = _get_vfs_for_user(user_id)
+    # M-3：运行时只读 Agent 命名空间下的 memory.md，合并目标必须同源。
+    vfs = _get_agent_vfs_for_user(user_id)
 
     memory_dir_path = "/workspace/agent/memory"
     memory_file_path = "/workspace/agent/memory.md"
@@ -275,44 +331,77 @@ def sync_daily_memory_to_memory(user_id: str, db: Session) -> dict:
 
 def list_memory_files(user_id: str) -> List[dict]:
     """
-    列出用户的所有记忆文件（通过 VFS/COS）
+    列出用户的记忆文件（运行时 Agent 命名空间）
+
+    M-3：此前用 user_workspaces 命名空间列 ``agent/memory/`` 目录，恒返回
+    ``[]``；改为读取 ``agents/<hash>/workspace/agent/`` 下真实存在的
+    memory.md / user.md / session_memory.md，以及 memory/ 下的每日文件。
     """
     user_id = str(user_id)
-    vfs = _get_vfs_for_user(user_id)
+    vfs = _get_agent_vfs_for_user(user_id)
+    storage = vfs.storage
+    files: List[dict] = []
 
-    memory_dir = "/workspace/agent/memory"
-    files = []
+    def _add_file(vfs_path: str, name: str, size: int, mtime: str = ""):
+        files.append({
+            "name": name,
+            "path": vfs_path,
+            "size": int(size or 0),
+            "modified_at": mtime or datetime.utcnow().isoformat(),
+        })
 
+    # 1) Agent 根目录下的记忆文件（运行时真正被注入的）
+    for name, vfs_path in _AGENT_MEMORY_FILES.items():
+        try:
+            key = vfs.cos_key_for(vfs_path)
+            if not key:
+                continue
+            raw = storage.get_file_content(key)
+            if raw is not None:
+                _add_file(vfs_path, name, len(raw))
+        except Exception as e:
+            logger.warning(f"Failed to stat memory file {vfs_path}: {e}")
+
+    # 2) 每日记忆目录（/workspace/agent/memory/*.md）
     try:
-        dir_listing = vfs.ls(memory_dir, show_all=False)
-        if dir_listing:
-            for entry in dir_listing.split("  "):
-                name = entry.strip().rstrip("/")
-                if name and name.endswith(".md"):
-                    files.append({
-                        "name": name,
-                        "path": f"{memory_dir}/{name}",
-                        "size": 0,
-                        "modified_at": datetime.utcnow().isoformat(),
-                    })
+        memory_dir_key = vfs.cos_key_for("/workspace/agent/memory").rstrip("/") + "/"
+        for obj in storage.list_objects(memory_dir_key, max_keys=1000) or []:
+            key = obj.get("Key", "")
+            rel_path = key[len(memory_dir_key):] if key.startswith(memory_dir_key) else key
+            rel_path = rel_path.lstrip("/")
+            if not rel_path or "/" in rel_path or not rel_path.endswith(".md"):
+                continue
+            if rel_path == "memory.md":
+                continue
+            last_modified = obj.get("LastModified")
+            _add_file(
+                f"/workspace/agent/memory/{rel_path}",
+                rel_path,
+                obj.get("Size", 0),
+                str(last_modified) if last_modified else "",
+            )
     except Exception as e:
-        logger.warning(f"Failed to list memory files: {e}")
+        logger.warning(f"Failed to list daily memory files: {e}")
 
     return sorted(files, key=lambda x: x["name"])
 
 
-def get_memory_content(user_id: str, filename: Optional[str] = None) -> str:
+def get_memory_content(
+    user_id: str,
+    filename: Optional[str] = None,
+    agent_hash: Optional[str] = None,
+) -> str:
     """
-    获取记忆文件内容（通过 VFS/COS）
-    如果 filename 为 None，返回 memory.md 内容
+    获取记忆文件内容（Agent 运行时命名空间）
+
+    如果 filename 为 None，返回 memory.md 内容。
+    不存在的文件返回空串（与历史 API 语义一致，由调用方决定如何表达）。
     """
     user_id = str(user_id)
-    vfs = _get_vfs_for_user(user_id)
-
-    if filename:
-        memory_path = f"/workspace/agent/memory/{filename}"
-    else:
-        memory_path = "/workspace/agent/memory.md"
+    memory_path = _agent_memory_vfs_path(filename)
+    if memory_path is None:
+        return ""
+    vfs = _get_agent_vfs_for_user(user_id, agent_hash=agent_hash)
 
     content = vfs.cat(memory_path)
     if content and not content.startswith("Error"):
@@ -326,9 +415,9 @@ def is_workspace_initialized(user_id: str) -> bool:
     通过检查 memory.md 是否只包含默认内容来判断
     """
     user_id = str(user_id)
-    vfs = _get_vfs_for_user(user_id)
+    vfs = _get_agent_vfs_for_user(user_id)
 
-    content = vfs.cat("/workspace/agent/memory.md")
+    content = vfs.cat(AGENT_MEMORY_FILE)
     if not content or content.startswith("Error"):
         return False
 
@@ -349,23 +438,32 @@ def get_workspace_dir(user_id: str) -> str:
 
 def list_workspace_files(user_id: str) -> List[dict]:
     """
-    递归列出 workspace 目录下所有文件（不含 agent/ 目录）
+    递归列出 workspace 目录下所有文件
     返回文件信息（name, path, size, type, updated_at）
-    使用 COS 存储
+
+    M-3 修复：
+    - 使用 ``create_file_storage()``（本地/COS 自适应），此前 ``get_storage_service()``
+      在本地部署直接抛 ``ValueError`` → 路由 500；
+    - ``get_user_workspace_cos_prefix()`` 已经以 ``.../workspace/`` 结尾，不能再拼
+      一层 ``workspace/``（否则恒空）；
+    - 同时兼容返回完整 key（COS/LocalStorage）与相对 key。
     """
     user_id = str(user_id)
     cos_prefix = get_user_workspace_cos_prefix(user_id)
-    prefix = f"{cos_prefix}workspace/"
+    prefix = cos_prefix
 
-    storage = get_storage_service()
-    objects = storage.list_objects(prefix)
+    storage = create_file_storage()
+    objects = storage.list_objects(prefix) or []
 
     files = []
     for obj in objects:
-        key = obj['Key']
+        key = obj.get('Key', '')
+        if not key.startswith(prefix):
+            # 某些后端返回相对 key：补回前缀后再切
+            key = prefix + key.lstrip("/")
         # 提取相对路径（去掉前缀）
         rel_path = key[len(prefix):]
-        if not rel_path:  # 跳过目录本身
+        if not rel_path or rel_path.endswith("/"):  # 跳过目录本身
             continue
 
         filename = os.path.basename(rel_path)
@@ -406,9 +504,10 @@ def get_workspace_file(user_id: str, rel_path: str) -> Optional[dict]:
         return None
 
     cos_prefix = get_user_workspace_cos_prefix(user_id)
-    key = f"{cos_prefix}workspace/{rel_path}"
+    # cos_prefix 已含 workspace/，此处只拼相对路径（/me/file/agent/memory.md）
+    key = f"{cos_prefix}{rel_path}"
 
-    storage = get_storage_service()
+    storage = create_file_storage()
     content_bytes = storage.get_file_content(key)
 
     if content_bytes is None:
@@ -441,11 +540,13 @@ def update_workspace_file(user_id: str, rel_path: str, content: str) -> Optional
         return None
 
     cos_prefix = get_user_workspace_cos_prefix(user_id)
-    key = f"{cos_prefix}workspace/{rel_path}"
+    key = f"{cos_prefix}{rel_path}"
 
-    storage = get_storage_service()
+    storage = create_file_storage()
     content_bytes = content.encode('utf-8')
     storage.put_object(key, content_bytes)
+    # 管理侧改 memory.md/user.md 后也要立即失效 system prompt 读缓存（M-1）
+    _invalidate_prompt_cache_for_write(user_id, rel_path)
 
     return {
         "name": os.path.basename(rel_path),
@@ -468,7 +569,25 @@ def delete_workspace_file(user_id: str, rel_path: str) -> bool:
         return False
 
     cos_prefix = get_user_workspace_cos_prefix(user_id)
-    key = f"{cos_prefix}workspace/{rel_path}"
+    key = f"{cos_prefix}{rel_path}"
 
-    storage = get_storage_service()
-    return storage.delete_file_by_key(key)
+    storage = create_file_storage()
+    deleted = storage.delete_file_by_key(key)
+    if deleted:
+        _invalidate_prompt_cache_for_write(user_id, rel_path)
+    return deleted
+
+
+def _invalidate_prompt_cache_for_write(user_id: str, rel_path: str) -> None:
+    """写/删 Agent 记忆相关文件后立即失效 ChatService 的读取缓存。"""
+    normalized = (rel_path or "").replace("\\", "/").lstrip("/")
+    if not normalized.startswith("agent/"):
+        return
+    try:
+        agent_hash = _get_agent_hash_for_user(user_id)
+        if not agent_hash:
+            return
+        from services.chat_service import invalidate_vfs_cache
+        invalidate_vfs_cache(agent_hash, f"/workspace/{normalized}")
+    except Exception as e:
+        logger.debug(f"[Workspace] 记忆缓存失效失败: {e}")

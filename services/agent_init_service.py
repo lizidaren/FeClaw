@@ -528,16 +528,12 @@ class AgentInitService:
         # Agent 读取自 COS (workspace/agent/*.md)，配置页面也改为从 COS 读取。
         # 见 routers/agent_config.py
 
-        # 5. 创建默认 memory.md（memory/memory.md）
-        if self.storage:
-            memory_key = f"{vfs_base}memory/memory.md"
-            default_memory = f"# Agent {agent_hash} Memory\n\nCreated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            try:
-                self.storage.put_object(memory_key, default_memory.encode("utf-8"))
-                if "memory" not in vfs_dirs_created:
-                    vfs_dirs_created.append("memory")
-            except Exception as e:
-                logger.warning(f"Failed to create memory.md: {e}")
+        # 5. 不再创建 agents/<hash>/memory/memory.md（M-4）。
+        # 该文件自加入以来没有任何读取方：运行时注入、版本快照、管理 API 与
+        # 记忆同步都只认 workspace/agent/memory.md。保留一个「看起来像记忆、
+        # 实际永不生效」的第二路径只会让维护者改错文件。统一以
+        # workspace/agent/memory.md 为唯一长期记忆来源；存量部署里的旧文件
+        # 不主动删除（避免误删用户数据），但不再创建、也不再被任何链路读取。
 
         # 6. 更新 Agent 状态
         agent.status = "initialized"
