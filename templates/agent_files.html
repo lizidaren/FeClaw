@@ -694,7 +694,12 @@
         async function deleteFileByApi(path) {
             // S6：删除统一走服务端 DELETE /api/file（local / COS 同一实现）。
             // 前端不再持有 COS SDK 与 STS 凭证，也就不存在「按猜出来的后端走错路径」。
-            const res = await fetch('/api/file?path=' + encodeURIComponent(path), {
+            // P0：DELETE 同样必须带 agent_hash —— 单站点模式（/agent/{hash}/files）
+            // 的 Host 里没有 hash，get_authorized_agent_hash 只能从 query 解析；
+            // 缺参即 400「Invalid agent hash from domain」，删除 100% 失败。
+            // 与列表/读取/写入保持一致：hash 只从页面已有的 agentHash 取。
+            const hashParam = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
+            const res = await fetch('/api/file?path=' + encodeURIComponent(path) + hashParam, {
                 method: 'DELETE'
             });
             if (!res.ok) {
