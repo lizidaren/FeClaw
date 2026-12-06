@@ -951,18 +951,25 @@
         }
 
         function saveAndClose() {
-            // 保持 overlay 在保存期间可见，右上角显示"保存中…"
-            var btns = document.querySelectorAll('.unsaved-actions button');
+            // P0：只锁「未保存确认框」里的按钮。`.unsaved-actions` 同时属于草稿恢复框
+            // （继续编辑/放弃草稿）与本框（保存/不保存/取消），全局选择器会把两框共
+            // 5 个按钮一起 disable，并把草稿框第一个 .btn-save-close 当成保存按钮改文案。
+            // 保持 overlay 在保存期间可见，保存按钮显示"保存中…"
+            var btns = document.querySelectorAll('#unsavedOverlay .unsaved-actions button');
+            var saveBtn = document.querySelector('#unsavedOverlay .unsaved-actions .btn-save-close');
+            function resetUnsavedButtons() {
+                btns.forEach(function(b) { b.disabled = false; });
+                if (saveBtn) saveBtn.textContent = '保存';
+            }
             btns.forEach(function(b) { b.disabled = true; });
-            var saveBtn = document.querySelector('.unsaved-actions .btn-save-close');
             if (saveBtn) saveBtn.textContent = '保存中…';
             // S5：saveFile 现在**返回是否真的保存成功**（它内部会 alert 失败原因，
             // 不再把异常吞成成功），据此决定关闭还是留在弹窗重试。
+            // P0：无论成功/失败（含意外异常）都必须在 finally 复位按钮与文案 ——
+            // 旧实现只有失败分支复位，一次成功保存后弹窗永久卡死，只能刷新页面。
             saveFile().then(function(ok) {
                 if (!ok) {
-                    btns.forEach(function(b) { b.disabled = false; });
-                    if (saveBtn) saveBtn.textContent = '保存';
-                    var p = document.querySelector('.unsaved-dialog p');
+                    var p = document.querySelector('#unsavedOverlay .unsaved-dialog p');
                     // T16：错误文本只用 textContent
                     if (p) p.textContent = '保存失败，请重试或选择不保存';
                     return;
@@ -971,7 +978,7 @@
                 editingFile = null;
                 document.getElementById('unsavedOverlay').classList.remove('active');
                 closeModalDirect();
-            });
+            }).finally(resetUnsavedButtons);
         }
 
         function closeModalDirect() {
