@@ -97,6 +97,21 @@ class Settings(BaseSettings):
     # 等待并发槽位的上限（秒）；超时后快速失败 ``llm_concurrency_limited``，
     # 绝不无限排队。<0 = 不设上限。
     LLM_CONCURRENCY_WAIT_TIMEOUT: float = 30.0
+    # ─── 半死连接发现 / 共享 client 重建（L-3：卡死后连接没被丢弃）──────────
+    # 真机实测：每 4–5 条顺序对话必现 120s `llm_stream_timeout`，卡住时上游
+    # socket Recv-Q 恒定不读、Send-Q=0，超时后**下一条也 120s 失败**，再下一条
+    # 才恢复（每次事故 ≈ 2×120s）。根因是共享 httpx client（http2=True、连接
+    # 复用）里的一条半死连接被后续请求继续复用。
+    #
+    # 只包 ``client.send()``（等响应头 / 等 HTTP/2 流槽位）的短超时（秒），
+    # 必须显著小于 ``LLM_STREAM_IDLE_TIMEOUT``（120s）：
+    # 空闲上限是给「长回答块间静默」留的，不能用来发现半死连接。
+    # <=0 = 关闭短超时（回落到 min(整体剩余, 空闲上限)）。
+    LLM_STREAM_CONNECT_TIMEOUT: float = 30.0
+    # 连续多少次「连接层」失败后强制丢弃并重建共享 client。
+    # 1（默认）= 每次超时/传输异常立即重建（一条半死连接不该等到下一次事故）；
+    # N>1 = 连续 N 次才重建；<=0 = 只做有界失败、不重建（不推荐）。
+    LLM_CLIENT_REBUILD_AFTER_TIMEOUTS: int = 1
 
     # OAuth / OIDC Client 配置
     # 默认使用 FirstEntrancePlatform 兼容路径，可覆盖以接入任意 OIDC Provider
