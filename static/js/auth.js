@@ -26,7 +26,6 @@ const Auth = {
 
   // API 端点
   API_BASE: '/api/workspace',
-  VERIFY_TOTP_ENDPOINT: '/api/workspace/totp/verify',
   SESSION_PROBE_ENDPOINT: '/api/oauth/me',
   ADOPT_ENDPOINT: '/api/user/session',
   CSRF_COOKIE: 'feclaw_csrf',
@@ -648,101 +647,6 @@ const Auth = {
   },
 
   /**
-   * 就地验证 TOTP（当前页面验证，不跳转）
-   * @param {string} code - 6位验证码
-   * @param {string} agentHash - Agent 的 4–8 位 hash（可选，部分场景需要）
-   * @returns {Promise<{success: boolean, token?: string, error?: string}>}
-   */
-  async verifyTotp(code, agentHash = null) {
-    try {
-      // 构建请求体
-      // 注意：现有 API 需要 user_id，但我们可能没有
-      // 如果 URL 中有 agent_hash，可以用它来查找 user_id
-      const body = { code };
-
-      // 如果提供了 agentHash，加入请求（需要后端支持）
-      if (agentHash) {
-        body.agent_hash = agentHash;
-      }
-
-      const response = await fetch(this.VERIFY_TOTP_ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        // 保存 token
-        this.setToken(data.token);
-        if (data.user_id) {
-          this.setUser({ user_id: data.user_id });
-        }
-        return { success: true, token: data.token, expires_at: data.expires_at };
-      } else {
-        const errorData = await response.json().catch(() => ({ detail: '验证失败' }));
-        return { success: false, error: errorData.detail || '验证码无效或已过期' };
-      }
-    } catch (error) {
-      console.error('[Auth] verifyTotp error:', error);
-      return { success: false, error: '网络错误，请重试' };
-    }
-  },
-
-  /**
-   * 检查 URL 参数中的 TOTP 并验证
-   * URL 格式：?totp=XXXXXX 或 ?totp=XXXXXX&agent=ABCD
-   * @returns {Promise<{verified: boolean, error?: string}>}
-   */
-  async checkUrlTotp() {
-    const params = new URLSearchParams(window.location.search);
-    const totp = params.get('totp');
-    const agentHash = params.get('agent') || params.get('agent_hash');
-
-    if (!totp) {
-      return { verified: false };
-    }
-
-    console.log('[Auth] Found TOTP in URL:', totp, 'agent:', agentHash);
-
-    // 显示验证提示
-    this.showVerifyingOverlay();
-
-    try {
-      // 先尝试直接验证（如果 API 支持纯 TOTP 验证）
-      let result;
-
-      if (agentHash) {
-        // 使用 agent_hash + code 验证
-        result = await this.verifyWithAgent(agentHash, totp);
-      } else {
-        // 尝试使用现有的 verify API（可能需要 user_id）
-        // 这里我们假设后端可能扩展支持纯 code 验证
-        result = await this.verifyTotp(totp);
-      }
-
-      if (result.success) {
-        // 清除 URL 参数中的 TOTP（避免重复验证）
-        this.clearUrlParams(['totp', 'agent', 'agent_hash']);
-
-        // 隐藏验证提示
-        this.hideVerifyingOverlay();
-
-        return { verified: true };
-      } else {
-        this.hideVerifyingOverlay();
-        this.showError(result.error || '验证失败');
-
-        return { verified: false, error: result.error };
-      }
-    } catch (error) {
-      this.hideVerifyingOverlay();
-      console.error('[Auth] checkUrlTotp error:', error);
-      return { verified: false, error: '验证过程出错' };
-    }
-  },
-
-  /**
    * 使用 Agent hash + TOTP 验证
    * （调用 Agent TOTP 验证 API）
    * @param {string} agentHash - Agent 的 4–8 位 hash
@@ -799,29 +703,6 @@ const Auth = {
     }
 
     return null;
-  },
-
-  /**
-   * 确保已登录（用于页面初始化）
-   * 流程：检查 session → 如果未登录且 URL 有 TOTP → 验证 → 如果验证失败 → 跳转登录
-   * @returns {Promise<boolean>} 是否已登录
-   */
-  async ensureAuthenticated() {
-    // 1. 检查现有 session
-    const { loggedIn } = await this.checkSession();
-    if (loggedIn) {
-      return true;
-    }
-
-    // 2. 检查 URL 参数中的 TOTP
-    const { verified } = await this.checkUrlTotp();
-    if (verified) {
-      return true;
-    }
-
-    // 3. 未登录且无有效 TOTP，跳转登录
-    this.redirectToLogin();
-    return false;
   },
 
   // ========== Token 管理（T18a：只读兼容，不再写入）==========

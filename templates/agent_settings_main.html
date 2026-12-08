@@ -201,6 +201,7 @@
             <option value="profile">Agent 信息</option>
             <option value="config">配置管理</option>
             <option value="wechat">微信绑定</option>
+            <option value="share">分享 Agent</option>
             <option value="totp">TOTP 权限码</option>
             <option value="sessions">会话管理</option>
         </select>
@@ -211,6 +212,7 @@
             <div class="sidebar-item active" data-section="profile" onclick="switchSection('profile')">👤 Agent 信息</div>
             <div class="sidebar-item" data-section="config" onclick="switchSection('config')">⚙️ 配置管理</div>
             <div class="sidebar-item" data-section="wechat" onclick="switchSection('wechat')">💬 微信绑定</div>
+            <div class="sidebar-item" data-section="share" onclick="switchSection('share')">🔗 分享 Agent</div>
             <div class="sidebar-item" data-section="totp" onclick="switchSection('totp')">🔑 TOTP 权限码</div>
             <div class="sidebar-item" data-section="sessions" onclick="switchSection('sessions')">💬 会话管理</div>
         </div>
@@ -341,14 +343,15 @@
                 </div>
             </div>
 
-            <!-- ===== Section: TOTP ===== -->
-            <div class="section" id="section-totp">
-                <h2>🔑 TOTP 权限码</h2>
-                <!-- ===== TOTP 分享链接 ===== -->
-                <div style="margin-bottom:24px;">
-                    <h3 style="display:flex;align-items:center;gap:8px;margin-bottom:16px;font-size:16px;">🔗 分享此 Agent</h3>
+            <!-- ===== Section: Share ===== -->
+            <!-- T-3：分享链接不是 TOTP，独立成 section（此前错放在 TOTP 里） -->
+            <div class="section" id="section-share">
+                <h2>🔗 分享此 Agent</h2>
+                <div class="card">
+                    <h3>生成分享链接</h3>
                     <p style="color:#888;font-size:13px;margin-bottom:12px;">
-                        生成一个分享链接，发送给对方即可授权访问此 Agent 控制台，无需共享账号密码。
+                        生成该 Agent 的子域登录链接，发送给对方后，对方用你在 Authenticator 中看到的 6 位验证码登录，
+                        无需共享账号密码。
                     </p>
                     <button class="btn btn-primary" onclick="generateShareLink()" id="genShareBtn">生成分享链接</button>
                     <div id="shareLinkResult" style="display:none;margin-top:10px;padding:12px;background:#0f0f1a;border-radius:8px;">
@@ -356,10 +359,15 @@
                             <input type="text" id="shareLinkInput" readonly aria-label="分享链接" style="flex:1;padding:8px 10px;background:#1a1a2e;border:1px solid #2a2a4a;border-radius:6px;color:#667eea;font-size:13px;">
                             <button class="btn btn-sm btn-outline" onclick="copyShareLink()" style="white-space:nowrap;">复制</button>
                         </div>
-                        <p style="color:#888;font-size:12px;">扫码登录 <span id="shareCode" style="color:#e0e0e0;font-weight:600;"></span> · 5 分钟内有效</p>
+                        <p style="color:#888;font-size:12px;">二维码为 Authenticator 绑定码，请勿转发给他人；验证码 5 分钟内有效</p>
+                        <div style="text-align:center;"><span id="shareCode"></span></div>
                     </div>
                 </div>
+            </div>
 
+            <!-- ===== Section: TOTP ===== -->
+            <div class="section" id="section-totp">
+                <h2>🔑 TOTP 权限码</h2>
                 <!-- ===== TOTP 登录 ===== -->
                 <div>
                     <h3 style="display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:16px;">🔑 TOTP 权限码登录</h3>
@@ -781,23 +789,7 @@
             else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
         });
 
-        // ===== TOTP =====
-        async function loadTotp() {
-            try {
-                const res = await Auth.fetch('/api/agent/info?agent_hash=' + agentHash);
-                if (res.ok) {
-                    const data = await res.json();
-                    if (data.totp_secret) {
-                        // 使用服务端生成的 QR data URL
-                        if (data.totp_qr_data_url) {
-                            document.getElementById('totpQRContainer').innerHTML = '<img src="' + data.totp_qr_data_url + '" style="width:180px;height:180px;border-radius:8px;" alt="TOTP QR Code">';
-                        }
-                        document.getElementById('totpQRHash').textContent = 'Agent: ' + agentHash;
-                    }
-                }
-            } catch(e) { console.error('Failed to load TOTP info:', e); }
-        }
-
+        // ===== Share =====
         // F5：复制分享链接 —— clipboard API 不可用/失败时降级 execCommand('copy')，并给出可见反馈
         function copyShareLink() {
             const input = document.getElementById('shareLinkInput');
@@ -849,7 +841,7 @@
                     if (data.qr_data_url) {
                         codeEl.innerHTML = '<img src="' + data.qr_data_url + '" style="width:120px;height:120px;border-radius:8px;vertical-align:middle;" alt="TOTP QR">';
                     } else {
-                        codeEl.textContent = '(扫码登录)';
+                        codeEl.textContent = '（未生成绑定二维码）';
                     }
                     document.getElementById('shareLinkResult').style.display = 'block';
                     showToast('分享链接已生成');
@@ -860,6 +852,23 @@
                 showToast('生成失败: ' + e.message, true);
             }
             btn.disabled = false; btn.textContent = '生成分享链接';
+        }
+
+        // ===== TOTP =====
+        async function loadTotp() {
+            try {
+                const res = await Auth.fetch('/api/agent/info?agent_hash=' + agentHash);
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.totp_secret) {
+                        // 使用服务端生成的 QR data URL
+                        if (data.totp_qr_data_url) {
+                            document.getElementById('totpQRContainer').innerHTML = '<img src="' + data.totp_qr_data_url + '" style="width:180px;height:180px;border-radius:8px;" alt="TOTP QR Code">';
+                        }
+                        document.getElementById('totpQRHash').textContent = 'Agent: ' + agentHash;
+                    }
+                }
+            } catch(e) { console.error('Failed to load TOTP info:', e); }
         }
 
         async function testTotp() {

@@ -525,7 +525,7 @@ class TOTPGenerateResponse(BaseModel):
 
 # Q19/C2: /api/totp/verify 限流（IP + agent_hash 双维度，防 6 位码在线爆破）
 # FIX-A：限流下沉到 services/rate_limiter.py 单点（SlidingWindowLimiter），
-# 孪生端点 /api/workspace/totp/verify 等所有调用方自动继承同一桶。
+# 所有调用方自动继承同一桶（T-1 已删除孪生端点 /api/workspace/totp/verify）。
 # 下列 `_totp_verify_*` 别名仅为向后兼容（tests/test_q19_security.py 直接 import）。
 from services.rate_limiter import totp_verify_limiter as _totp_verify_limiter
 
@@ -545,6 +545,14 @@ async def verify_totp(request: TOTPVerifyRequest, req: Request):
     Q20/H10：TOTP 登录成功后由服务端下发 HttpOnly 会话 cookie（此前靠前端
     `document.cookie` 写同名 cookie，令 HttpOnly 失效）。前端仍从响应体拿 token
     存 localStorage 用于 Authorization 头。
+
+    T-2：cookie **名字必须与读侧对称** —— 读侧（`_get_token_from_request` /
+    `utils.agent_access.extract_agent_token`）在子域下优先取
+    `feclaw_jwt_totp_<host 中的 agent_hash>`。此前这里写的是 host-only
+    `feclaw_jwt`：生产子域部署下它不覆盖主域，但单主机部署（本机/主域
+    `/agent/<hash>/settings` 的「验证码测试」）会把全站会话 cookie 改写成
+    Agent 作用域的 totp 令牌（e2e-5 实测）。因此只写 per-agent cookie：
+    子域访问继续可用，且不再污染 `feclaw_jwt` 全局会话。
     """
     client_ip = req.client.host if req.client else "unknown"
     _totp_key = f"{client_ip}:{request.agent_hash}"
@@ -574,7 +582,7 @@ async def verify_totp(request: TOTPVerifyRequest, req: Request):
         _is_secure = _is_https
     resp = JSONResponse(content=TOTPVerifyResponse(**result).model_dump())
     resp.set_cookie(
-        key="feclaw_jwt",
+        key=f"feclaw_jwt_totp_{request.agent_hash}",
         value=result["token"],
         httponly=True,
         secure=_is_secure,

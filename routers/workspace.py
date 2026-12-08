@@ -4,7 +4,7 @@
 """
 
 from typing import Optional, List
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Request
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -30,8 +30,6 @@ from services.workspace_service import (
     update_workspace_file,
     delete_workspace_file,
 )
-from services.totp_service import totp_service
-from services.rate_limiter import totp_verify_limiter
 from services.file_storage import create_file_storage as s
 from utils.csrf import csrf_protect
 
@@ -241,75 +239,6 @@ async def delete_file(
     if not success:
         raise HTTPException(status_code=404, detail="File not found or invalid path")
     return {"status": "deleted", "path": path}
-
-
-# ==================== TOTP 鉴权 API ====================
-
-class TOTPGenerateResponse(BaseModel):
-    code: str
-    message: str
-    expires_in: int  # 秒
-
-
-class TOTPVerifyRequest(BaseModel):
-    user_id: str
-    code: str
-
-
-class TOTPVerifyResponse(BaseModel):
-    token: str
-    expires_at: str
-    user_id: int
-
-
-@router.post("/totp/generate", response_model=TOTPGenerateResponse)
-async def generate_totp(
-    user: User = Depends(get_current_user),
-    _csrf: None = Depends(csrf_protect),
-):
-    """
-    生成 TOTP 登录码（Agent 调用）
-    
-    用户向 Agent 请求登录码，Agent 调用此接口生成
-    """
-    code, totp_id = totp_service.generate(str(user.id))
-    return TOTPGenerateResponse(
-        code=code,
-        message=f"您的登录码是 {code}，有效期 5 分钟。请在 https://feclaw.firstentrance.net 输入。",
-        expires_in=300
-    )
-
-
-@router.post("/totp/verify", response_model=TOTPVerifyResponse)
-async def verify_totp(request: TOTPVerifyRequest, req: Request):
-    """
-    验证 TOTP 并签发 JWT
-
-    静态网站调用此接口验证用户输入的登录码。
-
-    FIX-A（审计 §6 N1）：这是 `/api/totp/verify` 的孪生端点，此前**匿名 + 零限流**，
-    6 位码爆破可绕过主端点的限流。前端 `static/js/auth.js`（`VERIFY_TOTP_ENDPOINT`）
-    仍指向它 ⇒ 不删除，改为挂上同一限流器（IP + agent_hash，与主端点共享同一桶）。
-    签发的令牌由 `verify_agent_totp` 统一改为 `typ=totp`（Agent 作用域），不再签发
-    全站会话令牌 —— 这是本端点的「鉴权」收敛：登录靠 6 位码 + 限流，令牌本身受限。
-    """
-    client_ip = req.client.host if req.client else "unknown"
-    # request.user_id 实为 agent_hash（历史命名），限流 key 与主端点一致：IP:agent_hash
-    _totp_key = f"{client_ip}:{request.user_id}"
-    if totp_verify_limiter.is_limited(_totp_key):
-        # L-2：429 带 Retry-After（窗口剩余秒数），与 /api/totp/verify 同口径。
-        _retry_after = max(1, int(totp_verify_limiter.retry_after_seconds(_totp_key)))
-        raise HTTPException(
-            status_code=429,
-            detail="尝试次数过多，请稍后再试",
-            headers={"Retry-After": str(_retry_after)},
-        )
-
-    # 验证 TOTP
-    result = totp_service.verify_agent_totp(request.user_id, request.code)
-    if not result:
-        raise HTTPException(status_code=401, detail="Invalid or expired code")
-    return TOTPVerifyResponse(**result)
 
 
 # ==================== JWT 鉴权辅助函数 ====================
