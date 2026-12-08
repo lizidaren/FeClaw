@@ -115,6 +115,36 @@ DEFAULT_BOOTSTRAP = """# BOOTSTRAP.md - 让我们进行一些初始化
 """
 
 
+def agent_is_configured(agent, has_persona_content: bool = False) -> bool:
+    """P1-D4：「这个 Agent 是否已配置」的**唯一判据**（页面闸门与读接口共用）。
+
+    两处历史口径不一致，导致「配置页刚保存成功（GET /config 里 configured=true），
+    转头访问 /agent/<h>/settings 又被 302 弹回 /configure」：
+
+      * `routers/feclaw_domain.py::_check_agent_configured` 只认 `configured_at`
+        （配置页写入的时间戳）；
+      * `routers/agent_config.py::load_agent_config` 认「VFS/DB 里有内容」。
+
+    统一为同一条判据（二者取或，顺序即成本顺序）：
+
+      1. `configured_at` 非空 —— 配置页保存过，零 I/O，命中即返回；
+      2. 否则看 VFS 的 `soul.md` / `identity.md` / `user.md` 是否至少一个非空
+         —— 那是配置页与初始化写入的权威内容。
+
+    为什么必须带上第 2 条（而不是只在 configure 里写 configured_at）：
+    存量部署里大量 `status=initialized` 但 `configured_at IS NULL` 的 Agent
+    （配置页上线前初始化过 / 通过 /api/agent/initialize 初始化过），只认
+    `configured_at` 会让它们**永远**被 302 弹回 /configure，而读接口同时说
+    「已配置」——正是本缺陷。带内容判断可以立刻修好存量数据，且不需要迁移、
+    不新增列、不动 status 语义。
+
+    `has_persona_content` 由调用方探测好后传入（本函数不做 I/O，保持可单测）。
+    """
+    if getattr(agent, "configured_at", None) is not None:
+        return True
+    return bool(has_persona_content)
+
+
 class AgentInitService:
     """Agent 初始化服务"""
 
@@ -492,6 +522,19 @@ class AgentInitService:
         vfs_dirs_created = []
 
         # 4. 创建 Agent 元数据文件（agents/{hash}/agent/）—— 5 个文件并行上传
+        #
+        # P0-D3（数据丢失）：这里曾经**无条件覆盖**这 5 个文件。触发路径是
+        #   创建 → 初始化失败（status=pending）→ 用户去 /configure 填 soul/identity/user
+        #   （直接写进 VFS）→ 点「重试初始化」→ 再走一遍 initialize_agent
+        #   → 用户刚保存的人格被 DEFAULT_SOUL / DEFAULT_IDENTITY / DEFAULT_USER
+        #   覆盖掉；memory.md 同理（已有长期记忆被清空）。
+        # persona（AgentConfig）早有 resolve_init_persona 保护，VFS 这五个文件没有。
+        #
+        # 现在改成「**已存在则跳过**」：
+        #   * 新建 Agent 时文件不存在 ⇒ 照旧写入默认值（不能改成「全都不写」）；
+        #   * 重试初始化 / 配置页已保存过 ⇒ 保留用户内容，只补齐缺失的文件。
+        # 读取失败（存储不可用）按「无法确认文件不存在」处理：跳过写入，宁可不补
+        # 文件也不冒覆盖用户数据的风险（失败只记 warning，不阻断初始化）。
         if self.storage:
             agent_files = {
                 "workspace/agent/BOOTSTRAP.md": DEFAULT_BOOTSTRAP,
@@ -501,10 +544,25 @@ class AgentInitService:
                 "workspace/agent/memory.md": DEFAULT_MEMORY_HEADER,
             }
 
-            def _upload_file(rel_path: str, content: str) -> Tuple[str, str]:
+            def _upload_file(rel_path: str, content: str) -> Tuple[str, str, bool]:
                 file_key = f"{vfs_base}{rel_path}"
+                try:
+                    existing = self.storage.get_file_content(file_key)
+                except Exception as read_err:
+                    logger.warning(
+                        f"Skipped agent metadata file {file_key}: "
+                        f"existence check failed ({read_err}); refusing to overwrite"
+                    )
+                    return rel_path, file_key, False
+                # FileStorage 契约：存在 → bytes，不存在 → None。
+                # 只有拿到真实内容（bytes/str）才算「已存在」；空文件也算存在
+                # （用户可能主动清空，仍不该被默认值填回去）。测试替身/MagicMock
+                # 之类不是存储内容，按「不存在」处理，保持「新建必写默认值」。
+                if isinstance(existing, (bytes, bytearray, str)):
+                    logger.info(f"Kept existing agent metadata file: {file_key}")
+                    return rel_path, file_key, False
                 self.storage.put_object(file_key, content.encode("utf-8"))
-                return rel_path, file_key
+                return rel_path, file_key, True
 
             with ThreadPoolExecutor(max_workers=5) as executor:
                 futures = {
@@ -513,9 +571,10 @@ class AgentInitService:
                 }
                 for future in as_completed(futures):
                     try:
-                        rel_path, file_key = future.result()
-                        logger.info(f"Created agent metadata file: {file_key}")
-                        # 记录目录（去重）
+                        rel_path, file_key, written = future.result()
+                        if written:
+                            logger.info(f"Created agent metadata file: {file_key}")
+                        # 记录目录（去重）：跳过已存在的文件也说明目录在用
                         dir_name = rel_path.split("/")[0]
                         if dir_name not in vfs_dirs_created:
                             vfs_dirs_created.append(dir_name)
@@ -795,6 +854,43 @@ class AgentInitService:
     def _get_vfs_base_path(self, user_id: int, agent_hash: str) -> str:
         """获取 Agent VFS base path"""
         return f"{settings.STORAGE_PREFIX}agents/{agent_hash}/"
+
+    # P0-D3 / P1-D4：配置页写入的三个人格文件（VFS 权威源，见 routers/agent_config.py）
+    PERSONA_VFS_FILES = ("soul.md", "identity.md", "user.md")
+
+    def has_persona_content(self, agent) -> bool:
+        """VFS 里 soul.md / identity.md / user.md 是否至少一个非空。
+
+        与 `routers/agent_config.py::load_agent_config` 的 `content_present` 同口径：
+        空白文件不计入（配置页允许只填其中一项，空文件不代表「配置过」）。
+
+        读取失败按「没有内容」处理（只记日志）：这是页面闸门的判定，读不到内容
+        时退回原有行为（继续要求用户去配置页），不能因为存储抖动就放行。
+        """
+        storage = self.storage
+        if not storage:
+            return False
+        base = self._get_vfs_base_path(getattr(agent, "user_id", 0), agent.hash)
+        for name in self.PERSONA_VFS_FILES:
+            file_key = f"{base}workspace/agent/{name}"
+            try:
+                content = storage.get_file_content(file_key)
+            except Exception as exc:
+                logger.warning(f"[configured] read failed {file_key}: {exc}")
+                continue
+            if content is None:
+                continue
+            # 同 initialize_agent 的「已存在」口径：只认真实内容（bytes/str），
+            # 测试替身等无法识别类型的返回值按「没有内容」处理。
+            if isinstance(content, (bytes, bytearray)):
+                text = content.decode("utf-8", "ignore")
+            elif isinstance(content, str):
+                text = content
+            else:
+                continue
+            if text.strip():
+                return True
+        return False
 
 
 # 全局实例

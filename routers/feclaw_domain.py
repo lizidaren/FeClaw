@@ -1622,12 +1622,33 @@ def _verify_agent_ownership(agent_hash: str, user_id: str) -> bool:
 
 
 def _check_agent_configured(agent_hash: str) -> bool:
-    """检查 Agent 是否已完成配置页保存"""
+    """检查 Agent 是否已完成配置（P0-D4：与 GET /api/agent/{h}/config 同一判据）。
+
+    旧实现只认 `agent.configured_at`，而读接口 `GET /api/agent/{h}/config` 认
+    「VFS/DB 里有内容」⇒ 两套语义。结果是：配置页刚保存（或 Agent 已被
+    `/api/agent/initialize` 初始化过、人格文件已在 VFS 里），读接口说
+    `configured=true`，但页面闸门仍 302 回 /configure，用户被困在配置页。
+
+    判据统一收敛到 `services.agent_init_service.agent_is_configured`：
+    `configured_at` 快路径优先（零 I/O），未命中才探测「有没有内容」——VFS 的
+    soul/identity/user 至少一个非空，或 AgentConfig 里的 persona 非空（与读接口
+    `content_present` 完全同口径），仅存量 `configured_at IS NULL` 的 Agent 走这条
+    慢路径。
+    """
     from models.database import SessionLocal, AgentProfile
+    from services.agent_init_service import agent_init_service, agent_is_configured
+
     db = SessionLocal()
     try:
         agent = db.query(AgentProfile).filter(AgentProfile.hash == agent_hash).first()
-        return agent is not None and agent.configured_at is not None
+        if agent is None:
+            return False
+        if agent_is_configured(agent):
+            return True
+        persona = agent_init_service._read_config_db(agent_hash, "persona", db=db) or ""
+        if persona.strip():
+            return True
+        return agent_is_configured(agent, agent_init_service.has_persona_content(agent))
     finally:
         db.close()
 

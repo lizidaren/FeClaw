@@ -136,9 +136,15 @@
         </div>
     </div>
     <script>
+        // P0-D6：agent hash 解析 = 子域优先、根路径兜底。
+        // 旧实现只看 `window.location.host`：单站点模式下（`/agent/<hash>`，host 为
+        // 平台域名/IP），这里恒为 null ⇒ 页面永远停在「加载中...」（白屏）。
+        // 与 templates/agent_settings_main.html 的 parseAgentHash 同一口径：
+        //   子域名模式 {hash}.feclaw...  → host 4–8 位 hex（走 Auth.parseAgentHash）
+        //   单站点模式 /agent/<hash>...  → location.pathname 兜底
         const host = window.location.host;
-        // 4–8 位 hex，统一走 Auth.parseAgentHash
-        const agentHash = Auth.parseAgentHash(host);
+        const pathMatch = window.location.pathname.match(/^\/agent\/([a-f0-9]{4,8})(?:\/|$)/i);
+        const agentHash = Auth.parseAgentHash(host) || (pathMatch ? pathMatch[1].toLowerCase() : null);
 
         // S3：服务端 status_label/status_tone 缺失时的兼容回退（只按 status 三值
         // 映射，不再用 configured_at 推断「运行中」）。
@@ -172,6 +178,10 @@
                         data.channels.map(c => c.name).join(', ') || '无';
                 })
                 .catch(e => console.error(e));
+        } else {
+            // 两条路径都解析不到（地址不对）时明确报错，不再无限停在「加载中...」
+            document.getElementById('agentHash').textContent = '未识别 Agent';
+            document.getElementById('agentName').textContent = '无法从当前地址解析 Agent';
         }
     </script>
 </body>

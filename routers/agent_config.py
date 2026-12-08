@@ -386,7 +386,15 @@ async def load_agent_config(
         text.strip() for text in (soul, identity, user_content, persona)
     )
     configured_at = getattr(agent, "configured_at", None)
-    configured = content_present or configured_at is not None
+    # P1-D4：`configured` 与页面闸门（routers/feclaw_domain._check_agent_configured）
+    # 共用同一个判据，不再出现「读接口说已配置、访问 /settings 又被 302」。
+    # 这里额外把 persona（AgentConfig）也算作内容：读接口的 source/message 本来就
+    # 认它，避免同一响应里 configured 与 source="db" 自相矛盾。
+    from services.agent_init_service import agent_is_configured
+    configured = agent_is_configured(
+        agent,
+        bool(soul.strip() or identity.strip() or user_content.strip() or persona.strip()),
+    )
 
     if read_failed:
         source = "error"

@@ -886,6 +886,18 @@
         });
 
         // ========== Agent info loading ==========
+        // P1-D5：状态文案统一映射（与 agent_dashboard.html / agent_settings_main.html
+        // 同一口径）。这里原先直接 `data.status` 输出后端枚举 —— 配置页会显示
+        // 「initialized」/「pending」这样的英文原值，而不是「运行中 / 待初始化」。
+        // 服务端派生值 `status_label` 存在时优先用（`/api/agent/info` 目前不带该字段，
+        // 所以本地映射是主路径，不能省）。
+        function agentStatusLabel(status) {
+            if (status === 'suspended') return '已暂停';
+            if (status === 'initialized') return '运行中';
+            if (status === 'pending') return '待初始化';
+            return '未知状态';
+        }
+
         async function loadAgentInfo() {
             // S8：会话只在 HttpOnly cookie 里（同源 fetch 自动携带），不手拼 Bearer
             try {
@@ -893,7 +905,8 @@
                 if (resp.ok) {
                     const data = await resp.json();
                     document.getElementById('agentName').textContent = data.name || '未命名';
-                    document.getElementById('agentStatus').textContent = data.status || '未知';
+                    document.getElementById('agentStatus').textContent =
+                        data.status_label || agentStatusLabel(data.status);
                 }
             } catch(e) {
                 console.error('Failed to load agent info', e);
