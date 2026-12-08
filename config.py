@@ -139,6 +139,19 @@ class Settings(BaseSettings):
     # 向量存储后端: "cos"（腾讯云）或 "numpy"（本地回退）
     VECTOR_STORAGE_BACKEND: str = "numpy"
 
+    # ── 语义检索相关度下限 / 索引线程（refactor fix-index-thread）──
+    # rerank 之后的**最终**相关度下限。实测（knowledge 模块 e2e）：完全不相关
+    # 的查询 top rerank ≈ 0.417，相关查询 ≈ 0.746。旧实现 rerank 后没有下限，
+    # 于是「不相关」也会返回 3 条弱相关结果。<=0 表示关闭该下限。
+    SEARCH_MIN_SCORE: float = 0.45
+    # 索引线程内语义分块的硬超时（秒）。跨事件循环复用 http client 时 httpcore
+    # 会**永久挂起**（不抛异常），`except` 兜不住，必须由 asyncio.wait_for 兜底；
+    # 到点回退非语义（Markdown/段落）分块，避免索引线程永久停在 running。
+    SEMANTIC_CHUNK_TIMEOUT: float = 60.0
+    # 上传/PUT 响应同步等待索引终态的上限（秒）。在预算内完成则直接返回
+    # indexed/skipped/error + reason；超时返回 running + 可查询路径（GET /api/file）。
+    INDEX_SYNC_WAIT_SECONDS: float = 1.5
+
     # ── 独立路径（R1b-B2：Runtime 显式注入；默认值保持现状，生产行为不变）──
     # 文件锁 SQLite：历史 services/file_locker.py 硬编码 /tmp/feclaw_file_locks.db
     # （Windows 实测写入 C:\tmp\feclaw_file_locks.db）。它用裸 sqlite3，不走

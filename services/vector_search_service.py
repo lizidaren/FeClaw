@@ -113,6 +113,15 @@ TEXTBOOK_SUBJECT_INDEXES = [
 ]
 
 
+def search_min_score() -> float:
+    """rerank 后的最终相关度下限（``SEARCH_MIN_SCORE``）。<=0 表示关闭。"""
+    try:
+        value = float(getattr(settings, "SEARCH_MIN_SCORE", 0.45))
+    except (TypeError, ValueError):
+        return 0.45
+    return value
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # VectorStorage 抽象基类
 # ═══════════════════════════════════════════════════════════════════════
@@ -1307,9 +1316,26 @@ class VectorSearchService:
             logger.warning("_route_subjects failed: %s, fallback to all indexes", e)
             return [], True
 
-    async def search_public_with_quality(self, query: str, top_k: int = 5, agent_hash: str = None, min_score: float = 0.0) -> List[dict]:
+    async def search_public_with_quality(
+        self,
+        query: str,
+        top_k: int = 5,
+        agent_hash: str = None,
+        min_score: float = 0.0,
+        min_rerank_score: Optional[float] = None,
+    ) -> List[dict]:
         """Multi-source quality search with Qwen-routed stratified sampling.
-        Returns results suitable for prompt injection."""
+        Returns results suitable for prompt injection.
+
+        Args:
+            min_score: 向量分**预过滤**下限（候选召回阶段，默认 0 = 不过滤）。
+            min_rerank_score: rerank 之后的**最终相关度下限**；``None`` 时取
+                ``settings.SEARCH_MIN_SCORE``（默认 0.45），``<=0`` 关闭。
+
+        I-2：旧实现 rerank 后没有下限，完全不相干的查询也会返回 3 条
+        （实测 top rerank≈0.417，相关查询≈0.746）。语义检索必须能说
+        「没有相关结果」，而不是把弱相关当答案注入 prompt。
+        """
         from services.rerank_service import RerankService
 
         # Run embedding and Qwen routing in parallel (independent tasks)
@@ -1401,6 +1427,20 @@ class VectorSearchService:
 
         reranker = RerankService()
         reranked = await reranker.rerank(query, all_docs, top_n=top_k)
+
+        floor = search_min_score() if min_rerank_score is None else float(min_rerank_score)
+        if floor and floor > 0:
+            kept = [
+                d for d in reranked
+                if float(d.get("rerank_score", d.get("score", 0)) or 0) >= floor
+            ]
+            if len(kept) != len(reranked):
+                logger.info(
+                    "search_public_with_quality: dropped %d/%d below relevance "
+                    "floor %.3f (query=%r)",
+                    len(reranked) - len(kept), len(reranked), floor, query[:40],
+                )
+            reranked = kept
         return reranked[:top_k]
 
     async def search_memory(self, query: str, top_k: int = 3) -> List[dict]:

@@ -1441,6 +1441,10 @@ async def search_all(
                 return {"status": "ok", "items": []}
 
             svc = VectorSearchService()
+            # I-2：相关度下限可配（rerank 分数量纲）。实测不相关查询 top≈0.417，
+            # 相关查询≈0.746；阈值过滤为空时必须说「无相关结果」而不是假 0 条。
+            from services.vector_search_service import search_min_score
+            min_rerank_score = search_min_score()
             tasks = []
             for agent in agents:
                 tasks.append(
@@ -1448,7 +1452,7 @@ async def search_all(
                         query=q,
                         top_k=limit,
                         agent_hash=agent.hash,
-                        min_score=0.05,
+                        min_rerank_score=min_rerank_score,
                     )
                 )
             results_list = await asyncio.wait_for(
@@ -1480,6 +1484,16 @@ async def search_all(
             unavailable = svc.embedding_unavailable_status()
             if not items and unavailable:
                 return {**unavailable, "items": []}
+            if not items:
+                message = "无相关结果"
+                if min_rerank_score > 0:
+                    message += f"（低于相关度下限 {min_rerank_score:g}）"
+                return {
+                    "status": "ok",
+                    "items": [],
+                    "message": message,
+                    "reason": f"min_score={min_rerank_score:g}",
+                }
             return {"status": "ok", "items": items[:limit]}
         except asyncio.TimeoutError:
             return {"status": "timeout", "items": []}

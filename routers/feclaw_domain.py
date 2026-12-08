@@ -661,26 +661,81 @@ def _is_public_path(path: str) -> bool:
     return path == "public" or path.startswith("public/")
 
 
-def _schedule_vfs_index(agent_hash: str, path: str) -> Optional[dict]:
-    """写入可索引文本后触发后台向量索引（P0-2）。
+def _vfs_index_status_url(path: str) -> str:
+    """索引终态的查询路径（复用现有 GET /api/file，不新增路由）。"""
+    from urllib.parse import quote as _quote
+
+    return f"/api/file?path={_quote(path or '', safe='')}"
+
+
+async def _schedule_vfs_index(agent_hash: str, path: str) -> Optional[dict]:
+    """写入可索引文本后触发后台向量索引（P0-2），并回传可观测的终态（I-3）。
 
     上传/写入接口原先直接 ``upload_file()`` / ``put_object()``，从不经过
     VfsIndexer，导致「文件能读回、但永远搜不到」。这里复用 VFS 侧同一套
-    可索引判定，后台线程执行；失败不阻断写入，但结果进入索引状态表，
-    可用 ``services.vfs_indexer.get_index_status`` / ``wait_for_index`` 查询。
+    可索引判定，后台线程执行；失败不阻断写入。
+
+    I-3：原先响应里只有 ``index.scheduled=true``，``indexed/skipped/error``
+    只存在于进程内状态表，HTTP 侧不可见。现在：
+
+    * 后台索引在 ``INDEX_SYNC_WAIT_SECONDS`` 预算内结束 ⇒ 直接返回
+      ``status/ok/indexed/chunks/reason``（同步可得）；
+    * 仍在跑 ⇒ ``status="running"`` + ``index_status_url``（现成的
+      ``GET /api/file``，其响应带同一份索引终态），调用方可轮询。
+
+    非可索引路径（图片/二进制/Agent 配置文件）返回 ``None``，不产生 index 字段。
     """
-    from services.vfs_indexer import is_indexable_path, schedule_index
+    import asyncio
+
+    from services.vfs_indexer import (
+        is_indexable_path,
+        schedule_index,
+        wait_for_index,
+    )
 
     if not is_indexable_path(path):
         return None
     try:
-        return schedule_index(agent_hash, path)
+        scheduled = schedule_index(agent_hash, path)
     except Exception as exc:  # noqa: BLE001 - 索引失败不能把写入变成 500
         logger.error(
             "[File] 触发向量索引失败 agent=%s path=%s: %s",
             agent_hash, path, exc, exc_info=True,
         )
         return {"scheduled": False, "status": "error", "error": str(exc)}
+
+    try:
+        budget = float(getattr(settings, "INDEX_SYNC_WAIT_SECONDS", 1.5))
+    except (TypeError, ValueError):
+        budget = 1.5
+
+    final = None
+    if budget > 0:
+        # 轮询 wait_for_index 会 sleep：放线程里，别堵事件循环。
+        final = await asyncio.to_thread(
+            wait_for_index, agent_hash, path, budget
+        )
+
+    terminal = bool(final) and final.get("status") != "running"
+    status = (final or {}).get("status") or "running"
+    payload = {
+        "scheduled": bool((scheduled or {}).get("scheduled", True)),
+        "status": status,
+        "ok": bool((final or {}).get("ok", False)) if terminal else False,
+        "file_path": path,
+        "index_status_url": _vfs_index_status_url(path),
+    }
+    if terminal:
+        indexed = int(final.get("indexed") or 0)
+        payload["chunks"] = int(final.get("chunks") or 0)
+        payload["indexed"] = indexed
+        reason = final.get("error") or ""
+        if not reason and status == "indexed":
+            reason = f"已建立向量索引（{indexed} 个分块）"
+        payload["reason"] = reason
+    else:
+        payload["reason"] = "索引仍在后台执行，可轮询 index_status_url 查询终态"
+    return payload
 
 
 def _assert_writable_vfs_path(agent_hash: str, path: str) -> str:
@@ -911,6 +966,8 @@ class FileContentResponse(PydanticModel):
     content: str
     size: int
     binary: bool = False
+    # I-3：索引终态的查询出口（原实现只有写入响应里的 scheduled=true）
+    index: Optional[dict] = None
 
 
 class FileUpdateRequest(PydanticModel):
@@ -941,6 +998,16 @@ async def get_file(path: str, request: Request, agent_hash: str = Depends(get_au
         pass  # HTTPException already imported at module level
         raise HTTPException(status_code=404, detail="File not found")
 
+    # I-3：把同一份索引终态暴露给 GET /api/file（异步索引的唯一查询出口）
+    index_status = None
+    try:
+        from services.vfs_indexer import get_index_status, is_indexable_path
+
+        if is_indexable_path(path):
+            index_status = get_index_status(agent_hash, path)
+    except Exception:  # noqa: BLE001 - 索引状态查询失败不能影响读文件
+        logger.debug("[File] 读取索引状态失败 agent=%s path=%s", agent_hash, path)
+
     # 检测是否为二进制文件
     import mimetypes
     mime_type, _ = mimetypes.guess_type(path)
@@ -953,13 +1020,15 @@ async def get_file(path: str, request: Request, agent_hash: str = Depends(get_au
             path=path,
             content=encoded,
             size=len(content),
-            binary=True
+            binary=True,
+            index=index_status,
         )
 
     return FileContentResponse(
         path=path,
         content=content.decode('utf-8') if isinstance(content, bytes) else content,
-        size=len(content)
+        size=len(content),
+        index=index_status,
     )
 
 
@@ -1033,7 +1102,7 @@ async def update_file(
     s().put_object(full_path, content_bytes)
 
     result = {"status": "success", "path": path, "size": len(content_bytes)}
-    index_info = _schedule_vfs_index(agent_hash, path)
+    index_info = await _schedule_vfs_index(agent_hash, path)
     if index_info:
         result["index"] = index_info
     return result
@@ -1982,7 +2051,7 @@ async def upload_file_vfs(
     full_path = _vfs_path(agent_hash, path)
     s().upload_file(content, full_path)
     result = {"status": "success", "path": path, "size": len(content)}
-    index_info = _schedule_vfs_index(agent_hash, path)
+    index_info = await _schedule_vfs_index(agent_hash, path)
     if index_info:
         result["index"] = index_info
     return result

@@ -16,6 +16,16 @@ P0-1 修复要点：
   :func:`get_index_status` / :func:`wait_for_index` 查询（上传入口 / 测试用）。
 * 提供 :func:`schedule_index`：在线程里 fire-and-forget 执行索引，并显式复制
   contextvars（Runtime），避免新线程丢向量目录 / 存储后端。
+
+P0-2 / I-1 修复要点（索引线程事件循环隔离）：
+* 每次 ``run()`` 使用**独占的 LLMService 实例**（:meth:`VfsIndexer._create_llm`），
+  其 httpx client 只在**本线程的事件循环**里懒加载。绝不复用
+  ``llm_service._http_client``（http2 连接池绑定主 loop，跨 loop 会报
+  ``Event loop is closed`` 或永久挂起）。
+* 无论成功/失败，``finally`` 里 ``aclose`` 该 client（:meth:`VfsIndexer._close_llm`），
+  不让连接池泄漏到下一次索引。
+* 语义分块的硬超时由 :meth:`LlmChunker.achunk` 负责（``SEMANTIC_CHUNK_TIMEOUT``），
+  超时回退非语义分块，索引线程不会永久停在 ``running``。
 """
 
 import asyncio
@@ -149,7 +159,10 @@ class VfsIndexer:
     def __init__(self, agent_hash: str, file_path: str):
         self.agent_hash = agent_hash
         self.file_path = file_path
-        self._chunker = LlmChunker()
+        # I-1：LLM 实例与 chunker 在 run() 内按「每次索引」创建，保证其
+        # httpx client 只在执行索引的那个事件循环里创建并被关闭。
+        self._llm = None
+        self._chunker = None
         self._vector_service = VectorSearchService(agent_hash=agent_hash)
 
     async def run(self) -> Dict[str, Any]:
@@ -172,6 +185,10 @@ class VfsIndexer:
         }
 
         try:
+            # 0. 独占 LLM + 分块器（见类文档 I-1）
+            self._llm = self._create_llm()
+            self._chunker = LlmChunker(llm=self._llm)
+
             # 1. 读取文件内容
             content = await self._read_file()
             if not content:
@@ -257,7 +274,30 @@ class VfsIndexer:
             )
             return result
         finally:
+            await self._close_llm()
             _record_status(result)
+
+    def _create_llm(self):
+        """创建索引线程**独占**的 LLMService 实例（不返回单例）。
+
+        先 import 再构造：``services.llm_service`` 会拉起模型/预算等较重的
+        依赖，只在真正索引时才需要。
+        """
+        from services.llm_service import LLMService
+        return LLMService()
+
+    async def _close_llm(self) -> None:
+        """关闭本次索引自建的 httpx client（失败只记日志，不影响终态）。"""
+        llm = self._llm
+        if llm is None:
+            return
+        try:
+            await llm.close_http_client()
+        except Exception as exc:  # noqa: BLE001 - 关闭失败不能掩盖索引结果
+            logger.warning(
+                "[VFS Index] 关闭索引线程 http client 失败: %s - %s",
+                self.file_path, exc,
+            )
 
     async def _read_file(self) -> Optional[str]:
         """读取文件内容"""

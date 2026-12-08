@@ -20,9 +20,24 @@ import threading
 from datetime import datetime
 from typing import List, Optional
 
+from config import settings
 from services.vfs_markdown_chunker import Chunk
 
 logger = logging.getLogger(__name__)
+
+# 默认硬超时（秒）：配置缺失/非法时使用。取 60s 是因为语义分块只是一次
+# 非流式 LLM 调用，正常 < 20s；超过 60s 基本可判定为连接池/跨 loop 挂起。
+_DEFAULT_SEMANTIC_CHUNK_TIMEOUT = 60.0
+
+
+def _semantic_chunk_timeout() -> float:
+    """读取语义分块硬超时；<=0 表示不设超时（不推荐）。"""
+    try:
+        value = float(getattr(settings, "SEMANTIC_CHUNK_TIMEOUT",
+                              _DEFAULT_SEMANTIC_CHUNK_TIMEOUT))
+    except (TypeError, ValueError):
+        return _DEFAULT_SEMANTIC_CHUNK_TIMEOUT
+    return value
 
 
 def _run_coroutine_in_thread(coro):
@@ -85,9 +100,18 @@ SYSTEM_PROMPT = """你是一个文本分块助手。请分析以下文本，在�
 class LlmChunker:
     """LLM 驱动的语义分块器"""
 
-    def __init__(self, model: str = None):
-        from services.llm_service import llm_service
-        self._llm = llm_service
+    def __init__(self, model: str = None, llm=None):
+        """``llm`` 允许调用方注入**独占**的 LLMService 实例。
+
+        P0（I-1）：索引线程必须自建 httpx client —— ``llm_service`` 单例的
+        ``_http_client`` 是 http2 连接池，懒加载时绑定**主事件循环**；
+        在新线程里 ``asyncio.run`` 复用它 ⇒ ``Event loop is closed`` /
+        偶发永久挂起。因此后台索引传入 `LLMService()` 独立实例。
+        """
+        if llm is None:
+            from services.llm_service import llm_service
+            llm = llm_service
+        self._llm = llm
         self._model = model
 
     def chunk(self, content: str, file_path: str = "", agent_hash: str = "") -> List[Chunk]:
@@ -102,17 +126,43 @@ class LlmChunker:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self._async_chunk(content, file_path, agent_hash))
+            return asyncio.run(
+                self._guarded_async_chunk(content, file_path, agent_hash)
+            )
 
         return _run_coroutine_in_thread(
-            self._async_chunk(content, file_path, agent_hash)
+            self._guarded_async_chunk(content, file_path, agent_hash)
         )
 
     async def achunk(
         self, content: str, file_path: str = "", agent_hash: str = ""
     ) -> List[Chunk]:
-        """异步入口：已在事件循环内时直接用，避免任何嵌套 ``asyncio.run``。"""
-        return await self._async_chunk(content, file_path, agent_hash)
+        """异步入口：已在事件循环内时直接用，避免任何嵌套 ``asyncio.run``。
+
+        P0（I-1）：外层 ``asyncio.wait_for`` 是**唯一**能兜住「挂起」的手段 ——
+        跨 loop 复用 httpx client 时 httpcore 不抛异常而是永久等待，``except``
+        永远不会被触发。超时后回退到非语义分块，索引线程不会永久停在 running。
+        """
+        return await self._guarded_async_chunk(content, file_path, agent_hash)
+
+    async def _guarded_async_chunk(
+        self, content: str, file_path: str, agent_hash: str
+    ) -> List[Chunk]:
+        """带硬超时的语义分块；超时回退 Markdown/段落分块。"""
+        timeout = _semantic_chunk_timeout()
+        if not timeout or timeout <= 0:
+            return await self._async_chunk(content, file_path, agent_hash)
+        try:
+            return await asyncio.wait_for(
+                self._async_chunk(content, file_path, agent_hash),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[LlmChunker] 语义分块硬超时（%.1fs），回退非语义分块: %s",
+                timeout, file_path,
+            )
+            return self._fallback(content, file_path, agent_hash)
 
     async def _async_chunk(
         self, content: str, file_path: str, agent_hash: str
