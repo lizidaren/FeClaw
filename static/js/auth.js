@@ -27,6 +27,12 @@ const Auth = {
   // API 端点
   API_BASE: '/api/workspace',
   SESSION_PROBE_ENDPOINT: '/api/oauth/me',
+  // FIX-B：子域 TOTP 会话的**受限**探测点。`/api/oauth/me` 只认 typ=session，
+  // 而子域 TOTP 登录下发的是 Agent 作用域令牌（typ=totp，FIX-A 有意设计），
+  // 必然 401 ⇒ 页面被误判未登录并跳回 /login。该端点只回答「是不是合法的
+  // Agent 作用域会话」，返回 {status, scope:"agent", agent_hash, user_id}，
+  // 不含 username/is_admin，也**不**等于全站 session。
+  AGENT_PROBE_ENDPOINT: '/api/totp/me',
   ADOPT_ENDPOINT: '/api/user/session',
   CSRF_COOKIE: 'feclaw_csrf',
 
@@ -36,6 +42,10 @@ const Auth = {
   // 迁移期内存中的一次性 token（不写任何持久化存储）
   _memoryToken: null,
   _csrfToken: null,
+  // FIX-B：页面探测到的作用域（'session' | 'agent' | null），只在内存里，
+  // 不持久化、不含任何用户资料。
+  _sessionScope: null,
+  _agentScope: null,
 
   /**
    * 在页面加载前检查认证（阻塞式）
@@ -72,20 +82,71 @@ const Auth = {
 
   /**
    * 探测服务端 cookie 会话（不抛错、不触发登录跳转）。
+   *
+   * FIX-B：先按全站 session 探测（`/api/oauth/me`，只认 typ=session）；**非 ok**
+   * 时才回退探测 Agent 作用域 TOTP 会话（`/api/totp/me`）。子域 TOTP 页面因此
+   * 能正常渲染，而 totp 令牌**不会**被当成全站 session（不填 username/is_admin）。
    * @returns {Promise<boolean>}
    */
   async _hasCookieSession() {
     const fetcher = window._originalFetch || window.__feclawFetchWithCsrf || window.fetch;
+    this._sessionScope = null;
+    this._agentScope = null;
     try {
       const res = await fetcher(this.SESSION_PROBE_ENDPOINT, {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store'
       });
-      return !!res && res.ok;
+      if (!!res && res.ok) {
+        this._sessionScope = 'session';
+        return true;
+      }
+    } catch (e) {
+      // 网络失败也要继续尝试 Agent 作用域探测（子域上它可能是唯一可用的凭据）
+    }
+    return await this._hasAgentScopeSession();
+  },
+
+  /**
+   * 探测 Agent 作用域 TOTP 会话（`GET /api/totp/me`）。
+   *
+   * 只接受服务端声明的受限作用域（agent / session），**不**读取也不缓存任何
+   * 用户资料字段 —— 页面可以渲染，但 `is_admin`、`username` 等仍为空，需要
+   * 全站身份的接口会照旧 401（FIX-A 隔离不变）。
+   * @returns {Promise<boolean>}
+   */
+  async _hasAgentScopeSession() {
+    const fetcher = window._originalFetch || window.__feclawFetchWithCsrf || window.fetch;
+    try {
+      const res = await fetcher(this.AGENT_PROBE_ENDPOINT, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (!res || !res.ok) return false;
+      const data = await res.json().catch(function() { return null; });
+      if (!data || data.status !== 'success') return false;
+      const scope = data.scope;
+      if (scope !== 'agent' && scope !== 'session') return false;
+      this._sessionScope = scope;
+      this._agentScope = (scope === 'agent')
+        ? { agent_hash: data.agent_hash || null, user_id: data.user_id }
+        : null;
+      return true;
     } catch (e) {
       return false;
     }
+  },
+
+  /** 当前页面探测到的作用域：'session' | 'agent' | null（仅用于 UI 分支，空 = 未知）。 */
+  sessionScope() {
+    return this._sessionScope || null;
+  },
+
+  /** 是否仅以 Agent 作用域（TOTP）登录：true 时页面可渲染，但没有全站身份。 */
+  isAgentScope() {
+    return this._sessionScope === 'agent';
   },
 
   /**

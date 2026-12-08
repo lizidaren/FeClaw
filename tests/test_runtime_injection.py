@@ -11,7 +11,7 @@ Commit 1（Runtime + 委托 shim + create_app 接线 + kaoxiang 路径合并）�
   * 迟到模块（模块级绑定 SessionLocal）首次 import 后写库不回连真实 MySQL；
     负对照：绕过 shim 直接用 _default_db.session_factory() 被门禁捕获；无上下文
     时委托回落生产默认同样被门禁捕获。
-  * 路由指纹 normal 286 / cold 17（S7 GET /api/ui/dashboard + S4
+  * 路由指纹 normal 287 / cold 17（S7 GET /api/ui/dashboard + S4
     GET/PUT /api/ui/settings/agent，均只挂 normal）；
     T-1 删掉两个重复死端点 `/api/workspace/totp/{generate,verify}` ⇒ 288 → 286。
     user_middleware==3；
@@ -40,10 +40,12 @@ import pytest
 # S7 有意新增 GET /api/ui/dashboard ⇒ normal 285 → 286；
 # S4 有意新增 GET/PUT /api/ui/settings/agent ⇒ normal 286 → 288；
 # T-1 删除重复且已坏的 `/api/workspace/totp/{generate,verify}` ⇒ normal 288 → 286；
+# FIX-B 有意新增 GET /api/totp/me（Agent 作用域 TOTP 会话的页面探测，routers/totp.py）
+# ⇒ normal 286 → 287；
 # cold 仍 17、指纹不变。这里固定的是**精确新值**，不是「任意数量都通过」。
-_NORMAL_ROUTE_COUNT = 286
+_NORMAL_ROUTE_COUNT = 287
 _COLD_ROUTE_COUNT = 17
-_NORMAL_FINGERPRINT = "4e00e0115b1136fd0f545c422c789d61eb5d796840be73b910299d33489fe3ea"
+_NORMAL_FINGERPRINT = "ecb3d4ed56241b4689ec882bf4d97b7ecb90d498c73464d7c7c94ba7f2974884"
 _COLD_FINGERPRINT = "52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f"
 _EXPECTED_TOOL_COUNT = 63
 

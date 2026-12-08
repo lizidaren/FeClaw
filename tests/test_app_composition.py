@@ -11,11 +11,13 @@ eb6ebd7 基线（lead 实测 + 本分支复现）：
     cold:    17 routes, sha256 52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f
 
 S7 有意新增（不是漂移）：`GET /api/ui/dashboard`（S7 §5.1 聚合端点）只挂
-normal 路由表 ⇒ 286；S4 有意新增 `GET/PUT /api/ui/settings/agent`
-（S4 §5.1 批量配置端点，逐项结果 + revision）⇒
-  normal: 286 routes, sha256 4e00e0115b1136fd0f545c422c789d61eb5d796840be73b910299d33489fe3ea
+normal 路由表 ⇒ 285 → 286；S4 有意新增 `GET/PUT /api/ui/settings/agent`
+（S4 §5.1 批量配置端点，逐项结果 + revision）⇒ 286 → 288；T-1 删除两个重复死端点
+`/api/workspace/totp/{generate,verify}` ⇒ 288 → 286；FIX-B 有意新增
+`GET /api/totp/me`（Agent 作用域 TOTP 会话的页面探测，见 routers/totp.py）
+⇒ 286 → 287：
+  normal: 287 routes, sha256 ecb3d4ed56241b4689ec882bf4d97b7ecb90d498c73464d7c7c94ba7f2974884
   cold:    17 routes, sha256 52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f（不变）
-  再删 T-1 的两个重复死端点 `/api/workspace/totp/{generate,verify}` ⇒ 288 → 286。
 这里固定的是**精确新值**：今后再新增/调整路由仍需同样显式评审并更新常量。
 路由指纹序列化（冻结）：
     json.dumps([{"path": r.path, "methods": sorted(r.methods or [])}
@@ -33,9 +35,12 @@ import main
 # S4 有意新增 GET/PUT /api/ui/settings/agent ⇒ 286 → 288（cold 仍 17，指纹不变）。
 # T-1 删除重复且已坏的 `/api/workspace/totp/{generate,verify}` ⇒ 288 → 286
 #（POST 405 由静态站 catch-all 给出，不是 404；见 tests/test_totp_cleanup.py）。
-_NORMAL_ROUTE_COUNT = 286
+# FIX-B 有意新增 GET /api/totp/me（Agent 作用域 TOTP 会话的页面探测端点，
+# 见 routers/totp.py：`/api/oauth/me` 只认 typ=session，子域 TOTP 会话必然 401）
+# ⇒ normal 286 → 287；cold 仍 17（新 router 只挂 normal 表，指纹不变）。
+_NORMAL_ROUTE_COUNT = 287
 _COLD_ROUTE_COUNT = 17
-_NORMAL_FINGERPRINT = "4e00e0115b1136fd0f545c422c789d61eb5d796840be73b910299d33489fe3ea"
+_NORMAL_FINGERPRINT = "ecb3d4ed56241b4689ec882bf4d97b7ecb90d498c73464d7c7c94ba7f2974884"
 _COLD_FINGERPRINT = "52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f"
 
 # 让路由表完全由代码 + 显式参数决定，不受偶然 .env / 环境变量影响。

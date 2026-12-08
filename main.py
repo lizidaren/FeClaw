@@ -110,6 +110,9 @@ from routers.metrics_internal import router as metrics_internal_router
 from routers.setup import router as setup_router
 from routers.ui import router as ui_router  # S7：/api/ui/* 聚合端点（仅 normal 模式）
 from routers.ui_settings import router as ui_settings_router  # S4：/api/ui/settings/agent 批量配置
+# FIX-B：Agent 作用域 TOTP 会话的页面探测（GET /api/totp/me）。只挂在 normal 路由表，
+# 与 `/api/totp/{verify,generate}` 同属子域登录链路；不改 `get_current_user` 语义。
+from routers.totp import router as totp_router
 
 
 def migrate_wechat_binding_supersede() -> list:
@@ -1074,6 +1077,9 @@ def _normal_router_plan(desktop_enabled: bool):
         ("apps_gateway", apps_gateway.router),  # 必须在 feclaw_domain 之前
         ("fehub", fehub.router),
         ("feclaw_domain", feclaw_domain_router),
+        # FIX-B：Agent 作用域 TOTP 会话探测（紧邻 feclaw_domain 的 /api/totp/*，
+        # 必须早于 static_site_public 的 catch-all；只增加一条 GET，不改既有顺序）。
+        ("totp", totp_router),
         ("desktop_api", desktop_api_router),
         ("feclaw_chat", feclaw_chat_router),
         ("workspace", workspace.router),
