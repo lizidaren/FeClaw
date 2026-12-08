@@ -1227,9 +1227,20 @@ def create_app(
     # ── /health /ready（顺序在静态挂载与路由之前）──
     @application.get("/health")
     async def health_check() -> dict:
-        """轻量 liveness：不碰 DB / 存储 / 模型，只说明进程还能响应。"""
-        return {"status": "healthy"}
+        """轻量 liveness：不碰 DB / 存储 / 模型，只说明进程还能响应。
 
+        LLM 诊断（只读；仅计数 / 流槽 / TCP 队列，不含上游地址与密钥）：
+        ``curl -s /health | jq .llm`` 能看到在飞流数、send 等待数、共享
+        client 的 HTTP/2 流槽余量与 socket 的 TCP 状态 —— 排查「第 N 次
+        chat 卡死」不必再靠复现。
+        """
+        payload = {"status": "healthy"}
+        try:
+            from services import llm_diag
+            payload["llm"] = llm_diag.health_view()
+        except Exception:  # noqa: BLE001 - 探活绝不因诊断失败而 500
+            payload["llm"] = {"error": "unavailable"}
+        return payload
     @application.get("/ready")
     async def readiness_check() -> JSONResponse:
         """/ready：真实依赖就绪检查（DB 连接 + 目标 schema + 存储配置）。

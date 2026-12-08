@@ -13,6 +13,7 @@ from typing import AsyncGenerator, Callable, Optional, Dict, Any, List
 from config import settings
 from services.model_registry import resolve
 from models.database import LLMStat, SessionLocal
+from services import llm_diag
 # T07 / R6：模型调用是 RunBudget 的记账点。reserve-before-call / settle-after-call
 # 只在这里做一次，executor / 记忆提炼 / 画像 / 子助手共用同一本账，不各记一套。
 from services.execution_policy import (
@@ -1011,10 +1012,15 @@ class LLMService:
             )
             self._http_client = client
             self._client_create_count += 1
+            # 标签里带实例 id：索引线程的独占 LLMService 也创建 client，
+            # 只靠计数会重名（都叫 shared#1），分不清是谁的池。
+            llm_diag.register_client(
+                client, "shared#%s@%x" % (self._client_create_count, id(self) & 0xFFFF))
             logger.info(
                 "[LLM] http client created #%s (http2=True, max_connections=20)",
                 self._client_create_count,
             )
+            llm_diag.log_state("client_created", client)
             return client
 
     def _note_client_healthy(self) -> None:
@@ -1061,11 +1067,18 @@ class LLMService:
             self._client_rebuild_count += 1
             rebuild_count = self._client_rebuild_count
             self._client_failure_streak = 0
+        llm_diag.note_rebuild()
         logger.warning(
             "[LLM] client rebuilt after timeout: 丢弃共享 httpx client 并置空，"
             "下次请求重建 (rebuild=%s, reason=%s, 阈值=%s)",
             rebuild_count, reason, threshold,
         )
+        llm_diag.log_state(
+            "client_discarded", client, level=logging.WARNING,
+            detail={"reason": reason, "rebuild": rebuild_count,
+                    "client": llm_diag.describe_client(client)},
+        )
+        llm_diag.unregister_client(client)
         try:
             await client.aclose()
         except Exception as exc:  # noqa: BLE001 - 关闭失败不影响重建
@@ -1085,6 +1098,7 @@ class LLMService:
             self._client_failure_streak = 0
         if client is None or _client_closed(client):
             return
+        llm_diag.unregister_client(client)
         try:
             await client.aclose()
         except Exception as exc:  # noqa: BLE001 - 关闭失败只记日志
@@ -1181,23 +1195,29 @@ class LLMService:
             # S-1：并发闸 + 整体墙钟上限。非流式调用只有在 provider 产出时才
             # 有进展，因此只设整体上限（idle=None），避免误杀慢但正常的后台调用。
             async with self._gate.slot("chat"):
-                async for chunk in _aiter_with_deadline(
-                    provider_instance.chat(
-                        messages=messages,
-                        stream=stream,
-                        response_format=response_format,
-                        model=model,
-                        reasoning_effort=reasoning_effort,
-                        max_tokens=max_tokens,
-                        disable_thinking=disable_thinking,
-                        usage_holder=usage_holder,
-                    ),
-                    deadline=_llm_deadline(),
-                    idle_timeout=None,
-                    label="chat",
-                    timeout_error=LLMRequestTimeout,
-                ):
-                    yield chunk
+                # provider 级调用各自新建 httpx client（无法跨请求复用），
+                # 这里只统计进程级在飞流数，client 维度由 llm_diag 另行记录。
+                llm_diag.stream_started()
+                try:
+                    async for chunk in _aiter_with_deadline(
+                        provider_instance.chat(
+                            messages=messages,
+                            stream=stream,
+                            response_format=response_format,
+                            model=model,
+                            reasoning_effort=reasoning_effort,
+                            max_tokens=max_tokens,
+                            disable_thinking=disable_thinking,
+                            usage_holder=usage_holder,
+                        ),
+                        deadline=_llm_deadline(),
+                        idle_timeout=None,
+                        label="chat",
+                        timeout_error=LLMRequestTimeout,
+                    ):
+                        yield chunk
+                finally:
+                    llm_diag.stream_finished()
         finally:
             if reservation is not None:
                 reservation.settle(usage_holder[0])
@@ -1309,11 +1329,24 @@ class LLMService:
             if client is None or _client_closed(client):
                 client = await self._ensure_http_client()
                 client_ref[0] = client
-            response = await client.post(
-                f"{base_url}/chat/completions",
-                headers=headers,
-                json=payload
-            )
+            # 诊断：非流式调用与前台流共享同一个 client —— 它卡住时同样要
+            # 能看到「send 在飞 / 连接池状态」，否则后台任务会变成盲区。
+            llm_diag.send_started(client)
+            t_send = time.monotonic()
+            try:
+                response = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json=payload
+                )
+            finally:
+                dt = time.monotonic() - t_send
+                llm_diag.send_finished(client)
+                llm_diag.log_state(
+                    "nostream_send_finish", client,
+                    level=logging.WARNING if dt >= 5.0 else logging.DEBUG,
+                    detail={"ms": round(dt * 1000, 1)},
+                )
             response.raise_for_status()
             return response.json()
 
@@ -1587,11 +1620,35 @@ class LLMService:
                 json=payload
             )
             if timeout is None:  # 显式关闭上限：保留旧行为
-                return await client.send(request, stream=True)
+                llm_diag.send_started(client)
+                llm_diag.log_state("send_start", client)
+                t_send = time.monotonic()
+                try:
+                    return await client.send(request, stream=True)
+                finally:
+                    llm_diag.send_finished(client)
+                    llm_diag.log_state(
+                        "send_finish", client, level=logging.DEBUG,
+                        detail={"ms": round((time.monotonic() - t_send) * 1000, 1)},
+                    )
+            llm_diag.send_started(client)
+            llm_diag.log_state("send_start", client)
+            t_send = time.monotonic()
             try:
                 return await asyncio.wait_for(
                     client.send(request, stream=True), timeout)
             except asyncio.TimeoutError:
+                llm_diag.send_timed_out(client)
+                # 卡死现场取证：send 等不到响应头时，把 client 的池/h2 流槽/
+                # socket TCP 状态与 Recv-Q 一次性写进日志（只读、低频）。
+                llm_diag.log_state(
+                    "send_timeout", client, level=logging.WARNING,
+                    detail={
+                        "timeout_s": timeout,
+                        "idle_s": idle_timeout,
+                        "client": llm_diag.describe_client(client),
+                    },
+                )
                 logger.warning(
                     "[LLM] 流式连接 %.1fs 内未建立（%s%s）：疑似上游无响应/"
                     "HTTP/2 max_streams 流槽位等不到",
@@ -1604,6 +1661,12 @@ class LLMService:
                     "上游无响应 / HTTP/2 流槽位等不到",
                     timeout=timeout,
                 ) from None
+            finally:
+                llm_diag.send_finished(client)
+                llm_diag.log_state(
+                    "send_finish", client, level=logging.DEBUG,
+                    detail={"ms": round((time.monotonic() - t_send) * 1000, 1)},
+                )
 
         # T07：重试的供应商请求 usage 无法确认，计入当前 run 账本（不当 0）。
         _retry_charge = getattr(settings, "RUN_BUDGET_UNKNOWN_RETRY_TOKENS", 1024)
@@ -1615,12 +1678,24 @@ class LLMService:
                     input_tokens=max(budget_reservation.input_tokens, _retry_charge),
                 )
 
+        # 诊断：从「准备发请求」到「响应彻底关闭」之间，这条上游流都算在飞
+        # （包含等响应头 —— 卡死现场往往就发生在这一段）。
+        llm_diag.stream_started(client_ref[0])
+        llm_diag.log_state("stream_start", client_ref[0])
+        t_stream = time.monotonic()
+
         # 尝试主提供商，失败时 fallback 到备用提供商
         try:
             response = await self._retry_call(_connect, on_attempt_failed=_on_attempt_failed)
         except LLMRequestTimeout as exc:
             # 超时是明确判定：不再尝试备用提供商（剩余时间只会更少），
             # 但共享 client 里的半死连接必须先丢弃。
+            llm_diag.stream_finished(client_ref[0], error=True)
+            llm_diag.log_state(
+                "stream_failed", client_ref[0], level=logging.WARNING,
+                detail={"error": getattr(exc, "error_code", "llm_request_timeout"),
+                        "client": llm_diag.describe_client(client_ref[0])},
+            )
             await self._discard_http_client(
                 client_ref[0],
                 reason=f"connect_timeout:{getattr(exc, 'error_code', 'llm_request_timeout')}",
@@ -1635,6 +1710,12 @@ class LLMService:
                 )
             fallback_prov = getattr(settings, "FALLBACK_LLM_PROVIDER", "")
             if not fallback_prov or fallback_prov == provider_name:
+                llm_diag.stream_finished(client_ref[0], error=True)
+                llm_diag.log_state(
+                    "stream_failed", client_ref[0], level=logging.WARNING,
+                    detail={"error": f"connect:{type(primary_err).__name__}",
+                            "client": llm_diag.describe_client(client_ref[0])},
+                )
                 raise primary_err
 
             fallback_model = getattr(settings, "FALLBACK_LLM_MODEL", "glm-4.7")
@@ -1651,7 +1732,18 @@ class LLMService:
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json"
             }
-            response = await self._retry_call(_connect, on_attempt_failed=_on_attempt_failed)
+            try:
+                response = await self._retry_call(
+                    _connect, on_attempt_failed=_on_attempt_failed)
+            except BaseException:
+                llm_diag.stream_finished(client_ref[0], error=True)
+                raise
+        except BaseException:
+            # 生成器在「等响应头」期间被外部关闭（SSE 客户端断开 / run 被取消）：
+            # GeneratorExit / CancelledError 不是 Exception，必须单独收口，
+            # 否则 inflight 计数会随中断单调增长（把观测器本身变成泄漏源）。
+            llm_diag.stream_finished(client_ref[0], error=True)
+            raise
 
         # 拿到响应头 = 连接是活的（HTTP 状态错误不归这里判）。
         self._note_client_healthy()
@@ -1661,6 +1753,7 @@ class LLMService:
         # 这种半死连接如果留着，下一条请求会继续踩同一个坑。
         fatal_reason: Optional[str] = None
         stream_ok = False
+        ended_by = "unknown"
         try:
             response.raise_for_status()
 
@@ -1671,6 +1764,10 @@ class LLMService:
                 label="stream",
             ):
                 if data == "[DONE]":
+                    # 注意：这里 break 后 ``response.aclose()`` 只释放信号量，
+                    # httpcore 不会补发 RST_STREAM —— 服务端那条流可能仍是
+                    # 半开。``ended_by`` 就是为了量出「有多少条流是这样结束的」。
+                    ended_by = "done_marker"
                     break
 
                 try:
@@ -1737,19 +1834,32 @@ class LLMService:
                 except json.JSONDecodeError:
                     continue
             stream_ok = True
+            if ended_by == "unknown":
+                ended_by = "eof"
         except LLMRequestTimeout as stream_exc:
             fatal_reason = (
                 f"stream_timeout:"
                 f"{getattr(stream_exc, 'error_code', 'llm_stream_timeout')}")
+            ended_by = "timeout"
             raise
         except httpx.TransportError as stream_exc:
             fatal_reason = f"stream_transport:{type(stream_exc).__name__}"
+            ended_by = f"transport:{type(stream_exc).__name__}"
             raise
         finally:
             try:
                 await response.aclose()
             except Exception:  # noqa: BLE001 - 收尾失败不覆盖真实错误
                 logger.debug("[LLM] response.aclose failed", exc_info=True)
+            llm_diag.stream_finished(
+                client_ref[0], error=fatal_reason is not None)
+            llm_diag.note_stream_end(ended_by)
+            llm_diag.log_state(
+                "stream_finish", client_ref[0],
+                level=logging.WARNING if fatal_reason else logging.DEBUG,
+                detail={"error": fatal_reason, "ended_by": ended_by,
+                        "ms": round((time.monotonic() - t_stream) * 1000, 1)},
+            )
             if fatal_reason is not None:
                 await self._discard_http_client(
                     client_ref[0], reason=fatal_reason)
