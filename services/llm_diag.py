@@ -530,6 +530,19 @@ def runtime_detail() -> Dict[str, Any]:
     """
     out: Dict[str, Any] = {}
     try:
+        # 优先用 Python 线程名（threading.enumerate）：CPython/WSL 下
+        # /proc/<tid>/comm 对 Python 线程一律是 "python"，分不出谁是谁。
+        import threading as _threading
+        py_names: Dict[str, int] = {}
+        for th in _threading.enumerate():
+            key = (th.name or "?")[:32]
+            py_names[key] = py_names.get(key, 0) + 1
+        out["threads_total"] = sum(py_names.values())
+        out["threads_by_name"] = dict(
+            sorted(py_names.items(), key=lambda kv: -kv[1])[:12])
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         names: Dict[str, int] = {}
         base = "/proc/%d/task" % os.getpid()
         for tid in os.listdir(base):
@@ -543,8 +556,7 @@ def runtime_detail() -> Dict[str, Any]:
             key = name.split("_")[0] if name.startswith("uvloop") else name
             key = key[:28]
             names[key] = names.get(key, 0) + 1
-        out["threads_total"] = sum(names.values())
-        out["threads_by_name"] = dict(
+        out["os_thread_comm"] = dict(
             sorted(names.items(), key=lambda kv: -kv[1])[:12])
     except Exception:  # noqa: BLE001
         pass
@@ -565,6 +577,20 @@ def runtime_detail() -> Dict[str, Any]:
         if ex is not None:
             out["asyncio_default_executor_threads"] = len(
                 getattr(ex, "_threads", ()) or ())
+    except Exception:  # noqa: BLE001
+        pass
+    # 日志通道自检：uvicorn 的 dictConfig 若 disable_existing_loggers=True，
+    # 会在「模块导入期创建」的 logger（如本模块）上置 disabled=True，
+    # 表现为「计数有值但日志一条没有」。把状态放进快照，免得下次再猜。
+    try:
+        import logging as _logging
+        root = _logging.getLogger()
+        out["logging"] = {
+            "diag_logger_disabled": logger.disabled,
+            "diag_logger_effective_level": logger.getEffectiveLevel(),
+            "root_level": root.level,
+            "root_handlers": len(root.handlers),
+        }
     except Exception:  # noqa: BLE001
         pass
     return out
