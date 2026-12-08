@@ -48,11 +48,13 @@
     <script src="/static/js/safe-render.js"></script>
     <!-- S6：不再加载 COS SDK —— 直传改由服务端签发的预签名 URL，
          删除走服务端 DELETE /api/file，前端不持有任何对象存储凭证。 -->
+    <!-- 2026-12 统一深色：token + 公共基础规则 -->
+    <link rel="stylesheet" href="/static/css/theme.css">
+    <link rel="stylesheet" href="/static/css/ui-base.css">
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        /* FIX-D：键盘导航可见焦点环（浅色页用深靛 #4338ca） */
-        :focus-visible { outline: 2px solid #4338ca !important; outline-offset: 2px !important; }
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f5; min-height: 100vh; }
+        /* 2026-12 统一深色：原浅色页（#f5f5f5 底 + 白卡）迁到深色 token；
+         * 焦点环由 ui-base.css 提供（#667eea）。 */
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: var(--fc-bg); color: var(--fc-text); min-height: 100vh; }
         .header {
             background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
             padding: 15px 20px;
@@ -69,33 +71,35 @@
             border-radius: 6px;
             cursor: pointer;
         }
-        .breadcrumb { background: white; padding: 12px 20px; border-bottom: 1px solid #eee; }
-        .breadcrumb a { color: #667eea; text-decoration: none; }
+        .breadcrumb { background: var(--fc-surface-2); padding: 12px 20px; border-bottom: 1px solid var(--fc-border); }
+        .breadcrumb a { color: var(--fc-accent); text-decoration: none; }
         .toolbar { padding: 15px 20px; display: flex; gap: 10px; }
         .toolbar button {
             padding: 8px 16px;
-            border: 1px solid #ddd;
-            background: white;
+            border: 1px solid var(--fc-border);
+            background: var(--fc-surface);
+            color: var(--fc-text);
             border-radius: 6px;
             cursor: pointer;
         }
         .toolbar button.primary {
-            background: #667eea;
+            /* FIX-D 对比度：白字压 #667eea 3.66:1 → #5a67d8 4.81:1 */
+            background: var(--fc-accent-fill);
             color: white;
-            border-color: #667eea;
+            border-color: var(--fc-accent-fill);
         }
-        .file-list { background: white; margin: 0 20px 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+        .file-list { background: var(--fc-surface); margin: 0 20px 20px; border-radius: 8px; box-shadow: var(--fc-shadow); }
         .file-item {
             display: flex; align-items: center;
             padding: 12px 15px;
-            border-bottom: 1px solid #eee;
+            border-bottom: 1px solid var(--fc-border);
             transition: background 0.2s;
         }
-        .file-item:hover { background: #f8f8f8; }
+        .file-item:hover { background: rgba(255, 255, 255, 0.04); }
         .file-item .icon { font-size: 20px; margin-right: 12px; cursor: default; }
-        .file-item .name { flex: 1; cursor: pointer; color: #333; }
-        .file-item .name:hover { color: #667eea; }
-        .file-item .size { color: #5f5f6b; margin-right: 8px; font-size: 14px; }
+        .file-item .name { flex: 1; cursor: pointer; color: var(--fc-text); }
+        .file-item .name:hover { color: var(--fc-accent); }
+        .file-item .size { color: var(--fc-text-dim); margin-right: 8px; font-size: 14px; }
         .file-item-wrap { display: flex; align-items: center; flex: 1; cursor: pointer; }
 
         /* 三点按钮 */
@@ -104,38 +108,38 @@
             border: none; background: none;
             border-radius: 4px;
             cursor: pointer;
-            font-size: 18px; color: #5f5f6b;
+            font-size: 18px; color: var(--fc-text-dim);
             display: flex; align-items: center; justify-content: center;
             position: relative;
             flex-shrink: 0;
         }
-        .three-dot-btn:hover { background: #e8e8e8; color: #333; }
+        .three-dot-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--fc-text); }
 
         /* 三点菜单面板 */
         .dot-menu-panel {
             display: none;
             position: fixed;
             z-index: 999;
-            background: #fff;
+            background: var(--fc-surface);
             border-radius: 8px;
-            box-shadow: 0 4px 20px rgba(0,0,0,0.15), 0 1px 3px rgba(0,0,0,0.1);
+            box-shadow: var(--fc-shadow-lg);
             min-width: 260px;
             padding: 12px 0;
-            border: 1px solid #e0e0e0;
+            border: 1px solid var(--fc-border);
         }
         .dot-menu-panel.active { display: block; }
         .dot-menu-panel .menu-file-name {
             padding: 4px 16px 8px;
             font-size: 14px; font-weight: 600;
-            color: #333;
+            color: var(--fc-text);
             word-break: break-all;
-            border-bottom: 1px solid #eee;
+            border-bottom: 1px solid var(--fc-border);
             margin-bottom: 6px;
         }
         .dot-menu-panel .menu-meta {
             padding: 4px 16px 8px;
-            font-size: 12px; color: #5f5f6b;
-            border-bottom: 1px solid #eee;
+            font-size: 12px; color: var(--fc-text-dim);
+            border-bottom: 1px solid var(--fc-border);
             margin-bottom: 6px;
             line-height: 1.6;
         }
@@ -143,17 +147,17 @@
             display: flex; align-items: center; gap: 8px;
             padding: 8px 16px;
             cursor: pointer;
-            font-size: 14px; color: #333;
+            font-size: 14px; color: var(--fc-text);
             transition: background 0.15s;
             border: none; background: none; width: 100%; text-align: left;
         }
-        .dot-menu-panel .menu-item:hover { background: #f5f5f5; }
-        .dot-menu-panel .menu-item.danger { color: #e74c3c; }
-        .dot-menu-panel .menu-item.danger:hover { background: #ffebee; }
+        .dot-menu-panel .menu-item:hover { background: rgba(255, 255, 255, 0.06); }
+        .dot-menu-panel .menu-item.danger { color: var(--fc-error); }
+        .dot-menu-panel .menu-item.danger:hover { background: var(--fc-error-soft); }
 
-        .empty-state { text-align: center; padding: 60px 20px; color: #5f5f6b; }
+        .empty-state { text-align: center; padding: 60px 20px; color: var(--fc-text-dim); }
         .empty-state .icon { font-size: 48px; margin-bottom: 15px; }
-        .back-link { display: inline-block; padding: 10px 20px; color: #667eea; text-decoration: none; }
+        .back-link { display: inline-block; padding: 10px 20px; color: var(--fc-accent); text-decoration: none; }
 
         /* 编辑弹窗 */
         .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 1000; }
@@ -162,7 +166,7 @@
         .modal-header { padding: 12px 20px; border-bottom: 1px solid #333; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
         .modal-header h2 { font-size: 15px; color: #ccc; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .modal-header .header-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
-        .modal-header button { background: none; border: none; font-size: 22px; cursor: pointer; color: #5f5f6b; }
+        .modal-header button { background: none; border: none; font-size: 22px; cursor: pointer; color: var(--fc-text-dim); }
         .modal-header button:hover { color: #ccc; }
 
         /* 模式切换按钮 */
@@ -177,7 +181,7 @@
             white-space: nowrap;
         }
         .mode-toggle-btn:hover { background: #444; border-color: #777; }
-        .mode-toggle-btn.active { background: #667eea; border-color: #667eea; color: white; }
+        .mode-toggle-btn.active { background: var(--fc-accent-fill); border-color: var(--fc-accent-fill); color: white; }
 
         /* 编辑器容器 */
         .editor-container { flex: 1; display: flex; min-height: 0; overflow: hidden; }
@@ -195,32 +199,32 @@
         .editor-pane #configEditor #configTypeWidget { margin-bottom: 10px; }
         .editor-pane #configEditor #configValueEdit { width: 100%; min-height: 80px; padding: 14px; background: #1e1e1e; color: #d4d4d4; border: 1px solid #3c3c3c; border-radius: 6px; font-family: 'Monaco','Consolas','Fira Code',monospace; font-size: 14px; line-height: 1.5; resize: vertical; outline: none; box-sizing: border-box; }
         .editor-pane #configEditor #configValueEdit:focus { border-color: #569cd6; }
-        .editor-pane #configEditor #configMeta { margin-top: 12px; font-size: 12px; color: #5f5f6b; display: flex; gap: 16px; }
+        .editor-pane #configEditor #configMeta { margin-top: 12px; font-size: 12px; color: var(--fc-text-dim); display: flex; gap: 16px; }
 
         /* 预览面板 (Markdown 渲染 / 媒体预览 / 不支持) */
         .preview-pane {
             display: none;
             position: absolute; top: 0; left: 0; right: 0; bottom: 0;
             overflow: auto;
-            background: #fff;
-            color: #333;
+            background: var(--fc-surface-2);
+            color: var(--fc-text);
             padding: 30px 40px;
             font-size: 15px; line-height: 1.8;
         }
         .preview-pane.active { display: block; }
-        .preview-pane h1, .preview-pane h2, .preview-pane h3 { margin-top: 24px; margin-bottom: 12px; color: #1a1a1a; }
-        .preview-pane h1 { font-size: 1.8em; border-bottom: 1px solid #eee; padding-bottom: 8px; }
-        .preview-pane h2 { font-size: 1.4em; border-bottom: 1px solid #f0f0f0; padding-bottom: 6px; }
+        .preview-pane h1, .preview-pane h2, .preview-pane h3 { margin-top: 24px; margin-bottom: 12px; color: var(--fc-text); }
+        .preview-pane h1 { font-size: 1.8em; border-bottom: 1px solid var(--fc-border); padding-bottom: 8px; }
+        .preview-pane h2 { font-size: 1.4em; border-bottom: 1px solid var(--fc-border); padding-bottom: 6px; }
         .preview-pane p { margin-bottom: 12px; }
-        .preview-pane code { background: #f5f5f5; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
-        .preview-pane pre { background: #f5f5f5; padding: 16px; border-radius: 6px; overflow-x: auto; margin-bottom: 16px; }
+        .preview-pane code { background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+        .preview-pane pre { background: rgba(255, 255, 255, 0.06); padding: 16px; border-radius: 6px; overflow-x: auto; margin-bottom: 16px; }
         .preview-pane pre code { background: none; padding: 0; }
-        .preview-pane blockquote { border-left: 4px solid #667eea; padding: 8px 16px; margin: 12px 0; color: #555; background: #f9f9f9; }
+        .preview-pane blockquote { border-left: 4px solid var(--fc-accent); padding: 8px 16px; margin: 12px 0; color: var(--fc-text-secondary); background: rgba(255, 255, 255, 0.04); }
         .preview-pane table { border-collapse: collapse; width: 100%; margin-bottom: 16px; }
-        .preview-pane th, .preview-pane td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
-        .preview-pane th { background: #f5f5f5; font-weight: 600; }
+        .preview-pane th, .preview-pane td { border: 1px solid var(--fc-border); padding: 8px 12px; text-align: left; }
+        .preview-pane th { background: rgba(255, 255, 255, 0.06); font-weight: 600; }
         .preview-pane img { max-width: 100%; }
-        .preview-pane a { color: #667eea; }
+        .preview-pane a { color: var(--fc-accent); }
 
         /* 媒体预览 (video/audio) */
         .media-preview {
@@ -273,10 +277,22 @@
         .cm-s-default .cm-link { color: #569cd6; }
 
         .modal-actions { padding: 15px 20px; border-top: 1px solid #333; display: flex; justify-content: flex-end; gap: 10px; background: #252526; }
+        /* 编辑器底部按钮（.cancel/.save）原先无样式 ⇒ 深色下会退回浏览器默认浅色按钮 */
+        .modal-actions .cancel,
+        .modal-actions .save {
+            padding: 8px 18px; border-radius: 6px; border: 1px solid #3c3c3c;
+            font-size: 13px; cursor: pointer; background: #333; color: #d4d4d4;
+        }
+        .modal-actions .cancel:hover,
+        .modal-actions .save:hover { background: #3c3c3c; }
+        .modal-actions .save {
+            background: var(--fc-accent-fill); border-color: var(--fc-accent-fill); color: #fff;
+        }
+        .modal-actions .save:hover { background: var(--fc-accent-hover); border-color: var(--fc-accent-hover); }
 
         /* 上传进度 */
-        .upload-progress { padding: 10px 20px; background: #e8f5e9; border-radius: 6px; margin: 10px 20px; }
-        .upload-progress.error { background: #ffebee; }
+        .upload-progress { padding: 10px 20px; background: var(--fc-success-soft); color: var(--fc-text); border-radius: 6px; margin: 10px 20px; }
+        .upload-progress.error { background: var(--fc-error-soft); color: var(--fc-error); }
 
         /* 移动端适配 */
         @media (max-width: 768px) {
@@ -294,25 +310,41 @@
         }
         .unsaved-overlay.active { display:flex; }
         .unsaved-dialog {
-            background:white; border-radius:12px; padding:28px 32px;
-            max-width:420px; width:90%; box-shadow:0 8px 32px rgba(0,0,0,0.15);
+            background:var(--fc-surface); border-radius:12px; padding:28px 32px;
+            max-width:420px; width:90%; box-shadow:var(--fc-shadow-lg);
             text-align:center;
         }
-        .unsaved-dialog h3 { margin:0 0 8px; color:#1a1a2e; font-size:18px; }
-        .unsaved-dialog p { margin:0 0 24px; color:#666; font-size:14px; line-height:1.5; }
+        .unsaved-dialog h3 { margin:0 0 8px; color:var(--fc-text); font-size:18px; }
+        .unsaved-dialog p { margin:0 0 24px; color:var(--fc-text-secondary); font-size:14px; line-height:1.5; }
         .unsaved-actions { display:flex; gap:10px; justify-content:center; }
         .unsaved-actions button {
             padding:10px 24px; border-radius:8px; border:none; font-size:14px;
             cursor:pointer; font-weight:600; transition:all 0.2s;
         }
-        .unsaved-actions .btn-discard { background:#f0f0f0; color:#666; }
-        .unsaved-actions .btn-discard:hover { background:#e0e0e0; }
-        .unsaved-actions .btn-cancel { background:#f0f0f0; color:#666; }
-        .unsaved-actions .btn-cancel:hover { background:#e0e0e0; }
+        .unsaved-actions .btn-discard { background:rgba(255,255,255,0.08); color:var(--fc-text); }
+        .unsaved-actions .btn-discard:hover { background:rgba(255,255,255,0.14); }
+        .unsaved-actions .btn-cancel { background:rgba(255,255,255,0.08); color:var(--fc-text); }
+        .unsaved-actions .btn-cancel:hover { background:rgba(255,255,255,0.14); }
         .unsaved-actions .btn-save-close {
-            background:linear-gradient(135deg,#667eea,#764ba2); color:white;
+            /* FIX-D 对比度：白字压原 #667eea 渐变 3.66:1 → 深色填充渐变 ≥4.81:1 */
+            background:linear-gradient(135deg,var(--fc-accent-fill),var(--fc-accent-hover)); color:white;
         }
         .unsaved-actions .btn-save-close:hover { opacity:0.9; }
+        /* 新建文件/目录弹窗的按钮容器是内联 flex（不是 .unsaved-actions），
+         * 深色下补一份同款样式，避免退回浏览器默认浅色按钮。 */
+        #newFileOverlay .btn-discard,
+        #newFileOverlay .btn-cancel {
+            padding:10px 24px; border-radius:8px; border:none; font-size:14px;
+            cursor:pointer; font-weight:600; background:rgba(255,255,255,0.08); color:var(--fc-text);
+        }
+        #newFileOverlay .btn-discard:hover,
+        #newFileOverlay .btn-cancel:hover { background:rgba(255,255,255,0.14); }
+        #newFileOverlay .btn-save-close {
+            padding:10px 24px; border-radius:8px; border:none; font-size:14px;
+            cursor:pointer; font-weight:600;
+            background:linear-gradient(135deg,var(--fc-accent-fill),var(--fc-accent-hover)); color:white;
+        }
+        #newFileOverlay .btn-save-close:hover { opacity:0.9; }
         </style>
 </head>
 <body>
@@ -331,8 +363,8 @@
         <button class="primary" onclick="newFolder()" id="btnNewDir" style="margin-left:6px">📁 新建目录</button>
         <button onclick="uploadFile()" id="btnUpload">📤 上传</button>
         <button onclick="loadFiles()">🔄 刷新</button>
-        <span id="readonlyBadge" style="display:none;padding:4px 10px;background:#ffebee;color:#c62828;border-radius:4px;font-size:12px;font-weight:600;margin-left:10px">🔒 只读目录</span>
-        <span id="configInfoBadge" style="display:none;padding:4px 10px;background:#e3f2fd;color:#1565c0;border-radius:4px;font-size:12px;margin-left:10px">⚙️ 建议通过 <a href="/settings" style="color:#1565c0;font-weight:600" target="_blank">配置管理 →</a> 修改</span>
+        <span id="readonlyBadge" style="display:none;padding:4px 10px;background:rgba(255,107,107,0.14);color:#ff9a9a;border-radius:4px;font-size:12px;font-weight:600;margin-left:10px">🔒 只读目录</span>
+        <span id="configInfoBadge" style="display:none;padding:4px 10px;background:rgba(96,165,250,0.14);color:#93c5fd;border-radius:4px;font-size:12px;margin-left:10px">⚙️ 建议通过 <a href="/settings" style="color:#93c5fd;font-weight:600" target="_blank">配置管理 →</a> 修改</span>
         <input type="file" id="fileUploadInput" style="display: none;" onchange="handleFileUpload(event)" aria-label="上传文件">
     </div>
     <div class="upload-progress" id="uploadProgress" style="display: none;"></div>
@@ -403,7 +435,7 @@
             var el = document.getElementById('fileList');
             if (el) el.innerHTML = '<div class="empty-state"><div class="icon">⚠️</div>'
                 + '<p>' + msg + '</p>'
-                + '<button onclick="location.reload()" style="margin-top:12px;padding:8px 16px;border:1px solid #ddd;background:#fff;border-radius:6px;cursor:pointer">🔄 重试</button>'
+                + '<button onclick="location.reload()" style="margin-top:12px;padding:8px 16px;border:1px solid #2a2a4a;background:#1a1a2e;color:#e0e0e0;border-radius:6px;cursor:pointer">🔄 重试</button>'
                 + '</div>';
         }
         // 15s：fetchVFSDir 自身 10s 超时 + 前面 STS 取凭证的网络往返，
@@ -527,8 +559,8 @@
             el.textContent = 'Agent: ' + (agentHash || '');
             if (!STORAGE_BACKEND) return;  // 契约还没到：不臆造后端徽标
             const tag = STORAGE_BACKEND === 'local'
-                ? ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:#fff3cd;color:#856404;border-radius:4px;font-size:11px;">💾 本地存储</span>'
-                : ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:#d1ecf1;color:#0c5460;border-radius:4px;font-size:11px;">☁️ COS</span>';
+                ? ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:rgba(251,191,36,0.16);color:#fbbf24;border-radius:4px;font-size:11px;">💾 本地存储</span>'
+                : ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:rgba(34,211,238,0.16);color:#22d3ee;border-radius:4px;font-size:11px;">☁️ COS</span>';
             el.insertAdjacentHTML('beforeend', tag);
         }
 
@@ -1982,9 +2014,9 @@
     <!-- 新建文件/目录对话框 -->
     <div class="unsaved-overlay" id="newFileOverlay" role="dialog" aria-modal="true" aria-label="新建文件">
         <div class="unsaved-dialog" style="text-align:left;max-width:380px;">
-            <h3 style="margin:0 0 12px;color:#1a1a2e;font-size:16px;font-weight:600;" id="newFileDialogTitle">新建文件</h3>
-            <p style="margin:0 0 4px;color:#5f5f6b;font-size:13px;">文件名</p>
-            <input type="text" id="newFileNameInput" placeholder="example.md" aria-label="文件名" style="width:100%;padding:10px 14px;border:1px solid #ddd;border-radius:8px;font-size:16px;outline:none;box-sizing:border-box;margin-bottom:16px;" autofocus>
+            <h3 style="margin:0 0 12px;color:#e0e0e0;font-size:16px;font-weight:600;" id="newFileDialogTitle">新建文件</h3>
+            <p style="margin:0 0 4px;color:#9a9aab;font-size:13px;">文件名</p>
+            <input type="text" id="newFileNameInput" placeholder="example.md" aria-label="文件名" style="width:100%;padding:10px 14px;border:1px solid #2a2a4a;background:#12122a;color:#e0e0e0;border-radius:8px;font-size:16px;outline:none;box-sizing:border-box;margin-bottom:16px;" autofocus>
             <div style="display:flex;gap:12px;justify-content:flex-end;">
                 <button class="btn-discard" onclick="document.getElementById('newFileOverlay').classList.remove('active')">取消</button>
                 <button class="btn-save-close" id="btnNewFileConfirm" onclick="newFileConfirm()">创建</button>
@@ -2002,16 +2034,16 @@
     <div class="unsaved-overlay" id="draftOverlay" role="dialog" aria-modal="true" aria-label="检测到未保存的编辑">
         <div class="unsaved-dialog">
             <div style="text-align:center;margin-bottom:16px;">
-                <div style="width:48px;height:48px;border-radius:50%;background:#e8f5e9;display:inline-flex;align-items:center;justify-content:center;">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#2e7d32" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <div style="width:48px;height:48px;border-radius:50%;background:rgba(74,222,128,0.14);display:inline-flex;align-items:center;justify-content:center;">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
                         <polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/>
                         <line x1="16" y1="17" x2="8" y2="17"/>
                     </svg>
                 </div>
             </div>
-            <h3 style="margin:0 0 4px;color:#1a1a2e;font-size:16px;font-weight:600;">检测到未保存的编辑</h3>
-            <p style="margin:0 0 20px;color:#5f5f6b;font-size:13px;" id="draftOverlayMsg">上次编辑的内容尚未保存，是否继续编辑？</p>
+            <h3 style="margin:0 0 4px;color:#e0e0e0;font-size:16px;font-weight:600;">检测到未保存的编辑</h3>
+            <p style="margin:0 0 20px;color:#9a9aab;font-size:13px;" id="draftOverlayMsg">上次编辑的内容尚未保存，是否继续编辑？</p>
             <div class="unsaved-actions">
                 <button class="btn-save-close" onclick="restoreDraft()" style="order:1">继续编辑</button>
                 <button class="btn-discard" onclick="discardDraft()" style="order:2">放弃草稿</button>
@@ -2021,15 +2053,15 @@
     <div class="unsaved-overlay" id="unsavedOverlay" role="dialog" aria-modal="true" aria-label="要保存对此文件的更改吗">
         <div class="unsaved-dialog">
             <div style="text-align:center;margin-bottom:16px;">
-                <div style="width:48px;height:48px;border-radius:50%;background:#fff3e0;display:inline-flex;align-items:center;justify-content:center;">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f57c00" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <div style="width:48px;height:48px;border-radius:50%;background:rgba(251,191,36,0.14);display:inline-flex;align-items:center;justify-content:center;">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
                         <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
                     </svg>
                 </div>
             </div>
-            <h3 style="margin:0 0 4px;color:#1a1a2e;font-size:16px;font-weight:600;">要保存对此文件的更改吗？</h3>
-            <p style="margin:0 0 20px;color:#5f5f6b;font-size:13px;">如果关闭而不保存，此文件的更改将丢失。</p>
+            <h3 style="margin:0 0 4px;color:#e0e0e0;font-size:16px;font-weight:600;">要保存对此文件的更改吗？</h3>
+            <p style="margin:0 0 20px;color:#9a9aab;font-size:13px;">如果关闭而不保存，此文件的更改将丢失。</p>
             <div class="unsaved-actions">
                 <button class="btn-save-close" onclick="saveAndClose()" style="order:1">保存</button>
                 <button class="btn-discard" onclick="discardAndClose()" style="order:2">不保存</button>
