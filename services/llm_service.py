@@ -168,6 +168,23 @@ def _llm_client_rebuild_threshold() -> int:
         return 1
 
 
+def _llm_header_retry_enabled() -> bool:
+    """F1：send 阶段「等不到响应头」超时后，是否换新 client 在同一请求内重试一次。
+
+    默认开启（<=0 / false 关闭）。**只对 send 阶段生效**：一旦已经有 token 进来，
+    中途空闲超时再重试会造成重复输出，永不重试。
+    """
+    try:
+        return int(getattr(settings, "LLM_STREAM_HEADER_RETRY", 1)) > 0
+    except (TypeError, ValueError):
+        return True
+
+
+def _llm_header_retry_min_remaining() -> float:
+    """重试前至少要剩下的整体预算（秒）；不够就不重试，避免把失败拖成两倍。"""
+    return _float_setting("LLM_STREAM_HEADER_RETRY_MIN_REMAINING", 1.0)
+
+
 def _client_closed(client) -> bool:
     """client 是否已关闭（对测试替身/哨兵对象安全：只认字面 True）。"""
     try:
@@ -941,10 +958,21 @@ class LLMService:
         self.providers: Dict[str, LLMProvider] = {}
         # 共享 httpx 客户端（连接池复用，避免每次请求新建 TCP 连接）
         self._http_client: Optional[httpx.AsyncClient] = None
+        # F2：后台非流式调用（记忆/画像/反思等）专用 client。
+        # 为什么要分开：后台一次调用可以跑 30s+，与前台流共用同一个
+        # ``http2=True`` 连接池时，前台的 ``discard`` 会波及后台在途请求，
+        # 后台的长连接也会占前台池；两条流量互不相干，就该各用各的池。
+        # ``http2=False``：后台是「一问一答」的非流式请求，不需要多路复用，
+        # 换来的是更简单的连接占用与失败语义（一条请求一条连接）。
+        self._bg_http_client: Optional[httpx.AsyncClient] = None
         # L-3：client 生命周期可观测性 / 重建计数（超时后丢弃半死连接）
         self._client_create_count = 0
         self._client_rebuild_count = 0
         self._client_failure_streak = 0
+        # F2：后台 client 独立计数（前台/后台的失败与重建不互相污染）
+        self._bg_client_create_count = 0
+        self._bg_client_rebuild_count = 0
+        self._bg_client_failure_streak = 0
         self._client_lock: Optional[asyncio.Lock] = None
         self._client_lock_loop = None
         # S-1：应用层并发闸（容量 < httpcore MAX_CONCURRENT_STREAMS=100）
@@ -973,6 +1001,15 @@ class LLMService:
     def client_create_count(self) -> int:
         return self._client_create_count
 
+    @property
+    def background_client_rebuild_count(self) -> int:
+        """F2：后台非流式 client 的累计重建次数（与前台 ``client_rebuild_count`` 分开）。"""
+        return self._bg_client_rebuild_count
+
+    @property
+    def background_client_create_count(self) -> int:
+        return self._bg_client_create_count
+
     def _client_lifecycle_lock(self) -> asyncio.Lock:
         """每个事件循环一把生命周期锁（测试/多 loop 场景不串用已关闭 loop 的锁）。"""
         loop = asyncio.get_running_loop()
@@ -980,6 +1017,25 @@ class LLMService:
             self._client_lock = asyncio.Lock()
             self._client_lock_loop = loop
         return self._client_lock
+
+    def _build_http_client(self, *, http2: bool) -> httpx.AsyncClient:
+        """构造一个 httpx client（前台 h2 / 后台 h1 只差 ``http2``）。"""
+        limits = httpx.Limits(
+            max_connections=20,
+            max_keepalive_connections=10,
+            keepalive_expiry=30.0
+        )
+        timeout = httpx.Timeout(
+            connect=10.0,
+            read=300.0,
+            write=30.0,
+            pool=10.0
+        )
+        return httpx.AsyncClient(
+            timeout=timeout,
+            limits=limits,
+            http2=http2
+        )
 
     async def _ensure_http_client(self) -> httpx.AsyncClient:
         """确保共享 httpx 客户端已初始化（懒加载，连接池复用）。
@@ -994,22 +1050,7 @@ class LLMService:
             client = self._http_client
             if client is not None and not _client_closed(client):
                 return client
-            limits = httpx.Limits(
-                max_connections=20,
-                max_keepalive_connections=10,
-                keepalive_expiry=30.0
-            )
-            timeout = httpx.Timeout(
-                connect=10.0,
-                read=300.0,
-                write=30.0,
-                pool=10.0
-            )
-            client = httpx.AsyncClient(
-                timeout=timeout,
-                limits=limits,
-                http2=True
-            )
+            client = self._build_http_client(http2=True)
             self._http_client = client
             self._client_create_count += 1
             # 标签里带实例 id：索引线程的独占 LLMService 也创建 client，
@@ -1023,16 +1064,52 @@ class LLMService:
             llm_diag.log_state("client_created", client)
             return client
 
-    def _note_client_healthy(self) -> None:
-        """一次成功请求证明连接是活的：清零「连续失败」计数。"""
+    async def _ensure_background_http_client(self) -> httpx.AsyncClient:
+        """F2：后台非流式调用专用 client（``http2=False``，独立连接池）。
+
+        与前台 client 完全解耦：
+        * 前台超时 ``discard`` 只会关闭前台池，后台在途请求不受影响；
+        * 后台 30s 级长调用不占前台 h2 流槽，也不参与前台的「连续失败重建」；
+        * 反过来后台自己的半死连接也只由 ``_discard_http_client(background=True)``
+          处理，不会让前台因为后台的失败而重建。
+        """
+        client = self._bg_http_client
+        if client is not None and not _client_closed(client):
+            return client
+        async with self._client_lifecycle_lock():
+            client = self._bg_http_client
+            if client is not None and not _client_closed(client):
+                return client
+            client = self._build_http_client(http2=False)
+            self._bg_http_client = client
+            self._bg_client_create_count += 1
+            llm_diag.register_client(
+                client,
+                "background#%s@%x" % (self._bg_client_create_count, id(self) & 0xFFFF))
+            logger.info(
+                "[LLM] background http client created #%s (http2=False)",
+                self._bg_client_create_count,
+            )
+            llm_diag.log_state("background_client_created", client)
+            return client
+
+    def _note_client_healthy(self, *, background: bool = False) -> None:
+        """一次成功请求证明连接是活的：清零对应池的「连续失败」计数。"""
+        if background:
+            if self._bg_client_failure_streak:
+                self._bg_client_failure_streak = 0
+            return
         if self._client_failure_streak:
             self._client_failure_streak = 0
 
-    async def _discard_http_client(self, client, *, reason: str) -> bool:
+    async def _discard_http_client(self, client, *, reason: str,
+                                   background: bool = False) -> bool:
         """超时/连接异常后丢弃共享 client：``aclose()`` + 置空，下次请求重建。
 
         只处理**本实例创建的当前共享 client**：调用方传入的外部 client
         （测试替身 / 索引线程独占实例）不归这里管，避免误关别人的连接。
+
+        ``background=True`` 时只处理 F2 的后台 client，与前台池互不波及。
 
         返回 True 表示本次真的关闭并置空（= 计一次重建）。
 
@@ -1044,38 +1121,50 @@ class LLMService:
             return False
         threshold = _llm_client_rebuild_threshold()
         async with self._client_lifecycle_lock():
-            current = self._http_client
+            current = self._bg_http_client if background else self._http_client
             if current is None or client is not current:
                 # 外部 client / 已经被别的协程丢弃过：不重复关闭。
                 return False
-            self._client_failure_streak += 1
-            streak = self._client_failure_streak
+            if background:
+                self._bg_client_failure_streak += 1
+                streak = self._bg_client_failure_streak
+            else:
+                self._client_failure_streak += 1
+                streak = self._client_failure_streak
+            pool_name = "后台" if background else "共享"
             if threshold <= 0:
                 logger.warning(
                     "[LLM] 连接异常（连续 %s 次，LLM_CLIENT_REBUILD_AFTER_TIMEOUTS<=0）："
-                    "只做有界失败、不重建 client reason=%s",
-                    streak, reason,
+                    "只做有界失败、不重建%s client reason=%s",
+                    streak, pool_name, reason,
                 )
                 return False
             if streak < threshold:
                 logger.warning(
-                    "[LLM] 连接异常（连续 %s/%s 次，未达重建阈值）：暂时复用现有 client reason=%s",
-                    streak, threshold, reason,
+                    "[LLM] 连接异常（连续 %s/%s 次，未达重建阈值）：暂时复用现有%s client reason=%s",
+                    streak, threshold, pool_name, reason,
                 )
                 return False
-            self._http_client = None
-            self._client_rebuild_count += 1
-            rebuild_count = self._client_rebuild_count
-            self._client_failure_streak = 0
+            if background:
+                self._bg_http_client = None
+                self._bg_client_rebuild_count += 1
+                rebuild_count = self._bg_client_rebuild_count
+                self._bg_client_failure_streak = 0
+            else:
+                self._http_client = None
+                self._client_rebuild_count += 1
+                rebuild_count = self._client_rebuild_count
+                self._client_failure_streak = 0
         llm_diag.note_rebuild()
         logger.warning(
-            "[LLM] client rebuilt after timeout: 丢弃共享 httpx client 并置空，"
+            "[LLM] client rebuilt after timeout: 丢弃%s httpx client 并置空，"
             "下次请求重建 (rebuild=%s, reason=%s, 阈值=%s)",
-            rebuild_count, reason, threshold,
+            pool_name, rebuild_count, reason, threshold,
         )
         llm_diag.log_state(
             "client_discarded", client, level=logging.WARNING,
             detail={"reason": reason, "rebuild": rebuild_count,
+                    "background": background,
                     "client": llm_diag.describe_client(client)},
         )
         llm_diag.unregister_client(client)
@@ -1087,22 +1176,28 @@ class LLMService:
         return True
 
     async def close_http_client(self):
-        """关闭共享 HTTP 客户端（服务关闭时调用；也用于主动丢弃）。
+        """关闭共享 + 后台 HTTP 客户端（服务关闭时调用；也用于主动丢弃）。
 
         L-3：关闭后必须**置空**，否则下一次请求会拿到已关闭的池
         （或误以为连接仍可用）。幂等：重复调用不抛。
+        F2：前台/后台两个 client 一起收口，避免关掉一个另一个继续活着。
         """
         async with self._client_lifecycle_lock():
             client = self._http_client
+            bg_client = self._bg_http_client
             self._http_client = None
+            self._bg_http_client = None
             self._client_failure_streak = 0
-        if client is None or _client_closed(client):
-            return
-        llm_diag.unregister_client(client)
-        try:
-            await client.aclose()
-        except Exception as exc:  # noqa: BLE001 - 关闭失败只记日志
-            logger.warning("[LLM] close_http_client 失败: %s", exc)
+            self._bg_client_failure_streak = 0
+        for _client, _name in ((client, "close_http_client"),
+                               (bg_client, "close background_http_client")):
+            if _client is None or _client_closed(_client):
+                continue
+            llm_diag.unregister_client(_client)
+            try:
+                await _client.aclose()
+            except Exception as exc:  # noqa: BLE001 - 关闭失败只记日志
+                logger.warning("[LLM] %s 失败: %s", _name, exc)
 
     async def _retry_call(self, coro_factory, max_retries: int = 3, base_delay: float = 1.0,
                           on_attempt_failed=None):
@@ -1278,6 +1373,7 @@ class LLMService:
         tool_filter: Optional[Callable[[str, dict], bool]] = None,
         max_filter_retries: int = 3,
         budget_ledger: Optional[RunBudgetLedger] = None,
+        background: bool = False,
     ) -> Dict[str, Any]:
         """调用LLM支持工具调用（function calling），返回包含tool_calls的响应（非流式）
 
@@ -1285,6 +1381,8 @@ class LLMService:
             tool_filter: 可选回调 (func_name, args) -> bool，返回 False 时拒绝该工具调用，
                          让 LLM 看到错误后修正（重试最多 max_filter_retries 轮）
             max_filter_retries: tool_filter 拒绝后的最大重试轮数
+            background: F2 —— True 表示这是后台非流式调用（记忆/画像/反思等），
+                         走独立 ``http2=False`` 的 client，不与前台流共享连接池。
         """
 
         actual_model = model or settings.MAIN_TEXT_MODEL
@@ -1306,7 +1404,13 @@ class LLMService:
 
         # L-3：client 通过可变引用持有 —— 超时/传输异常后 _discard 会关闭并置空
         # 共享 client，重试/fallback 必须换新 client，不能拿关闭的池再发。
-        client_ref: List[httpx.AsyncClient] = [await self._ensure_http_client()]
+        # F2：后台非流式调用用独立 client（http2=False），前台流用共享 h2 池。
+        async def _client_for_call() -> httpx.AsyncClient:
+            if background:
+                return await self._ensure_background_http_client()
+            return await self._ensure_http_client()
+
+        client_ref: List[httpx.AsyncClient] = [await _client_for_call()]
 
         # T07：非流式模型调用同样 reserve-before-call / settle-after-call。
         ledger = budget_ledger if budget_ledger is not None else current_budget_ledger()
@@ -1327,10 +1431,10 @@ class LLMService:
         async def _call():
             client = client_ref[0]
             if client is None or _client_closed(client):
-                client = await self._ensure_http_client()
+                client = await _client_for_call()
                 client_ref[0] = client
-            # 诊断：非流式调用与前台流共享同一个 client —— 它卡住时同样要
-            # 能看到「send 在飞 / 连接池状态」，否则后台任务会变成盲区。
+            # 诊断：F2 之后前台/后台是两个池，但各自的「send 在飞 / 连接池状态」
+            # 都要能看到，否则后台任务会变成盲区（client 标签区分 background#N）。
             llm_diag.send_started(client)
             t_send = time.monotonic()
             try:
@@ -1345,7 +1449,8 @@ class LLMService:
                 llm_diag.log_state(
                     "nostream_send_finish", client,
                     level=logging.WARNING if dt >= 5.0 else logging.DEBUG,
-                    detail={"ms": round(dt * 1000, 1)},
+                    detail={"ms": round(dt * 1000, 1), "background": background,
+                            "pool": "background" if background else "shared"},
                 )
             response.raise_for_status()
             return response.json()
@@ -1405,7 +1510,8 @@ class LLMService:
             # 下一条请求不再复用它。HTTP 状态错误（4xx/5xx）不丢弃。
             if _is_connection_failure(exc):
                 await self._discard_http_client(
-                    client_ref[0], reason=f"chat_with_tools:{type(exc).__name__}")
+                    client_ref[0], reason=f"chat_with_tools:{type(exc).__name__}",
+                    background=background)
             if reservation is not None:
                 reservation.settle(None)
             raise
@@ -1584,35 +1690,30 @@ class LLMService:
         # 一条已知半死的连接（Recv-Q 恒定不读）继续发请求。
         client_ref: List[httpx.AsyncClient] = [await self._ensure_http_client()]
 
-        async def _connect():
-            """建立流式连接（可重试，带整体墙钟上限 + send 短超时）。
+        # F1：一次「上游没回响应头」重试的记账（只允许一次，避免放大）。
+        #   header_retry_used       —— 本请求是否已经重试过（幂等保护）；
+        #   header_retry_exhausted  —— 重试后仍未拿到响应头（收口时不再重复重建）。
+        header_retry_used: List[bool] = [False]
+        header_retry_exhausted: List[bool] = [False]
 
-            关键点：httpcore 的 ``_max_streams_semaphore.acquire()`` 在
-            ``client.send()`` 内部且**不受任何 httpx timeout 约束**。这里用
-            ``wait_for`` 包住 send，把「等 HTTP/2 流槽位」的永久挂起变成
-            ``llm_stream_timeout`` 有界失败。
+        def _send_budget():
+            """本次 send 允许的最长等待 + 是否由「send 短超时」决定。
 
-            另外用 ``LLM_STREAM_CONNECT_TIMEOUT``（默认 30s）给 send 单独设
-            更短的超时：真机上「4–5 条对话后卡死」要等满空闲上限 120s 才暴露，
-            一次事故 ≈ 2×120s；30s 能更早发现半死连接并触发重建。
+            只有 ``LLM_STREAM_CONNECT_TIMEOUT``（专门的「等响应头」预算）成为
+            决定性约束时，超时才能被判定为「请求已发出、上游没回响应头」——
+            这也是 F1 唯一允许重试的形态。若整体/空闲上限更小，说明是调用方
+            自己把预算收窄了，重试只会超出预算，不做。
             """
-            client = client_ref[0]
-            if client is None or _client_closed(client):
-                # 上一次尝试已经把共享 client 丢弃（超时/传输异常）：
-                # 重试或 fallback 换新 client，绝不复用关闭的池。
-                client = await self._ensure_http_client()
-                client_ref[0] = client
             timeout = _llm_next_timeout(deadline, idle_timeout)
             connect_cap = _llm_stream_connect_timeout()
             capped = connect_cap is not None and (
                 timeout is None or connect_cap < timeout)
             if capped:
                 timeout = connect_cap
-            if timeout is not None and timeout <= 0:
-                raise LLMStreamTimeout(
-                    f"LLM 流式请求超时（{_describe_llm_timeout()}）：已无剩余时间",
-                    timeout=0.0,
-                )
+            return timeout, capped
+
+        async def _send_once(client, timeout, capped):
+            """发一次流式请求并等响应头；超时抛 ``LLMStreamTimeout``。"""
             request = client.build_request(
                 "POST",
                 f"{base_url}/chat/completions",
@@ -1668,6 +1769,108 @@ class LLMService:
                     detail={"ms": round((time.monotonic() - t_send) * 1000, 1)},
                 )
 
+        async def _connect():
+            """建立流式连接（可重试，带整体墙钟上限 + send 短超时）。
+
+            关键点：httpcore 的 ``_max_streams_semaphore.acquire()`` 在
+            ``client.send()`` 内部且**不受任何 httpx timeout 约束**。这里用
+            ``wait_for`` 包住 send，把「等 HTTP/2 流槽位」的永久挂起变成
+            ``llm_stream_timeout`` 有界失败。
+
+            另外用 ``LLM_STREAM_CONNECT_TIMEOUT``（默认 30s）给 send 单独设
+            更短的超时：真机上「4–5 条对话后卡死」要等满空闲上限 120s 才暴露，
+            一次事故 ≈ 2×120s；30s 能更早发现半死连接并触发重建。
+
+            F1（本函数的核心）：根因结论是「请求已发出、上游 120s 没回响应头」，
+            而这几乎必然是一次性的僵尸连接/网络抖动。因此在 **send 阶段、
+            由 send 短超时判定、且尚未产出任何 token** 时，丢弃旧 client 后用
+            **新 client 在同一请求内重试一次**；仍拿不到响应头才升级为
+            ``error_code=llm_upstream_header_timeout``（与 ``llm_stream_timeout``
+            区分：前者是「重试后仍无响应头」）。重试只允许一次。
+
+            边界：一旦有 token 产出（响应头已到、流中途静默），走的是
+            ``_aiter_with_deadline`` 的空闲超时路径，**永不重试**（会重复输出）。
+            """
+            client = client_ref[0]
+            if client is None or _client_closed(client):
+                # 上一次尝试已经把共享 client 丢弃（超时/传输异常）：
+                # 重试或 fallback 换新 client，绝不复用关闭的池。
+                client = await self._ensure_http_client()
+                client_ref[0] = client
+            timeout, capped = _send_budget()
+            if timeout is not None and timeout <= 0:
+                raise LLMStreamTimeout(
+                    f"LLM 流式请求超时（{_describe_llm_timeout()}）：已无剩余时间",
+                    timeout=0.0,
+                )
+            try:
+                return await _send_once(client, timeout, capped)
+            except LLMStreamTimeout:
+                if not _should_retry_header_timeout(
+                        capped=capped, already_retried=header_retry_used[0],
+                        deadline=deadline):
+                    raise
+                # 先丢弃旧 client（= 计一次重建）；只有真的丢成功才重试 ——
+                # 阈值 N>1 或外部 client 视为「不换连接」，重试同一 client 没有意义。
+                dropped = await self._discard_http_client(
+                    client, reason="upstream_header_timeout")
+                if not dropped:
+                    raise
+                header_retry_used[0] = True
+                llm_diag.note_header_timeout_retry()
+                retry_client = await self._ensure_http_client()
+                client_ref[0] = retry_client
+                retry_timeout, retry_capped = _send_budget()
+                logger.warning(
+                    "[LLM] 上游无响应头（send 短超时 %ss）：已丢弃半死 client，"
+                    "用新 client 在同一请求内重试一次（剩余预算 %ss）",
+                    timeout,
+                    -1 if retry_timeout is None else retry_timeout,
+                )
+                llm_diag.log_state(
+                    "header_timeout_retry", retry_client, level=logging.WARNING,
+                    detail={"first_timeout_s": timeout,
+                            "retry_timeout_s": retry_timeout,
+                            "retried": True},
+                )
+                if retry_timeout is not None and retry_timeout <= 0:
+                    header_retry_exhausted[0] = True
+                    llm_diag.note_upstream_header_timeout()
+                    raise LLMStreamTimeout(
+                        f"LLM 流式连接未建立（{_describe_llm_timeout()}）："
+                        "重试前已无剩余时间，上游无响应头",
+                        error_code="llm_upstream_header_timeout",
+                        timeout=0.0,
+                    ) from None
+                try:
+                    return await _send_once(
+                        retry_client, retry_timeout, retry_capped)
+                except LLMStreamTimeout:
+                    header_retry_exhausted[0] = True
+                    llm_diag.note_upstream_header_timeout()
+                    logger.warning(
+                        "[LLM] 新 client 重试后仍无响应头（%.1fs）："
+                        "判定 error_code=llm_upstream_header_timeout（重试仅一次，不再放大）",
+                        retry_timeout if retry_timeout is not None else -1.0,
+                    )
+                    raise LLMStreamTimeout(
+                        f"LLM 流式连接在 {retry_timeout:g}s 内仍未建立"
+                        "（丢弃半死 client 并重试一次后仍无响应头）："
+                        "上游无响应 / 连接已失效",
+                        error_code="llm_upstream_header_timeout",
+                        timeout=retry_timeout,
+                    ) from None
+
+        def _should_retry_header_timeout(*, capped, already_retried,
+                                         deadline) -> bool:
+            """F1 重试判据：send 短超时判定 + 未重试过 + 开关打开 + 预算够。"""
+            if already_retried or not capped or not _llm_header_retry_enabled():
+                return False
+            remaining = _llm_remaining(deadline)
+            if remaining is None:
+                return True
+            return remaining > _llm_header_retry_min_remaining()
+
         # T07：重试的供应商请求 usage 无法确认，计入当前 run 账本（不当 0）。
         _retry_charge = getattr(settings, "RUN_BUDGET_UNKNOWN_RETRY_TOKENS", 1024)
 
@@ -1690,16 +1893,24 @@ class LLMService:
         except LLMRequestTimeout as exc:
             # 超时是明确判定：不再尝试备用提供商（剩余时间只会更少），
             # 但共享 client 里的半死连接必须先丢弃。
+            #
+            # F1：重试已经走过一次「丢弃 → 换新 client」；重试本身也失败时
+            # **不再丢弃第二个 client**（新 client 的连接已随 wait_for 取消被
+            # httpcore 终止，留着它下一次请求会正常新建连接）。否则一次事故会
+            # 被记成两次重建，把「重建次数」这个读数污染成失败次数。
             llm_diag.stream_finished(client_ref[0], error=True)
             llm_diag.log_state(
                 "stream_failed", client_ref[0], level=logging.WARNING,
                 detail={"error": getattr(exc, "error_code", "llm_request_timeout"),
                         "client": llm_diag.describe_client(client_ref[0])},
             )
-            await self._discard_http_client(
-                client_ref[0],
-                reason=f"connect_timeout:{getattr(exc, 'error_code', 'llm_request_timeout')}",
-            )
+            if not header_retry_exhausted[0]:
+                await self._discard_http_client(
+                    client_ref[0],
+                    reason=(
+                        f"connect_timeout:"
+                        f"{getattr(exc, 'error_code', 'llm_request_timeout')}"),
+                )
             raise
         except Exception as primary_err:
             if _is_connection_failure(primary_err):

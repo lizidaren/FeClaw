@@ -43,6 +43,25 @@ class Settings(BaseSettings):
     # 数据库 URL
     DATABASE_URL: str = "mysql+pymysql://root:@localhost:3306/FeClaw"
 
+    # ─── DB 连接池（F3：先止血，再谈长调用）───────────────────────────────
+    # 真机实测（notes/refactor/verify/stream-slots/REPORT.md §2.3(c) / soak-06）：
+    # 40 连发里 7 条精确 30.0s、14 次
+    # ``QueuePool limit of size 5 overflow 10 reached, connection timed out,
+    # timeout 30.00``、7 个 run 以 ``runner_crashed`` 结束。用户体感是「发出去
+    # 30s 没 token」，但根因是 **DB 连接池排队**，不是 LLM 超时。
+    #
+    # SQLAlchemy 默认 pool_size=5 / max_overflow=10 / pool_timeout=30s。实测后台
+    # 并发峰值 8 条（记忆/画像/反思/统计）+ 前台 chat 与 runner 的短会话就把
+    # 15 条连接耗干，于是后来者排满 30s 才失败。
+    #   * pool_size 5 → 10：把「后台 8 条并发 + 前台」的稳态装得下（5+10=15
+    #     已实测不够；10+20=30 留出 2 倍余量，且远低于 MySQL 默认
+    #     max_connections=151）；
+    #   * pool_timeout 30 → 10：池满时 10s 就有界失败（run 记 failed、前端可重试），
+    #     不再让用户空等 30s，也不再拖到大模型侧超时之后。
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 20
+    DB_POOL_TIMEOUT: float = 10.0
+
     # LLM 配置
     ZHIPU_API_KEY: str = ""
     DEEPSEEK_API_KEY: str = ""
@@ -112,6 +131,19 @@ class Settings(BaseSettings):
     # 1（默认）= 每次超时/传输异常立即重建（一条半死连接不该等到下一次事故）；
     # N>1 = 连续 N 次才重建；<=0 = 只做有界失败、不重建（不推荐）。
     LLM_CLIENT_REBUILD_AFTER_TIMEOUTS: int = 1
+    # ─── F1：响应头超时后的「同一请求内换连接重试一次」───────────────────
+    # 根因结论（notes/refactor/verify/stream-slots/REPORT.md §4.1/§5 F1）：
+    # 120s 超时的形态是「请求已发出、上游没回响应头」，几乎必然是一次性的
+    # 僵尸连接/网络抖动。此时丢弃半死 client 后用**新 client**在同一请求内
+    # 重试一次，远好于让用户直接吃一次 30s 失败。
+    #   * 只对 send 阶段生效（由 LLM_STREAM_CONNECT_TIMEOUT 判定）；
+    #   * 已经产出 token 后的空闲超时**永不重试**（会造成重复输出）；
+    #   * 只重试一次，避免把等待/费用放大成 N 倍。
+    # 1（默认）= 开启；<=0 = 关闭（回到「直接失败 + 重建」）。
+    LLM_STREAM_HEADER_RETRY: int = 1
+    # 重试前至少要剩下的整体预算（秒）：不够就不重试，避免「两次超时」比
+    # 一次失败更糟。仅当 LLM_REQUEST_TIMEOUT > 0 时有意义。
+    LLM_STREAM_HEADER_RETRY_MIN_REMAINING: float = 1.0
 
     # OAuth / OIDC Client 配置
     # 默认使用 FirstEntrancePlatform 兼容路径，可覆盖以接入任意 OIDC Provider

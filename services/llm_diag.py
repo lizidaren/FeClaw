@@ -69,6 +69,12 @@ class _Counters:
         "streams_done_marker",
         "streams_eof",
         "streams_abnormal",
+        # F1（响应头超时重试）：send 阶段「等不到响应头」——这是唯一值得
+        # 「换一条新连接再试一次」的失败形态。两个计数分开记：
+        #   * header_timeout_retries：真正发起了重试（每次事故最多 +1，不放大）；
+        #   * upstream_header_timeouts：重试后仍然没有响应头（最终判定）。
+        "header_timeout_retries",
+        "upstream_header_timeouts",
     )
 
     def __init__(self) -> None:
@@ -88,6 +94,8 @@ class _Counters:
         self.streams_done_marker = 0
         self.streams_eof = 0
         self.streams_abnormal = 0
+        self.header_timeout_retries = 0
+        self.upstream_header_timeouts = 0
 
 
 _c = _Counters()
@@ -153,6 +161,24 @@ def note_rebuild() -> int:
     with _c.lock:
         _c.rebuilds += 1
         return _c.rebuilds
+
+
+def note_header_timeout_retry() -> int:
+    """F1：一次「等不到响应头」的 send 超时触发了「换新 client 重试一次」。
+
+    每次事故最多 +1（重试只允许一次，避免把等待放大成 N 倍）；它和
+    ``rebuilds`` 一起用能区分「只是重建了 client」与「重建后又发了一次请求」。
+    """
+    with _c.lock:
+        _c.header_timeout_retries += 1
+        return _c.header_timeout_retries
+
+
+def note_upstream_header_timeout() -> int:
+    """F1：重试后仍然拿不到响应头 —— 最终判定为 ``llm_upstream_header_timeout``。"""
+    with _c.lock:
+        _c.upstream_header_timeouts += 1
+        return _c.upstream_header_timeouts
 
 
 # ── 热路径计数器 ───────────────────────────────────────────────────────────
@@ -251,6 +277,8 @@ def counters() -> Dict[str, int]:
             "streams_done_marker": _c.streams_done_marker,
             "streams_eof": _c.streams_eof,
             "streams_abnormal": _c.streams_abnormal,
+            "header_timeout_retries": _c.header_timeout_retries,
+            "upstream_header_timeouts": _c.upstream_header_timeouts,
         }
 
 
@@ -630,5 +658,7 @@ def reset_for_tests() -> None:
         _c.streams_done_marker = 0
         _c.streams_eof = 0
         _c.streams_abnormal = 0
+        _c.header_timeout_retries = 0
+        _c.upstream_header_timeouts = 0
     with _clients_lock:
         _clients.clear()

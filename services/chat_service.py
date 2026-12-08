@@ -1258,6 +1258,11 @@ class ChatService:
                 await self._load_history_from_group_messages()
                 return
 
+            # F3：DB 会话只做「短用」——查完就关，**不在 with 里 await**。
+            # 原实现把 WeChat 回退读取（`await`）放在 `with get_session()` 内，
+            # 等待期间一直占着连接池的一条连接；后台/并发一多就会排队到
+            # pool_timeout（实测 30s），表现为「发出去 30s 没 token」。
+            history: Optional[List[Dict[str, Any]]] = None
             with get_session() as db:
                 query = db.query(ChatHistory).filter(
                     ChatHistory.user_id == int(self.user_id),
@@ -1271,7 +1276,7 @@ class ChatService:
 
                 records = query.order_by(ChatHistory.created_at.asc()).limit(200).all()
                 if records:
-                    history: List[Dict[str, Any]] = []
+                    history = []
                     for r in records:
                         # 加载 tool 字段（仅在新版（带 tool_call_id 等）记录时使用）
                         if getattr(r, "tool_call_id", None) or getattr(r, "tool_name", None):
@@ -1287,10 +1292,14 @@ class ChatService:
                                 "role": r.role,
                                 "content": r.content or "",
                             })
-                    self.context.history = history
-                elif self.channel == "wechat":
-                    # 过渡期 fallback：ChatHistory 尚无数据，从 WeChatMessage 读取
-                    await self._load_history_from_wechat_messages(db)
+            if history is not None:
+                self.context.history = history
+            elif self.channel == "wechat":
+                # 过渡期 fallback：ChatHistory 尚无数据，从 WeChatMessage 读取。
+                # 用**新的短会话**，与上面的查询会话完全分开；本函数是纯同步
+                # DB 读取（没有 await），所以不会跨 await 持连接。
+                with get_session() as db:
+                    self._load_history_from_wechat_messages(db)
         except Exception as e:
             logger.debug(f"[ChatService] Failed to load history: {e}")
 
@@ -1345,8 +1354,12 @@ class ChatService:
             logger.warning(f"[ChatService] Failed to load group history: {e}")
             self.context.history = []
 
-    async def _load_history_from_wechat_messages(self, db):
-        """WeChat 渠道过渡期 fallback：从 WeChatMessage 读取历史并转换为 ChatHistory 格式"""
+    def _load_history_from_wechat_messages(self, db):
+        """WeChat 渠道过渡期 fallback：从 WeChatMessage 读取历史并转换为 ChatHistory 格式。
+
+        F3：保持**同步**（内部没有 await）。调用方在短会话内同步调用，
+        不需要为「await 一下其实不挂起」的写法埋单。
+        """
         from models.database import WeChatBinding, WeChatMessage
         import re as _re
 

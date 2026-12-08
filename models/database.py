@@ -86,6 +86,30 @@ class Database:
                 logger.warning("Schema baseline recording failed: %s", _e)
 
 
+def _pool_kwargs(url) -> dict:
+    """F3：QueuePool 参数（pool_size / max_overflow / pool_timeout）。
+
+    真机实测（``notes/refactor/verify/stream-slots/REPORT.md`` soak-06）：
+    SQLAlchemy 默认 ``5 + 10``、``pool_timeout=30s`` 在后台记忆/画像并发时被
+    耗干，用户看到的是「30s 没 token」+ ``runner_crashed``。这里把容量与排队
+    上限改成 ``settings`` 可覆盖（默认 10 + 20 / 10s），见 ``config.py`` 注释。
+
+    只对 QueuePool（MySQL）生效：SQLite 走 ``StaticPool`` /
+    ``SingletonThreadPool``（测试 ``sqlite:///:memory:`` 与 §A.7 的临时文件库），
+    传 ``pool_size`` 会直接 ``TypeError``。
+    """
+    if "sqlite" in str(url or "").lower():
+        return {}
+    try:
+        return {
+            "pool_size": int(getattr(settings, "DB_POOL_SIZE", 10)),
+            "max_overflow": int(getattr(settings, "DB_MAX_OVERFLOW", 20)),
+            "pool_timeout": float(getattr(settings, "DB_POOL_TIMEOUT", 10.0)),
+        }
+    except (TypeError, ValueError):  # pragma: no cover - 配置坏时回落到默认
+        return {}
+
+
 def create_database(url=None, *, echo=None, **engine_kw) -> Database:
     """构造一个 ``Database``。``DATABASE_URL`` 只在无 url 调用时读取。
 
@@ -98,6 +122,8 @@ def create_database(url=None, *, echo=None, **engine_kw) -> Database:
     if echo is None:
         echo = settings.DEBUG
     kw = dict(pool_pre_ping=True, pool_recycle=3600, echo=echo)
+    # F3：pool_size / max_overflow / pool_timeout（SQLite 跳过）。
+    kw.update(_pool_kwargs(url))
     kw.update(engine_kw)
     engine = create_engine(url, **kw)
     session_factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
