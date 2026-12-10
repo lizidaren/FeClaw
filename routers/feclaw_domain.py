@@ -16,11 +16,12 @@ FeClaw 域名专用路由
 
 import logging
 from typing import Optional
+from datetime import datetime, timedelta, timezone
 from config import settings
 from fastapi import APIRouter, Request, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func
 import os
 import base64
@@ -41,6 +42,7 @@ from utils.auth import (
     is_token_revoked,
 )
 from utils.auth_cookies import clear_auth_cookies, clear_session_cookies
+from utils.csrf import csrf_protect
 from models.database import User as DbUser
 from utils.qr import generate_qr_data_url
 from services.file_storage import create_file_storage as s
@@ -74,6 +76,46 @@ templates = Jinja2Templates(env=_env)
 # （Q12 单点判定），此处仅 re-export —— 其它模块（feclaw_chat / wechat /
 # static_site_public / apps_gateway）仍按旧路径 `from routers.feclaw_domain import ...`
 # 导入，保持向后兼容。
+
+
+def wants_html(request: Request) -> bool:
+    """请求是否来自页面导航（Accept 含 text/html）。
+
+    P1-1（E2E-8 G1）：页面路由的 403/404 此前由 FastAPI 默认渲染成裸 JSON
+    ``{"detail": "..."}``，普通用户看到的是机器文档。这里做内容协商：
+    浏览器导航 → 品牌错误页；API / fetch（``Accept: */*`` 或 json）→ 仍 JSON。
+    """
+    accept = (request.headers.get("accept") or "").lower()
+    return "text/html" in accept
+
+
+def brand_error_page(status_code: int, message: str = "", heading: str = "") -> HTMLResponse:
+    """渲染 FeClaw 品牌错误页（复用 static_site_public 的 404 模板）。
+
+    ``static_site_public`` 在模块级 import 本模块，所以这里必须**延迟导入**
+    以避免循环依赖；请求期两模块均已加载，代价可忽略。
+    """
+    from routers.static_site_public import render_feclaw_error
+
+    return HTMLResponse(
+        content=render_feclaw_error(
+            status_code,
+            heading=heading or str(status_code),
+            message=message,
+        ),
+        status_code=status_code,
+    )
+
+
+def _forbidden_page(request: Request, message: str = "无权访问该页面") -> HTMLResponse:
+    """页面路由的所有权校验失败 → 品牌 403 页（而不是裸 JSON）。
+
+    仅对浏览器导航（``Accept: text/html``）生效；API/fetch 请求保持原有
+    ``HTTPException(403, "无权访问")`` JSON 契约不变。
+    """
+    if not wants_html(request):
+        raise HTTPException(status_code=403, detail="无权访问")
+    return brand_error_page(403, message=message, heading="403")
 
 
 def get_agent_info(agent_hash: str) -> Optional[dict]:
@@ -179,7 +221,7 @@ async def get_user_for_page(request: Request) -> Optional[str]:
 # ==================== 认证选项端点 ====================
 
 @router.post("/api/auth/logout")
-async def logout_api(request: Request):
+async def logout_api(request: Request, _csrf: None = Depends(csrf_protect)):
     """退出登录：服务端吊销 + 清除全部认证 cookie。
 
     Q1 修复的两个缺陷：
@@ -381,11 +423,97 @@ class FileInfo(BaseModel):
     size: int
     type: str
     updated_at: str
+    # S6（§5.2）：展示值由服务端算，前端不再 formatSize / formatTime。
+    size_text: str = ""
+    created_at_text: str = ""
+    # 存储层只暴露单一 mtime（COS LastModified / os.stat().st_mtime），
+    # 故 created_at_text 与 updated_at_text 同源；两个名字分别对齐「条目时间
+    # 字段叫 updated_at」与 §5.2 的 created_at_text 契约。
+    updated_at_text: str = ""
 
 
 class FileListResponse(BaseModel):
     path: str
     files: list
+    # S6（§3.14）：后端身份与能力由服务端声明，前端不再用 STS 是否 200 猜。
+    storage_backend: str = ""
+    capabilities: dict = Field(default_factory=dict)
+
+
+# ── S6（§3.14 / §5.2）：文件列表展示值的唯一权威来源 ────────────────────────
+# 固定 +08:00 而不用 zoneinfo：生产 Linux 有 tzdata，Windows/精简镜像没有；
+# 中国无夏令时，固定偏移与 Asia/Shanghai 等价且不引入运行时依赖。
+_CST = timezone(timedelta(hours=8))
+
+
+def _format_size_text(size) -> str:
+    """与旧前端 ``formatSize`` 同口径：0 → ``-``，其余 1 位小数的 B/KB/MB/GB。"""
+    try:
+        value = int(size or 0)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return "-"
+    for unit, factor in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
+        if value >= factor:
+            text = f"{value / factor:.1f}".rstrip("0").rstrip(".")
+            return f"{text} {unit}"
+    return f"{value} B"
+
+
+def _format_display_time(raw, backend: str = "cos") -> str:
+    """把存储层时间戳格式化为「本地时间 (UTC+08:00)」；无法解析时原样返回。
+
+    含时区是契约的一部分（§5.2）：同一时刻在服务端只产出一个可显示文本，
+    浏览器不再各自 ``new Date(...)`` 成本地时区字符串。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        # 2026-12-06：LocalStorage 已改为返回真实 UTC（`datetime.fromtimestamp(ts, tz=utc)`，
+        # 见 services/local_storage.py），与 COS 的 ISO8601+Z 口径一致；
+        # 原先按「本地墙钟」特判 local 的分支已无必要，且会造成两个后端不一致。
+        # 统一按 UTC 解析再转 +08:00。
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        moment = datetime.fromisoformat(iso)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(_CST).strftime("%Y-%m-%d %H:%M:%S") + " (UTC+08:00)"
+    except (TypeError, ValueError):
+        return text
+
+
+def _make_file_info(*, name: str, path: str, size, type: str, updated_at: str,
+                    backend: str = "cos") -> FileInfo:
+    """构造条目：旧字段逐字保留，另附服务端格式化文本。"""
+    when = _format_display_time(updated_at, backend=backend)
+    return FileInfo(
+        name=name,
+        path=path,
+        size=size,
+        type=type,
+        updated_at=updated_at,
+        size_text=_format_size_text(size),
+        created_at_text=when,
+        updated_at_text=when,
+    )
+
+
+def _storage_backend_name(storage) -> str:
+    """后端身份取**实际承接本次请求的实例**，不是 settings.STORAGE_MODE 的推测。"""
+    from services.local_storage import LocalStorage
+
+    return "local" if isinstance(storage, LocalStorage) else "cos"
+
+
+def _storage_capabilities(storage) -> dict:
+    """能力开关按实例真实支持的方法声明（本地后端没有 STS / 预签名 URL）。"""
+    return {
+        "direct_upload": hasattr(storage, "generate_sts_credential"),
+        "signed_url": hasattr(storage, "generate_presigned_put_url"),
+        "server_proxy": hasattr(storage, "get_file_content"),
+    }
 
 
 class TOTPGenerateResponse(BaseModel):
@@ -397,7 +525,7 @@ class TOTPGenerateResponse(BaseModel):
 
 # Q19/C2: /api/totp/verify 限流（IP + agent_hash 双维度，防 6 位码在线爆破）
 # FIX-A：限流下沉到 services/rate_limiter.py 单点（SlidingWindowLimiter），
-# 孪生端点 /api/workspace/totp/verify 等所有调用方自动继承同一桶。
+# 所有调用方自动继承同一桶（T-1 已删除孪生端点 /api/workspace/totp/verify）。
 # 下列 `_totp_verify_*` 别名仅为向后兼容（tests/test_q19_security.py 直接 import）。
 from services.rate_limiter import totp_verify_limiter as _totp_verify_limiter
 
@@ -417,10 +545,25 @@ async def verify_totp(request: TOTPVerifyRequest, req: Request):
     Q20/H10：TOTP 登录成功后由服务端下发 HttpOnly 会话 cookie（此前靠前端
     `document.cookie` 写同名 cookie，令 HttpOnly 失效）。前端仍从响应体拿 token
     存 localStorage 用于 Authorization 头。
+
+    T-2：cookie **名字必须与读侧对称** —— 读侧（`_get_token_from_request` /
+    `utils.agent_access.extract_agent_token`）在子域下优先取
+    `feclaw_jwt_totp_<host 中的 agent_hash>`。此前这里写的是 host-only
+    `feclaw_jwt`：生产子域部署下它不覆盖主域，但单主机部署（本机/主域
+    `/agent/<hash>/settings` 的「验证码测试」）会把全站会话 cookie 改写成
+    Agent 作用域的 totp 令牌（e2e-5 实测）。因此只写 per-agent cookie：
+    子域访问继续可用，且不再污染 `feclaw_jwt` 全局会话。
     """
     client_ip = req.client.host if req.client else "unknown"
-    if _totp_verify_rate_limited(f"{client_ip}:{request.agent_hash}"):
-        raise HTTPException(status_code=429, detail="尝试次数过多，请稍后再试")
+    _totp_key = f"{client_ip}:{request.agent_hash}"
+    if _totp_verify_rate_limited(_totp_key):
+        # L-2：429 必须带 Retry-After（窗口剩余秒数），客户端才能正确退避。
+        _retry_after = max(1, int(_totp_verify_limiter.retry_after_seconds(_totp_key)))
+        raise HTTPException(
+            status_code=429,
+            detail="尝试次数过多，请稍后再试",
+            headers={"Retry-After": str(_retry_after)},
+        )
     result = TOTPService.verify_agent_totp(request.agent_hash, request.code)
     if not result:
         pass  # HTTPException already imported at module level
@@ -439,7 +582,7 @@ async def verify_totp(request: TOTPVerifyRequest, req: Request):
         _is_secure = _is_https
     resp = JSONResponse(content=TOTPVerifyResponse(**result).model_dump())
     resp.set_cookie(
-        key="feclaw_jwt",
+        key=f"feclaw_jwt_totp_{request.agent_hash}",
         value=result["token"],
         httponly=True,
         secure=_is_secure,
@@ -451,7 +594,11 @@ async def verify_totp(request: TOTPVerifyRequest, req: Request):
 
 
 @router.post("/api/totp/generate", response_model=TOTPGenerateResponse)
-async def generate_totp(request: TOTPVerifyRequest, user=Depends(get_current_user)):
+async def generate_totp(
+    request: TOTPVerifyRequest,
+    user=Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
     """生成 Agent 的 TOTP 二维码 + 登录链接（Q19/C2：不再返回验证码）。
 
     Q19/C2 修复：
@@ -520,6 +667,83 @@ def _vfs_path(agent_hash: str, path: str) -> str:
 def _is_public_path(path: str) -> bool:
     """路径是否指向 /public 共享空间（与 VFS 侧 `_is_public_path` 同一语义，path 级）。"""
     return path == "public" or path.startswith("public/")
+
+
+def _vfs_index_status_url(path: str) -> str:
+    """索引终态的查询路径（复用现有 GET /api/file，不新增路由）。"""
+    from urllib.parse import quote as _quote
+
+    return f"/api/file?path={_quote(path or '', safe='')}"
+
+
+async def _schedule_vfs_index(agent_hash: str, path: str) -> Optional[dict]:
+    """写入可索引文本后触发后台向量索引（P0-2），并回传可观测的终态（I-3）。
+
+    上传/写入接口原先直接 ``upload_file()`` / ``put_object()``，从不经过
+    VfsIndexer，导致「文件能读回、但永远搜不到」。这里复用 VFS 侧同一套
+    可索引判定，后台线程执行；失败不阻断写入。
+
+    I-3：原先响应里只有 ``index.scheduled=true``，``indexed/skipped/error``
+    只存在于进程内状态表，HTTP 侧不可见。现在：
+
+    * 后台索引在 ``INDEX_SYNC_WAIT_SECONDS`` 预算内结束 ⇒ 直接返回
+      ``status/ok/indexed/chunks/reason``（同步可得）；
+    * 仍在跑 ⇒ ``status="running"`` + ``index_status_url``（现成的
+      ``GET /api/file``，其响应带同一份索引终态），调用方可轮询。
+
+    非可索引路径（图片/二进制/Agent 配置文件）返回 ``None``，不产生 index 字段。
+    """
+    import asyncio
+
+    from services.vfs_indexer import (
+        is_indexable_path,
+        schedule_index,
+        wait_for_index,
+    )
+
+    if not is_indexable_path(path):
+        return None
+    try:
+        scheduled = schedule_index(agent_hash, path)
+    except Exception as exc:  # noqa: BLE001 - 索引失败不能把写入变成 500
+        logger.error(
+            "[File] 触发向量索引失败 agent=%s path=%s: %s",
+            agent_hash, path, exc, exc_info=True,
+        )
+        return {"scheduled": False, "status": "error", "error": str(exc)}
+
+    try:
+        budget = float(getattr(settings, "INDEX_SYNC_WAIT_SECONDS", 1.5))
+    except (TypeError, ValueError):
+        budget = 1.5
+
+    final = None
+    if budget > 0:
+        # 轮询 wait_for_index 会 sleep：放线程里，别堵事件循环。
+        final = await asyncio.to_thread(
+            wait_for_index, agent_hash, path, budget
+        )
+
+    terminal = bool(final) and final.get("status") != "running"
+    status = (final or {}).get("status") or "running"
+    payload = {
+        "scheduled": bool((scheduled or {}).get("scheduled", True)),
+        "status": status,
+        "ok": bool((final or {}).get("ok", False)) if terminal else False,
+        "file_path": path,
+        "index_status_url": _vfs_index_status_url(path),
+    }
+    if terminal:
+        indexed = int(final.get("indexed") or 0)
+        payload["chunks"] = int(final.get("chunks") or 0)
+        payload["indexed"] = indexed
+        reason = final.get("error") or ""
+        if not reason and status == "indexed":
+            reason = f"已建立向量索引（{indexed} 个分块）"
+        payload["reason"] = reason
+    else:
+        payload["reason"] = "索引仍在后台执行，可轮询 index_status_url 查询终态"
+    return payload
 
 
 def _assert_writable_vfs_path(agent_hash: str, path: str) -> str:
@@ -615,6 +839,22 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
     if _os.path.isabs(path) or ".." in path:
         raise HTTPException(status_code=400, detail="Invalid path")
 
+    # S6：后端身份 / 能力 / 展示文本全部由服务端派生（前端只渲染）。
+    storage = s()
+    _backend = _storage_backend_name(storage)
+    _capabilities = _storage_capabilities(storage)
+
+    def _payload(listed_path: str, items: list) -> FileListResponse:
+        return FileListResponse(
+            path=listed_path,
+            files=items,
+            storage_backend=_backend,
+            capabilities=_capabilities,
+        )
+
+    def _info(**kwargs) -> FileInfo:
+        return _make_file_info(backend=_backend, **kwargs)
+
     # VFS 路径映射
     cos_prefix_base = f"feclaw/agents/{agent_hash}"
     public_prefix_base = "feclaw/public"
@@ -625,7 +865,7 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
 
         # 1. Agent 目录下的子目录
         agent_prefix = f"{cos_prefix_base}/"
-        objects = s().list_objects(prefix=agent_prefix, max_keys=1000) or []
+        objects = storage.list_objects(prefix=agent_prefix, max_keys=1000) or []
         seen = set()
         for obj in objects:
             key = obj.get('Key', '')
@@ -638,31 +878,31 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
                 d = rel.split('/')[0]
                 if d and d not in seen and not d.startswith('.'):
                     seen.add(d)
-                    files.append(FileInfo(name=d, path=d, size=0, type="dir", updated_at=""))
+                    files.append(_info(name=d, path=d, size=0, type="dir", updated_at=""))
             else:
                 if rel not in seen and not rel.startswith('.'):
                     seen.add(rel)
-                    files.append(FileInfo(name=rel, path=rel, size=obj.get('Size', 0), type="file",
+                    files.append(_info(name=rel, path=rel, size=obj.get('Size', 0), type="file",
                         updated_at=obj.get('LastModified', '').split('.')[0] if obj.get('LastModified') else ""))
 
         # 2. 检查 /public/ 是否存在（全局公共空间）
-        public_objects = s().list_objects(prefix=f"{public_prefix_base}/", max_keys=1) or []
+        public_objects = storage.list_objects(prefix=f"{public_prefix_base}/", max_keys=1) or []
         if public_objects and 'public' not in seen:
-            files.append(FileInfo(name="public", path="public", size=0, type="dir", updated_at=""))
+            files.append(_info(name="public", path="public", size=0, type="dir", updated_at=""))
 
         # 3. 检查 /config/ 虚拟配置目录是否存在
         config_keys = _list_config_keys(agent_hash)
         if config_keys and 'config' not in seen:
-            files.append(FileInfo(name="config", path="config", size=0, type="dir", updated_at=""))
+            files.append(_info(name="config", path="config", size=0, type="dir", updated_at=""))
 
         files.sort(key=lambda x: (0 if x.type == "dir" else 1, x.name))
-        return FileListResponse(path="", files=files)
+        return _payload("", files)
 
     # 非根目录：config 虚拟配置目录
     if path == "config" or path.startswith("config/"):
         keys = _list_config_keys(agent_hash)
         if not keys:
-            return FileListResponse(path=path, files=[])
+            return _payload(path, [])
         subpath = path[7:] if path.startswith("config/") else ""  # "agent/BOOTSTRAP.md"
         subprefix = f"{subpath}/" if subpath else ""
         cfiles = []
@@ -678,14 +918,14 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
                 d = rel.split('/')[0]
                 if d and d not in seen:
                     seen.add(d)
-                    cfiles.append(FileInfo(name=d, path=f"config/{subpath}/{d}".replace("//", "/").strip("/"),
+                    cfiles.append(_info(name=d, path=f"config/{subpath}/{d}".replace("//", "/").strip("/"),
                         size=0, type="dir", updated_at=""))
             else:
                 if rel not in seen:
                     seen.add(rel)
-                    cfiles.append(FileInfo(name=rel, path=f"config/{subpath}/{rel}".replace("//", "/").strip("/"),
+                    cfiles.append(_info(name=rel, path=f"config/{subpath}/{rel}".replace("//", "/").strip("/"),
                         size=0, type="file", updated_at=""))
-        return FileListResponse(path=path, files=cfiles)
+        return _payload(path, cfiles)
 
     # 非根目录：public / agent
     is_public = path == "public" or path.startswith("public/")
@@ -695,7 +935,7 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
     else:
         prefix = f"{cos_prefix_base}/{path}".rstrip("/") + "/"
 
-    objects = s().list_objects(prefix=prefix, max_keys=1000) or []
+    objects = storage.list_objects(prefix=prefix, max_keys=1000) or []
     files = []
     seen_names = set()
 
@@ -712,16 +952,16 @@ async def list_files(request: Request, path: str = "", agent_hash: str = Depends
             dir_name = rel_path.split('/')[0]
             if dir_name and dir_name not in seen_names and not dir_name.startswith('.'):
                 seen_names.add(dir_name)
-                files.append(FileInfo(name=dir_name, path=f"{path}/{dir_name}".strip("/"),
+                files.append(_info(name=dir_name, path=f"{path}/{dir_name}".strip("/"),
                     size=0, type="dir", updated_at=""))
         else:
             if rel_path not in seen_names and not rel_path.startswith('.'):
                 seen_names.add(rel_path)
-                files.append(FileInfo(name=rel_path, path=f"{path}/{rel_path}".strip("/"),
+                files.append(_info(name=rel_path, path=f"{path}/{rel_path}".strip("/"),
                     size=obj.get('Size', 0), type="file",
                     updated_at=obj.get('LastModified', '').split('.')[0] if obj.get('LastModified') else ""))
 
-    return FileListResponse(path=path, files=files)
+    return _payload(path, files)
 
 
 # ==================== 文件操作 API ====================
@@ -734,6 +974,8 @@ class FileContentResponse(PydanticModel):
     content: str
     size: int
     binary: bool = False
+    # I-3：索引终态的查询出口（原实现只有写入响应里的 scheduled=true）
+    index: Optional[dict] = None
 
 
 class FileUpdateRequest(PydanticModel):
@@ -764,6 +1006,16 @@ async def get_file(path: str, request: Request, agent_hash: str = Depends(get_au
         pass  # HTTPException already imported at module level
         raise HTTPException(status_code=404, detail="File not found")
 
+    # I-3：把同一份索引终态暴露给 GET /api/file（异步索引的唯一查询出口）
+    index_status = None
+    try:
+        from services.vfs_indexer import get_index_status, is_indexable_path
+
+        if is_indexable_path(path):
+            index_status = get_index_status(agent_hash, path)
+    except Exception:  # noqa: BLE001 - 索引状态查询失败不能影响读文件
+        logger.debug("[File] 读取索引状态失败 agent=%s path=%s", agent_hash, path)
+
     # 检测是否为二进制文件
     import mimetypes
     mime_type, _ = mimetypes.guess_type(path)
@@ -776,18 +1028,26 @@ async def get_file(path: str, request: Request, agent_hash: str = Depends(get_au
             path=path,
             content=encoded,
             size=len(content),
-            binary=True
+            binary=True,
+            index=index_status,
         )
 
     return FileContentResponse(
         path=path,
         content=content.decode('utf-8') if isinstance(content, bytes) else content,
-        size=len(content)
+        size=len(content),
+        index=index_status,
     )
 
 
 @router.put("/api/file")
-async def update_file(path: str, body: FileUpdateRequest, req: Request, agent_hash: str = Depends(get_authorized_agent_hash)) -> dict:
+async def update_file(
+    path: str,
+    body: FileUpdateRequest,
+    req: Request,
+    agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """更新文件内容（Q12：归属校验由 get_authorized_agent_hash 统一把关）"""
     # Validate path (prevent path traversal)
     import os as _os
@@ -849,11 +1109,20 @@ async def update_file(path: str, body: FileUpdateRequest, req: Request, agent_ha
     content_bytes = body.content.encode('utf-8')
     s().put_object(full_path, content_bytes)
 
-    return {"status": "success", "path": path, "size": len(content_bytes)}
+    result = {"status": "success", "path": path, "size": len(content_bytes)}
+    index_info = await _schedule_vfs_index(agent_hash, path)
+    if index_info:
+        result["index"] = index_info
+    return result
 
 
 @router.delete("/api/file")
-async def delete_file(path: str, request: Request, agent_hash: str = Depends(get_authorized_agent_hash)) -> dict:
+async def delete_file(
+    path: str,
+    request: Request,
+    agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """删除文件（Q12：归属校验由 get_authorized_agent_hash 统一把关）"""
     # Validate path (prevent path traversal)
     import os as _os
@@ -955,7 +1224,12 @@ class SignedUrlResponse(PydanticModel):
     method: str  # "PUT" | "GET"
 
 @router.post("/api/file/signed-url", response_model=SignedUrlResponse)
-async def get_signed_url(body: SignedUrlRequest, req: Request, agent_hash: str = Depends(get_authorized_agent_hash)):
+async def get_signed_url(
+    body: SignedUrlRequest,
+    req: Request,
+    agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
+):
     """
     生成签名 URL（前端直接操作 COS）
 
@@ -1067,7 +1341,7 @@ async def home(request: Request):
             return RedirectResponse(url=f"/login?redirect_to=/{agent_hash}", status_code=302)
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         return templates.TemplateResponse(request, "agent_dashboard.html", {"request": request, "agent_hash": agent_hash})
     else:
         # 检查是否为无效子域名（非 4–8 位 hex 的子域名）→ 302 回主域名
@@ -1197,7 +1471,7 @@ async def dashboard_page(request: Request, agent: Optional[int] = Query(None)):
     if agent_hash:
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         return templates.TemplateResponse(
             request, "agent_dashboard.html",
             {"request": request, "agent_hash": agent_hash, "is_admin": is_admin},
@@ -1222,7 +1496,7 @@ async def files_page(request: Request, path: str = ""):
             return RedirectResponse(url="/login", status_code=302)
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         rendered = templates.TemplateResponse(request, "agent_files.html", {
             "request": request,
             "agent_hash": agent_hash,
@@ -1258,7 +1532,7 @@ async def chat_page(request: Request, agent: Optional[int] = Query(None)):
             return RedirectResponse(url="/login", status_code=302)
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         return templates.TemplateResponse(request, "agent_chat.html", {
             "request": request,
             "agent_hash": agent_hash
@@ -1294,7 +1568,7 @@ async def settings_page(request: Request):
     if agent_hash:
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
-            raise HTTPException(status_code=403, detail="无权访问")
+            return _forbidden_page(request)
         return templates.TemplateResponse(request, "agent_settings_main.html", {"request": request, "agent_hash": agent_hash, "is_admin": is_admin})
     return templates.TemplateResponse(request, "settings.html", {"request": request, "is_admin": is_admin})
 
@@ -1316,7 +1590,7 @@ async def configure_page(request: Request):
         # 根域名没有独立的 /configure 页面，回控制台
         return RedirectResponse(url="/dashboard", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     # 有域名用子域名，无域名 fallback 到当前请求 host（与 /agent/{hash}/configure 一致）
     if settings.FECLAW_PUBLIC_URL and settings.FECLAW_SUBDOMAIN_ENABLED:
         agent_base_url = f"https://{agent_hash}.{settings.FECLAW_PUBLIC_URL}"
@@ -1348,12 +1622,33 @@ def _verify_agent_ownership(agent_hash: str, user_id: str) -> bool:
 
 
 def _check_agent_configured(agent_hash: str) -> bool:
-    """检查 Agent 是否已完成配置页保存"""
+    """检查 Agent 是否已完成配置（P0-D4：与 GET /api/agent/{h}/config 同一判据）。
+
+    旧实现只认 `agent.configured_at`，而读接口 `GET /api/agent/{h}/config` 认
+    「VFS/DB 里有内容」⇒ 两套语义。结果是：配置页刚保存（或 Agent 已被
+    `/api/agent/initialize` 初始化过、人格文件已在 VFS 里），读接口说
+    `configured=true`，但页面闸门仍 302 回 /configure，用户被困在配置页。
+
+    判据统一收敛到 `services.agent_init_service.agent_is_configured`：
+    `configured_at` 快路径优先（零 I/O），未命中才探测「有没有内容」——VFS 的
+    soul/identity/user 至少一个非空，或 AgentConfig 里的 persona 非空（与读接口
+    `content_present` 完全同口径），仅存量 `configured_at IS NULL` 的 Agent 走这条
+    慢路径。
+    """
     from models.database import SessionLocal, AgentProfile
+    from services.agent_init_service import agent_init_service, agent_is_configured
+
     db = SessionLocal()
     try:
         agent = db.query(AgentProfile).filter(AgentProfile.hash == agent_hash).first()
-        return agent is not None and agent.configured_at is not None
+        if agent is None:
+            return False
+        if agent_is_configured(agent):
+            return True
+        persona = agent_init_service._read_config_db(agent_hash, "persona", db=db) or ""
+        if persona.strip():
+            return True
+        return agent_is_configured(agent, agent_init_service.has_persona_content(agent))
     finally:
         db.close()
 
@@ -1376,7 +1671,7 @@ async def agent_dashboard(agent_hash: str, request: Request):
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
     # 有子域名则重定向，无则渲染主域名下的 Agent 页面
@@ -1393,7 +1688,7 @@ async def agent_chat(agent_hash: str, request: Request):
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/chat", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
     sub = _redirect_to_subdomain(agent_hash, "/chat")
@@ -1409,7 +1704,7 @@ async def agent_files(agent_hash: str, request: Request):
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/files", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
     sub = _redirect_to_subdomain(agent_hash, "/files")
@@ -1422,15 +1717,28 @@ async def agent_files(agent_hash: str, request: Request):
 
 @router.get("/agent/{agent_hash}/settings", response_class=HTMLResponse)
 async def agent_settings(agent_hash: str, request: Request):
-    """Agent 设置 - 重定向到子域名"""
+    """Agent 设置页（有 FECLAW_PUBLIC_URL 时跳子域，否则根路径直接渲染）。
+
+    C-1：这里原先直接 ``return _redirect_to_subdomain(...)``，没有域名时该函数
+    返回 ``None``，FastAPI 于是给出 **200 空 body**（真实浏览器白屏）。
+    与 ``agent_chat`` / ``agent_files`` 保持一致：只在拿到重定向时才返回，
+    否则在根路径下渲染同一份模板。
+    """
     user_id = await get_user_for_page(request)
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/settings", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
-    return _redirect_to_subdomain(agent_hash, "/settings")
+    sub = _redirect_to_subdomain(agent_hash, "/settings")
+    if sub:
+        return sub
+    return templates.TemplateResponse(
+        request,
+        "agent_settings_main.html",
+        {"request": request, "agent_hash": agent_hash},
+    )
 
 
 @router.get("/agent/{agent_hash}/configure", response_class=HTMLResponse)
@@ -1440,7 +1748,7 @@ async def agent_configure(agent_hash: str, request: Request):
     if not user_id:
         return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/configure", status_code=302)
     if not _verify_agent_ownership(agent_hash, user_id):
-        raise HTTPException(status_code=403, detail="无权访问")
+        return _forbidden_page(request)
     from urllib.parse import urlparse
     # 有域名用子域名，无域名 fallback 到当前请求 host
     if settings.FECLAW_PUBLIC_URL and settings.FECLAW_SUBDOMAIN_ENABLED:
@@ -1518,7 +1826,12 @@ async def get_agent_status_api(request: Request, user: User = Depends(get_curren
 
 
 @router.post("/api/agent/initialize")
-async def initialize_agent_api(request: Request, body: InitializeRequest, user: User = Depends(get_current_user)) -> dict:
+async def initialize_agent_api(
+    request: Request,
+    body: InitializeRequest,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """初始化 Agent（JWT 鉴权）"""
     agent_hash = extract_hash_from_host(_get_domain(request))
     if not agent_hash:
@@ -1575,9 +1888,30 @@ async def initialize_agent_api(request: Request, body: InitializeRequest, user: 
 
 # ==================== 配置管理 API ====================
 
+def _settings_revision(global_cfg, web_cfg, wechat_cfg, sr_enabled) -> str:
+    """S4：全局/渠道配置 + sr_enabled 的稳定 revision（乐观并发用）。"""
+    import hashlib
+    import json as _json
+
+    parts = {
+        "global": getattr(global_cfg, "revision", ""),
+        "web": getattr(web_cfg, "revision", ""),
+        "wechat": getattr(wechat_cfg, "revision", ""),
+        "sr_enabled": bool(sr_enabled),
+    }
+    blob = _json.dumps(parts, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
 @router.get("/api/settings")
 async def get_settings_api(request: Request, user: User = Depends(get_current_user)) -> dict:
-    """获取所有配置（JWT 鉴权）"""
+    """获取所有配置（JWT 鉴权）。
+
+    S4 契约（FRONTEND-CONTRACT §3.7 / §5.1）：旧字段 ``global/web/wechat/sr_enabled``
+    全部保留；新增 ``ok`` / ``source`` / ``revision``。读取失败时**不再**返回一份
+    「带默认值的假配置」：``ok:false`` + ``source:"error"`` + ``error_code``，
+    ``global/web/wechat`` 为 ``null``（不知道 ≠ 默认值）。
+    """
     agent_hash = extract_hash_from_host(_get_domain(request))
     if not agent_hash:
         pass  # HTTPException already imported at module level
@@ -1598,21 +1932,51 @@ async def get_settings_api(request: Request, user: User = Depends(get_current_us
     from services.agent_tools_service import AgentToolsService
     service = AgentToolsService(agent_hash)
 
-    # 获取全局配置
-    global_config = service.get_effective_config()
+    try:
+        # 获取全局配置
+        global_config = service.get_effective_config()
 
-    # 获取 Web 渠道配置
-    web_config = service.get_effective_config("web")
+        # 获取 Web 渠道配置
+        web_config = service.get_effective_config("web")
 
-    # 获取微信渠道配置
-    wechat_config = service.get_effective_config("wechat")
+        # 获取微信渠道配置
+        wechat_config = service.get_effective_config("wechat")
+    except Exception as exc:
+        # get_effective_config 失败时抛 ConfigReadError（不再回落默认值）；
+        # 这里必须把它表达出来，而不是 200 + 一份看似正常的默认配置。
+        # 响应体只给固定文案（异常原文可能含 DSN / 口令，只进服务端日志）。
+        logger.error("[settings] 读取配置失败 agent=%s: %s", agent_hash, exc)
+        return {
+            "global": None,
+            "web": None,
+            "wechat": None,
+            "sr_enabled": _sr_enabled,
+            "ok": False,
+            "source": "error",
+            "revision": None,
+            "error_code": getattr(exc, "error_code", "config_read_error"),
+            "message": "配置读取失败：服务端存储不可用（详见服务端日志）",
+        }
+
+    source = "default" if all(
+        getattr(cfg, "source", "default") == "default"
+        for cfg in (global_config, web_config, wechat_config)
+    ) else "db"
 
     return {
-        "global": global_config,
-        "web": web_config,
-        "wechat": wechat_config,
-        "sr_enabled": _sr_enabled
+        "global": dict(global_config),
+        "web": dict(web_config),
+        "wechat": dict(wechat_config),
+        "sr_enabled": _sr_enabled,
+        "ok": True,
+        "source": source,
+        "revision": _settings_revision(
+            global_config, web_config, wechat_config, _sr_enabled
+        ),
+        "error_code": None,
+        "message": "",
     }
+
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -1622,7 +1986,12 @@ class SettingsUpdateRequest(BaseModel):
 
 
 @router.put("/api/settings")
-async def update_settings_api(request: Request, body: SettingsUpdateRequest, user: User = Depends(get_current_user)) -> dict:
+async def update_settings_api(
+    request: Request,
+    body: SettingsUpdateRequest,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """更新配置（JWT 鉴权）"""
     agent_hash = extract_hash_from_host(_get_domain(request))
     if not agent_hash:
@@ -1684,6 +2053,7 @@ async def upload_file_vfs(
     request: Request,
     file: UploadFile = File(...),
     agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Upload file to agent VFS（Q12：归属校验由 get_authorized_agent_hash 统一把关）"""
     import os as _os
@@ -1709,5 +2079,8 @@ async def upload_file_vfs(
     content = b"".join(chunks)
     full_path = _vfs_path(agent_hash, path)
     s().upload_file(content, full_path)
-    return {"status": "success", "path": path, "size": len(content)}
-
+    result = {"status": "success", "path": path, "size": len(content)}
+    index_info = await _schedule_vfs_index(agent_hash, path)
+    if index_info:
+        result["index"] = index_info
+    return result

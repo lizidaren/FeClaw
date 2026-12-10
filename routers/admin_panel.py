@@ -46,6 +46,7 @@ from services.setup_service import (
     verify_provider as svc_verify_provider,
 )
 from utils.auth_dependencies import get_admin_user, get_current_user_optional
+from utils.csrf import csrf_protect
 
 logger = logging.getLogger(__name__)
 
@@ -323,6 +324,7 @@ class AdminConfigPayload(BaseModel):
 async def update_config(
     payload: AdminConfigPayload,
     admin: User = Depends(get_admin_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """保存一个或多个 section。每个 section 独立处理，可单独或批量提交。"""
     updates: Dict[str, str] = {}
@@ -442,6 +444,7 @@ async def update_config(
 async def test_provider_config(
     provider_id: str,
     _admin: User = Depends(get_admin_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """测试某个 provider 的 API key 是否已设置且格式合法。"""
     return await svc_verify_provider(provider_id)
@@ -485,7 +488,16 @@ def _humanize_bytes(n: int) -> str:
 
 @router.get("/stats")
 async def get_stats(_admin: User = Depends(get_admin_user)):
-    """系统运行统计：用户数、Agent 数、消息数、模型调用、存储、系统状态、最近活动。"""
+    """系统运行统计：用户数、Agent 数、消息数、模型调用、存储、系统状态、最近活动。
+
+    S5 契约（失败必须可表达）：
+    - 任何计数字段查询失败时为 ``None``（**不再用 0 冒充**），原因写在
+      ``count_errors[<字段名>]``；前端显示「—」而不是一个绿色的 0。
+    - ``llm_status[<provider>]`` 是对象：
+      ``{key_configured: bool, probe_ok: bool|None, probe_state, probe_endpoint}``。
+      ``key_configured`` 只说明 key 字符串存在；``probe_ok=None`` 表示**未探测**
+      （真正的探活走 ``POST /admin/config/test/{provider}``），不用 key 非空冒充 ok。
+    """
     db = SessionLocal()
     try:
         now = datetime.utcnow()
@@ -500,59 +512,98 @@ async def get_stats(_admin: User = Depends(get_admin_user)):
             db_status = f"error: {e}"
 
         # ── 基础计数
+        # S5：查询失败不再返回 0 —— 0 是**真实的计数结果**，用它表示「查不出来」
+        # 会把「加载失败」显示成绿色的 0（假成功）。现在失败返回 None，
+        # 原因登记到 count_errors，前端显示「—」。
+        count_errors: Dict[str, str] = {}
+
+        def _count_failure(field: str, exc: Exception) -> None:
+            count_errors[field] = f"{type(exc).__name__}: {exc}"
+            logger.warning("[Admin] 统计 %s 查询失败: %s", field, exc)
+            # 一次失败的语句会让 session 进入 failed 状态，后续查询全部连坐；
+            # 回滚一次让「一个指标失败」不要拖垮其余指标。
+            try:
+                db.rollback()
+            except Exception:
+                pass
+
         # 用 func.count(<pk>) 而非 .count()，避免 ORM 拉取所有列导致
         # 模型中声明但 DB 不存在的列报错（如 ChatHistory.tool_call_id）
-        def _safe_count(model) -> int:
+        def _safe_count(model, field: str) -> Optional[int]:
+            """返回真实计数；查询失败返回 None（不再用 0 冒充）。"""
             try:
-                return db.query(func.count(model.id)).scalar() or 0
-            except Exception:
+                value = db.query(func.count(model.id)).scalar()
+                return int(value or 0)
+            except Exception as exc:
                 try:
-                    return db.query(model).count()
-                except Exception:
-                    return 0
+                    return int(db.query(model).count())
+                except Exception as exc2:
+                    _count_failure(field, exc2 or exc)
+                    return None
 
-        user_count = _safe_count(User)
-        agent_count = _safe_count(AgentProfile)
-        chat_count = _safe_count(ChatHistory)
-        session_count = _safe_count(ConversationSession)
+        def _safe_scalar(query_factory, field: str) -> Optional[int]:
+            """同 _safe_count，但用于带过滤条件的 count(*)。
+
+            ``query_factory`` 必须返回一个待执行的 Query（内部调用 ``.scalar()``）。
+            """
+            try:
+                value = query_factory().scalar()
+                return int(value or 0)
+            except Exception as exc:
+                _count_failure(field, exc)
+                return None
+
+        user_count = _safe_count(User, "user_count")
+        agent_count = _safe_count(AgentProfile, "agent_count")
+        chat_count = _safe_count(ChatHistory, "chat_count")
+        session_count = _safe_count(ConversationSession, "session_count")
 
         # ── 模型调用（agent_usage_log）
-        # 表可能不存在（旧版未建），做容错
-        model_calls_today = 0
-        model_calls_total = 0
-        try:
-            model_calls_today = db.query(AgentUsageLog).filter(
+        # 表可能不存在（旧版未建）—— 那是「查不到」，不是「0 次调用」
+        model_calls_today = _safe_scalar(
+            lambda: db.query(func.count(AgentUsageLog.id)).filter(
                 AgentUsageLog.created_at >= today_start
-            ).count()
-            model_calls_total = db.query(AgentUsageLog).count()
-        except Exception:
-            pass
+            ),
+            "model_calls_today",
+        )
+        model_calls_total = _safe_scalar(
+            lambda: db.query(func.count(AgentUsageLog.id)),
+            "model_calls_total",
+        )
 
-        # ── LLM provider 状态（每个 provider 的 key 存在性）
-        llm_status: Dict[str, str] = {}
+        # ── LLM provider 状态：把「key 已配置」和「探测成功」拆成两件事（S5）
+        # 旧实现把 key 字符串非空写成 "ok"，等于用「配置存在」冒充「服务可用」。
+        # 真正的连通性只能按需探测（POST /admin/config/test/{id} 会发真实请求），
+        # 所以这里 probe_ok 恒为 None（未探测），绝不伪造 true。
+        llm_status: Dict[str, Dict[str, Any]] = {}
         for p in PROVIDER_LIST:
             key_name = p["api_key_name"]
             value = getattr(settings, key_name, "") or ""
-            llm_status[p["id"]] = "ok" if value.strip() else "no_key"
+            llm_status[p["id"]] = {
+                "key_configured": bool(value.strip()),
+                "probe_ok": None,
+                "probe_state": "not_probed",
+                "probe_endpoint": f"/admin/config/test/{p['id']}",
+            }
 
         # ── 存储用量
         local_root = (settings.LOCAL_STORAGE_ROOT or "./feclaw-storage").strip()
         storage_used = _get_storage_size(local_root)
         storage_mode = (settings.STORAGE_MODE or "auto").strip()
 
-        # ── 今日新增
-        try:
-            new_users_today = db.query(func.count(User.id)).filter(User.created_at >= today_start).scalar() or 0
-        except Exception:
-            new_users_today = 0
-        try:
-            new_agents_today = db.query(func.count(AgentProfile.id)).filter(AgentProfile.created_at >= today_start).scalar() or 0
-        except Exception:
-            new_agents_today = 0
-        try:
-            messages_today = db.query(func.count(ChatHistory.id)).filter(ChatHistory.created_at >= today_start).scalar() or 0
-        except Exception:
-            messages_today = 0
+        # ── 今日新增（失败 = None + error，不是 0）
+        new_users_today = _safe_scalar(
+            lambda: db.query(func.count(User.id)).filter(User.created_at >= today_start),
+            "new_users_today",
+        )
+        new_agents_today = _safe_scalar(
+            lambda: db.query(func.count(AgentProfile.id)).filter(AgentProfile.created_at >= today_start),
+            "new_agents_today",
+        )
+        messages_today = _safe_scalar(
+            lambda: db.query(func.count(ChatHistory.id)).filter(ChatHistory.created_at >= today_start),
+            "messages_today",
+        )
 
         # ── 最近活动：最近 5 条 ChatHistory
         # 注意：必须 select 显式字段，避免 SQLAlchemy 拉取模型中声明但 DB 不存在的列
@@ -638,6 +689,9 @@ async def get_stats(_admin: User = Depends(get_admin_user)):
             "local_storage_root": local_root,
             "db_status": db_status,
             "llm_status": llm_status,
+            # S5：上面任何计数为 None 都代表「查不出来」，原因在这里；
+            # 前端据此显示「—」，而不是把失败当 0。
+            "count_errors": count_errors,
             "recent_activity": recent_activity,
             "user_growth": user_growth,
             "channel_distribution": channel_distribution,

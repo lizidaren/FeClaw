@@ -4,12 +4,12 @@
 """
 
 from typing import Optional, List
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Request
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from models.database import get_db, User
+from models.database import get_db, User, AgentProfile
 from utils.auth import (
     get_current_user,
     decode_jwt_token,
@@ -30,9 +30,8 @@ from services.workspace_service import (
     update_workspace_file,
     delete_workspace_file,
 )
-from services.totp_service import totp_service
-from services.rate_limiter import totp_verify_limiter
 from services.file_storage import create_file_storage as s
+from utils.csrf import csrf_protect
 
 
 router = APIRouter(prefix="/api/workspace", tags=["工作区管理"])
@@ -117,7 +116,11 @@ async def get_workspace_info(user: User = Depends(get_current_user), db: Session
 
 
 @router.post("/me/init", response_model=InitResponse)
-async def initialize_workspace(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def initialize_workspace(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
+):
     """初始化用户工作区"""
     workspace = init_user_workspace(str(user.id), db)
     from services.workspace_service import get_user_workspace_root
@@ -139,17 +142,29 @@ async def get_memory_files(user: User = Depends(get_current_user), db: Session =
 async def get_memory(
     user_id: str,
     filename: Optional[str] = None,
+    agent_hash: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
     获取记忆文件内容
     如果不指定 filename，返回 memory.md 内容
+
+    M-3：读取 Agent 运行时命名空间（agents/<hash>/workspace/agent/memory.md）。
+    多 Agent 用户可用 ``?agent_hash=`` 明确指定；缺省取该用户的默认 Agent。
     """
     # 验证用户只能访问自己的数据
     if str(current_user.id) != str(user_id):
         raise HTTPException(status_code=403, detail="无权访问其他用户的数据")
-    content = get_memory_content(user_id, filename)
+    if agent_hash:
+        # 显式指定时必须属于该用户，避免跨用户读他人 Agent 记忆
+        owned = db.query(AgentProfile).filter(
+            AgentProfile.hash == agent_hash,
+            AgentProfile.user_id == int(user_id),
+        ).first()
+        if not owned:
+            raise HTTPException(status_code=404, detail="Agent not found for this user")
+    content = get_memory_content(user_id, filename, agent_hash=agent_hash)
     return MemoryContentResponse(
         user_id=str(user_id),
         filename=filename,
@@ -158,7 +173,11 @@ async def get_memory(
 
 
 @router.post("/me/memory/sync", response_model=MemorySyncResponse)
-async def sync_memory(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def sync_memory(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
+):
     """合并每日记忆到长期记忆"""
     result = sync_daily_memory_to_memory(str(user.id), db)
     return MemorySyncResponse(**result)
@@ -168,7 +187,8 @@ async def sync_memory(user: User = Depends(get_current_user), db: Session = Depe
 async def ensure_files(
     user_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """确保 agent 目录下必要文件存在"""
     # 验证用户只能操作自己的数据
@@ -195,7 +215,12 @@ async def get_file(path: str, user: User = Depends(get_current_user)):
 
 
 @router.put("/me/file/{path:path}", response_model=FileUpdateResponse)
-async def update_file(path: str, request: FileUpdateRequest, user: User = Depends(get_current_user)):
+async def update_file(
+    path: str,
+    request: FileUpdateRequest,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
     """更新文件内容"""
     result = update_workspace_file(str(user.id), path, request.content)
     if result is None:
@@ -204,71 +229,16 @@ async def update_file(path: str, request: FileUpdateRequest, user: User = Depend
 
 
 @router.delete("/me/file/{path:path}")
-async def delete_file(path: str, user: User = Depends(get_current_user)) -> dict:
+async def delete_file(
+    path: str,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """删除文件"""
     success = delete_workspace_file(str(user.id), path)
     if not success:
         raise HTTPException(status_code=404, detail="File not found or invalid path")
     return {"status": "deleted", "path": path}
-
-
-# ==================== TOTP 鉴权 API ====================
-
-class TOTPGenerateResponse(BaseModel):
-    code: str
-    message: str
-    expires_in: int  # 秒
-
-
-class TOTPVerifyRequest(BaseModel):
-    user_id: str
-    code: str
-
-
-class TOTPVerifyResponse(BaseModel):
-    token: str
-    expires_at: str
-    user_id: int
-
-
-@router.post("/totp/generate", response_model=TOTPGenerateResponse)
-async def generate_totp(user: User = Depends(get_current_user)):
-    """
-    生成 TOTP 登录码（Agent 调用）
-    
-    用户向 Agent 请求登录码，Agent 调用此接口生成
-    """
-    code, totp_id = totp_service.generate(str(user.id))
-    return TOTPGenerateResponse(
-        code=code,
-        message=f"您的登录码是 {code}，有效期 5 分钟。请在 https://feclaw.firstentrance.net 输入。",
-        expires_in=300
-    )
-
-
-@router.post("/totp/verify", response_model=TOTPVerifyResponse)
-async def verify_totp(request: TOTPVerifyRequest, req: Request):
-    """
-    验证 TOTP 并签发 JWT
-
-    静态网站调用此接口验证用户输入的登录码。
-
-    FIX-A（审计 §6 N1）：这是 `/api/totp/verify` 的孪生端点，此前**匿名 + 零限流**，
-    6 位码爆破可绕过主端点的限流。前端 `static/js/auth.js`（`VERIFY_TOTP_ENDPOINT`）
-    仍指向它 ⇒ 不删除，改为挂上同一限流器（IP + agent_hash，与主端点共享同一桶）。
-    签发的令牌由 `verify_agent_totp` 统一改为 `typ=totp`（Agent 作用域），不再签发
-    全站会话令牌 —— 这是本端点的「鉴权」收敛：登录靠 6 位码 + 限流，令牌本身受限。
-    """
-    client_ip = req.client.host if req.client else "unknown"
-    # request.user_id 实为 agent_hash（历史命名），限流 key 与主端点一致：IP:agent_hash
-    if totp_verify_limiter.is_limited(f"{client_ip}:{request.user_id}"):
-        raise HTTPException(status_code=429, detail="尝试次数过多，请稍后再试")
-
-    # 验证 TOTP
-    result = totp_service.verify_agent_totp(request.user_id, request.code)
-    if not result:
-        raise HTTPException(status_code=401, detail="Invalid or expired code")
-    return TOTPVerifyResponse(**result)
 
 
 # ==================== JWT 鉴权辅助函数 ====================
@@ -402,7 +372,8 @@ async def get_file_jwt(
 async def update_file_jwt(
     path: str,
     content: str,
-    user_id: str = Depends(get_user_from_jwt)
+    user_id: str = Depends(get_user_from_jwt),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """
     更新文件内容（JWT 鉴权）
@@ -420,7 +391,8 @@ async def update_file_jwt(
 async def upload_file_jwt(
     path: str,
     file: UploadFile = File(...),
-    user_id: str = Depends(get_user_from_jwt)
+    user_id: str = Depends(get_user_from_jwt),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     上传文件（JWT 鉴权）
@@ -441,7 +413,8 @@ async def upload_file_jwt(
 @router.delete("/file")
 async def delete_file_jwt(
     path: str,
-    user_id: str = Depends(get_user_from_jwt)
+    user_id: str = Depends(get_user_from_jwt),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """
     删除文件（JWT 鉴权）

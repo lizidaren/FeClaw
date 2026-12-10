@@ -157,6 +157,25 @@ QUESTION_SUBJECT_INDEXES = [
 ]
 
 
+def _semantic_unavailable(vs) -> str:
+    """embedding 不可用时返回明确错误；可用/未知时返回空串。
+
+    P0-3：没有 key 时 ``embed()`` 返回 ``[]``，旧实现会把它说成
+    「未找到匹配结果」，模型与用户都被误导成「知识库是空的」。
+    """
+    status_fn = getattr(vs, "embedding_unavailable_status", None)
+    if not callable(status_fn):
+        return ""
+    state = status_fn()
+    if not state:
+        return ""
+    return (
+        f"错误：语义检索未配置或不可用（{state.get('status')}）："
+        f"{state.get('message')}。这不是「没有匹配结果」——知识库检索需要可用的 "
+        "embedding API（MAIN_EMBEDDING_MODEL 对应 provider 的 key）。"
+    )
+
+
 class KnowledgeToolsMixin(AgentToolsServiceBase):
     """知识库工具 Mixin"""
 
@@ -407,7 +426,7 @@ class KnowledgeToolsMixin(AgentToolsServiceBase):
             if index == "gaokao":
                 results = await vs.search_gaokao(query, top_k=top_k)
                 if not results:
-                    return "高考题库中未找到匹配结果。"
+                    return _semantic_unavailable(vs) or "高考题库中未找到匹配结果。"
                 return _wrap_kb_summary(self._format_kb_results(results, "gaokao"), "gaokao", results)
 
             elif index == "textbook":
@@ -482,13 +501,13 @@ class KnowledgeToolsMixin(AgentToolsServiceBase):
                         results = []
 
                 if not results:
-                    return "教材知识库中未找到匹配结果。"
+                    return _semantic_unavailable(vs) or "教材知识库中未找到匹配结果。"
                 return _wrap_kb_summary(self._format_kb_results(results, "textbook"), "textbook", results)
 
             elif index == "questions":
                 vec = await vs.embed(query)
                 if not vec:
-                    return "向量编码失败。"
+                    return _semantic_unavailable(vs) or "向量编码失败。"
 
                 routes, should_all = await self._route_with_qwen(query)
                 tasks = []
@@ -528,7 +547,7 @@ class KnowledgeToolsMixin(AgentToolsServiceBase):
                             })
 
                 if not all_results:
-                    return "题库中未找到匹配结果。"
+                    return _semantic_unavailable(vs) or "题库中未找到匹配结果。"
 
                 from services.rerank_service import RerankService
                 reranker = RerankService()
@@ -541,7 +560,7 @@ class KnowledgeToolsMixin(AgentToolsServiceBase):
                 from services.rerank_service import RerankService
                 vec = await vs.embed(query)
                 if not vec:
-                    return "公共知识库中未找到匹配结果。"
+                    return _semantic_unavailable(vs) or "公共知识库中未找到匹配结果。"
 
                 # Qwen 路由：判断搜索科目范围
                 routes, should_all = await self._route_with_qwen(query)
@@ -603,7 +622,7 @@ class KnowledgeToolsMixin(AgentToolsServiceBase):
                             })
 
                 if not all_docs:
-                    return "公共知识库中未找到匹配结果。"
+                    return _semantic_unavailable(vs) or "公共知识库中未找到匹配结果。"
 
                 reranker = RerankService()
                 results = await reranker.rerank(query, all_docs, top_n=top_k)
@@ -613,6 +632,8 @@ class KnowledgeToolsMixin(AgentToolsServiceBase):
             if not vs.agent_hash:
                 return "错误：搜索会话需要 Agent 上下文。"
             results = await vs.search(query, index=f"idx-{vs.agent_hash}-conv", top_k=top_k * 3)
+            if not results:
+                return _semantic_unavailable(vs) or self._format_session_results(results)
             return self._format_session_results(results)
 
         elif source == "agent":
@@ -620,13 +641,13 @@ class KnowledgeToolsMixin(AgentToolsServiceBase):
                 return "错误：搜索 Agent 私有知识库需要 Agent 上下文。"
             results = await vs.search(query, index=f"idx-{vs.agent_hash}-kb", top_k=top_k)
             if not results:
-                return "Agent 私有知识库中未找到匹配结果。"
+                return _semantic_unavailable(vs) or "Agent 私有知识库中未找到匹配结果。"
             return _wrap_kb_summary(self._format_kb_results(results, "agent"), "agent", results)
 
         elif source == "all":
             results = await vs.search_with_rerank(query, top_k=top_k, rerank=True)
             if not results:
-                return "未找到匹配结果。"
+                return _semantic_unavailable(vs) or "未找到匹配结果。"
             return _wrap_kb_summary(self._format_kb_results(results, "all"), "all", results)
 
         return "错误：未知的搜索范围。"

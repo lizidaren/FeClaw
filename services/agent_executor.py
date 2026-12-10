@@ -7,12 +7,21 @@ import json
 import time
 import logging
 import asyncio
+import contextlib
+import contextvars
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
-from typing import List, Dict, Optional, AsyncGenerator
+from typing import List, Dict, Optional, Any, AsyncGenerator
 
 from config import settings
 from models.database import SessionLocal, AgentProfile
-from services.llm_service import llm_service
+from services.llm_service import (
+    LLMConcurrencyLimited,
+    LLMRequestTimeout,
+    llm_service,
+)
 from services.smart_router import SmartRouter, RouteDecision
 from services.agent_tools_service import AgentToolsService, Step
 from services.message_compactor import MessageCompactor
@@ -24,14 +33,271 @@ from services.tool_registry import normalize_tool_name
 # T04：唯一执行授权入口。调用于 execute_tool 内、任何 special-case/方法查找之前。
 from services.execution_policy import (
     AuthorizationDecision,
+    BudgetExceeded,
     ExecutionContext,
+    ModelUsage,
     authorize_tool,
+    bind_budget_ledger,
+    budget_error_code,
 )
 
 logger = logging.getLogger(__name__)
 
 # P1.1: 上下文压缩阈值从 config.py 读取（原硬编码 110000）
 CONTEXT_LIMIT = settings.CONTEXT_LIMIT_TOKENS
+
+
+# === T05：运行终态与预算（先于幂等）===================================
+# 移到模块级以便在目标契约测试中注入；默认值与基线完全一致，正常路径行为不变。
+MAX_TOOL_ROUNDS = 25
+# 工具循环整体时限（秒）。基线是 120s 硬顶，比 900s 的 run 预算先到：预算内
+# 本来能跑完的多步工具任务会在 2 分钟被误判超时（partial/tool_loop_timeout）。
+# 现与 RunBudget 的时间预算同层（settings.TOOL_LOOP_TIMEOUT，缺省 900 = 与
+# RUN_BUDGET_MAX_SECONDS 对齐），并可用同名环境变量覆盖；真实生效值再与本次
+# run 的时间预算/剩余时间取更小者（_resolve_tool_loop_timeout），不会更宽。
+TOOL_LOOP_TIMEOUT = float(getattr(settings, "TOOL_LOOP_TIMEOUT", 900.0))
+# 累计工具调用防御性上限。远高于任何正常轮次（25 轮 × 常规并行工具数），
+# 正常输入不会触发，只在异常循环时给出真实终态；整体超时通常也会先行触发。
+# 注意：这是 T05 的「终态守护」，不是 T07 的完整 RunBudget（token/成本/时间
+# reserve-before-call / settle-after-call），后者仍留给独立切片。
+TOOL_CALL_BUDGET = 1000
+
+
+@dataclass
+class ToolOutcome:
+    """T05：工具执行的内部结果类型，保留旧字符串工具返回的适配。
+
+    字段：status/value/error_code/retryable/effect_state/log_ref。
+    status ∈ {"ok", "failed", "unknown"}。
+    终态判定走此结构化结果，不再仅靠 `result.startswith("Error:")`。
+    """
+    status: str
+    value: Any
+    error_code: Optional[str] = None
+    retryable: bool = False
+    effect_state: str = "none"  # "none" | "applied" | "unknown"
+    log_ref: Optional[str] = None
+
+    @classmethod
+    def from_legacy(cls, value, *, error_code=None, retryable=None,
+                    effect_state="none", log_ref=None) -> "ToolOutcome":
+        """把旧返回值（字符串/异常/字典/已是 ToolOutcome）统一适配为 ToolOutcome。
+
+        显式结构化结果优先使用，不靠字符串前缀重新判定；旧 "Error:" 字符串
+        仍兼容为 failed，但只是众多判定入口之一，不是「全部状态」的唯一来源。
+        """
+        if isinstance(value, ToolOutcome):
+            return value
+        status = "ok"
+        code = error_code
+        if isinstance(value, BaseException):
+            status = "failed"
+            code = code or "tool_exception"
+            value = str(value)
+        elif isinstance(value, dict):
+            _s = str(value.get("status", "")).lower()
+            if _s in ("failed", "error", "partial"):
+                status = "failed"
+                code = code or str(value.get("error_code") or "tool_error")
+            elif _s == "unknown":
+                status = "unknown"
+                code = code or str(value.get("error_code") or "tool_unknown")
+            value = value.get("value", value)
+        elif isinstance(value, str):
+            head = value[:80].lstrip()
+            low = value.lower()
+            # L-1：沙箱并发拒绝的原始文本是 "Error: 沙箱并发已达上限 (5)…"，
+            # 但 bash 工具层会把 stderr 包成 "[stderr] …\n[退出码: 1]" —— 前缀
+            # 不再是 "Error:"，旧的「只看前 80 字符前缀」会把它判成 ok，
+            # 于是工具明明被限流、整轮 run 却记成 succeeded（真机 6/6 全成功）。
+            # 文本命中即判限流失败，并给机器可读的 error_code。
+            _sandbox_limit = (
+                "沙箱并发已达上限" in value
+                or "sandbox concurrency limit" in low
+            )
+            if head.startswith("Error:") or head.startswith("Error："):
+                status = "failed"
+                if _sandbox_limit:
+                    code = code or "sandbox_concurrency_limit"
+                elif "超时" in low or "timeout" in low:
+                    code = code or "tool_timeout"
+                elif ("禁用" in value or "被拒绝" in value
+                      or "无法确认执行身份" in value or "denied" in low):
+                    code = code or "tool_denied"
+                else:
+                    code = code or "tool_error"
+            elif _sandbox_limit:
+                status = "failed"
+                code = code or "sandbox_concurrency_limit"
+        if retryable is None:
+            retryable = status == "failed" and code != "tool_denied"
+        return cls(status=status, value=value, error_code=code,
+                   retryable=bool(retryable), effect_state=effect_state,
+                   log_ref=log_ref)
+
+    def as_metadata(self) -> Dict:
+        return {
+            "outcome_status": self.status,
+            "error_code": self.error_code,
+            "retryable": self.retryable,
+            "effect_state": self.effect_state,
+            "log_ref": self.log_ref,
+        }
+
+
+def _make_terminal_step(outcome: str, error_code: str, content: str,
+                        *, retryable: bool = True) -> Step:
+    """非成功终止统一用新 step_type="terminal"，metadata 携带显式终态。"""
+    return Step(
+        step_type="terminal",
+        content=content,
+        metadata={
+            "outcome": outcome,
+            "error_code": error_code,
+            "retryable": retryable,
+            "terminal": True,
+            "effect_state": "none",
+        },
+    )
+
+
+def _make_error_step(content: str, *, error_code: str,
+                     retryable: bool = True) -> Step:
+    """模型/状态错误保留旧 step_type="error"，但显式化终态 metadata。"""
+    return Step(
+        step_type="error",
+        content=content,
+        metadata={
+            "outcome": "failed",
+            "error_code": error_code,
+            "retryable": retryable,
+            "terminal": True,
+        },
+    )
+
+
+def _resolve_tool_loop_timeout(ledger=None) -> Optional[float]:
+    """工具循环整体时限（秒）：与 run 预算同层，且不超过本次 run 的时间预算。
+
+    * 以模块常量 ``TOOL_LOOP_TIMEOUT`` 为准（缺省 900 = 与
+      ``RUN_BUDGET_MAX_SECONDS`` 对齐；环境变量 ``TOOL_LOOP_TIMEOUT`` 可覆盖，
+      目标契约测试也可直接 monkeypatch）；
+    * 有 RunBudget 账本时，再与账本的时间预算（``budget.max_seconds``）和
+      本次 run 剩余时间取更小者，保证工具循环不会比 run 的 deadline 活得更久；
+    * 返回 ``None`` 表示不限（仅显式注入 None 时）。
+    """
+    limit = TOOL_LOOP_TIMEOUT
+    if limit is None:
+        return None
+    try:
+        limit = float(limit)
+    except (TypeError, ValueError):
+        logger.warning(
+            "[AgentExecutor] TOOL_LOOP_TIMEOUT 非法(%r)，回落到 run 预算 900s", limit)
+        limit = 900.0
+    # 显式注入 <=0：保留「立即到点」的测试/熔断语义。
+    if limit <= 0:
+        return limit
+    if ledger is not None:
+        try:
+            budget_seconds = getattr(getattr(ledger, "budget", None),
+                                     "max_seconds", None)
+        except Exception:  # noqa: BLE001 - 账本异常不改变工具循环语义
+            budget_seconds = None
+        try:
+            remaining = (
+                ledger.seconds_remaining()
+                if hasattr(ledger, "seconds_remaining") else None
+            )
+        except Exception:  # noqa: BLE001
+            remaining = None
+        for value in (budget_seconds, remaining):
+            if value is None:
+                continue
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                limit = min(limit, value)
+    return limit
+
+
+# === E-1：工具完成态回写（ToolInvocation）==============================
+#
+# 真机缺陷：``_record_tool_dispatch`` 在 dispatch 前只写一行
+# ``status="dispatched"``，``started_at`` / ``finished_at`` / ``effect_state``
+# 全为 NULL，且全仓没有任何完成态更新 —— 工具耗时/成败/副作用无法对账，
+# 运维看不到「哪个工具慢 / 失败多」。
+#
+# 这里在工具真正执行完之后（成功/失败/超时/预算中止）回写**同一行**：
+# ``started_at`` / ``finished_at`` / ``status`` / ``error_code`` /
+# ``effect_state``。``duration_ms`` 由 ``finished_at - started_at`` 精确导出，
+# **不新增列**：expand-only 迁移不会给已存在的表补列，加列会让现存部署
+# （MySQL 已有 ``tool_invocations``）在回写时 Unknown column 而静默降级。
+_TIMEOUT_ERROR_CODES = frozenset(
+    {"tool_timeout", "deadline_exceeded", "tool_loop_timeout"}
+)
+# 完成态回写只是记账：失败必须静默降级，绝不能拖住/打断对话。线程池 + 上限
+# 保证同步 DB/网络往返不阻塞事件循环。
+INVOCATION_COMPLETION_TIMEOUT_SECONDS = 3.0
+
+
+def _invocation_completion_fields(outcome: "ToolOutcome"):
+    """把 ToolOutcome 映射成 ledger 的 ``(status, error_code, effect_state)``。
+
+    status ∈ ``{"ok", "error", "timeout"}``（模型列宽 24）；成功不写 error_code；
+    effect_state 至少落 ``none``/``applied``/``unknown``，避免真机那种整列 NULL
+    无法对账的状态。
+    """
+    effect_state = outcome.effect_state or "none"
+    if outcome.status == "ok":
+        return "ok", None, effect_state
+    code = outcome.error_code
+    value = outcome.value if isinstance(outcome.value, str) else ""
+    timed_out = (
+        code in _TIMEOUT_ERROR_CODES
+        or (bool(code) and "timeout" in str(code))
+        or "超时" in value
+        or "timeout" in value.lower()
+    )
+    if timed_out:
+        return "timeout", code or "tool_timeout", effect_state
+    return "error", code or "tool_error", effect_state
+
+
+def _write_invocation_completion(*, run_id, logical_call_id, attempt, tool_name,
+                                 started_at, finished_at, status,
+                                 error_code, effect_state) -> bool:
+    """把完成态写回 dispatch 时那行 ToolInvocation；找不到行（旧路径）返回 False。"""
+    from models import database as _database
+    from models.agent_execution import ToolInvocation
+
+    session = _database.SessionLocal()
+    try:
+        row = (
+            session.query(ToolInvocation)
+            .filter(
+                ToolInvocation.run_id == str(run_id),
+                ToolInvocation.logical_call_id == str(logical_call_id),
+                ToolInvocation.attempt == int(attempt),
+            )
+            .one_or_none()
+        )
+        if row is None:
+            return False
+        row.started_at = started_at or finished_at
+        row.finished_at = finished_at
+        row.status = status
+        if error_code is not None:
+            row.error_code = error_code
+        if effect_state is not None:
+            row.effect_state = effect_state
+        session.commit()
+        return True
+    finally:
+        session.close()
+
 
 # === Subagent 权限体系 ===
 
@@ -107,6 +373,227 @@ class AgentExecutor:
         if self._execution_context is None and self._context_factory is not None:
             self._execution_context = self._context_factory()
         return self._execution_context
+
+    def _budget_ledger(self):
+        """T07：取本次运行共享的 RunBudget 账本（没有就返回 None，绝不造免费账本）。
+
+        预算账本来自执行上下文（ChatService → build_context）；上下文构造失败时
+        保持旧行为（工具授权仍会在 `execute_tool` 里 fail closed），但不会假装
+        “预算已生效”——账本缺失时本方法如实返回 None。
+        """
+        try:
+            context = self._authorization_context()
+        except Exception as exc:  # noqa: BLE001 - 授权入口会单独 fail closed
+            logger.error(
+                "[AgentExecutor] budget context unavailable hash=%s: %s",
+                self.agent_hash, exc,
+            )
+            return None
+        if context is None:
+            return None
+        return getattr(context, "budget_ledger", None)
+
+    @staticmethod
+    def _budget_terminal(ledger, dimension: str, *, emitted: bool,
+                         detail: str = ""):
+        """超预算统一终态：已输出部分内容 → partial，否则 failed。"""
+        outcome = "partial" if emitted else "failed"
+        code = budget_error_code(dimension)
+        message = detail or (
+            f"运行预算已耗尽（{dimension}），本次任务未能完成，请简化请求后重试。"
+        )
+        step = _make_terminal_step(outcome, code, message)
+        step.metadata["budget"] = {
+            "dimension": dimension,
+            "spent": dict(getattr(ledger, "spent", {}) or {}),
+            "usage_unknown": bool(getattr(ledger, "usage_unknown", False)),
+            "run_id": getattr(ledger, "run_id", None),
+        }
+        return step
+
+    @staticmethod
+    def _tool_loop_terminal(*, elapsed: float, limit: Optional[float],
+                            round_num: int, tool_calls: int,
+                            emitted: bool) -> Step:
+        """工具循环到点终态：如实 partial/failed，已产生内容保留，绝不伪装 succeeded。"""
+        produced = bool(emitted or tool_calls)
+        step = _make_terminal_step(
+            "partial" if produced else "failed",
+            "tool_loop_timeout",
+            "抱歉，本次运行的工具有效时间已达上限，已保留已产生的部分内容；"
+            "请简化请求后重试。",
+        )
+        step.metadata["tool_loop"] = {
+            "elapsed_seconds": round(float(elapsed), 3),
+            "limit_seconds": None if limit is None else round(float(limit), 3),
+            "round": int(round_num),
+            "tool_calls": int(tool_calls),
+            "partial_content_retained": produced,
+        }
+        return step
+
+    async def _approval_gate(self, tool_name: str, arguments, call_id: str,
+                             ledger):
+        """R7 / T08：dispatch 前的审批门禁（显式 flag，缺省关闭）。
+
+        返回 ``DispatchDecision``；门禁未开启时返回 ``None`` —— 调用方据此保持
+        旧行为逐字不变（不建审批记录、不等待、不写 waiting_approval）。
+
+        拦截位置在 ToolInvocation 写入之后、dispatch 之前：门禁自己先把本次调用
+        登记进副作用 ledger，再决定是否需要人审批；等待审批**不占**本次运行的
+        token/工具次数预留（R6 交接），放行后仍由下面的预算块统一扣费。
+        """
+        try:
+            from services.approval_service import (
+                ApprovalService,
+                DispatchDecision,
+                approval_gate_enabled,
+            )
+        except Exception:  # pragma: no cover - 模块不可用时保持旧路径
+            logger.debug("[AgentExecutor] approval gate unavailable", exc_info=True)
+            return None
+        if not approval_gate_enabled():
+            return None
+        # R5c commit3：把 claim 后的 run owner / 当前 version 交给门禁；R8a 只有在
+        # 二者齐备且显式注入 ExecutionStore 时才真正写 waiting_approval。
+        run_owner = getattr(ledger, "run_owner", None) if ledger is not None else None
+        provider = (
+            getattr(ledger, "run_version_provider", None)
+            if ledger is not None else None
+        )
+        run_expected_version = (
+            getattr(ledger, "run_expected_version", None)
+            if ledger is not None else None
+        )
+        if callable(provider):
+            try:
+                current = provider()
+                if current is not None:
+                    run_expected_version = int(current)
+            except Exception:  # noqa: BLE001 - 回读失败沿用账本上的版本
+                logger.debug(
+                    "[AgentExecutor] run version provider failed", exc_info=True,
+                )
+        try:
+            decision = await ApprovalService.instance().guard_tool_dispatch(
+                tool_name=tool_name,
+                arguments=arguments,
+                agent_hash=self.agent_hash,
+                run_id=getattr(ledger, "run_id", None),
+                logical_call_id=call_id or None,
+                ledger=ledger,
+                run_expected_version=run_expected_version,
+                run_owner=run_owner,
+            )
+            # 审批等待/恢复会让 run version 前进；更新账本供下一次 dispatch 使用。
+            if callable(provider):
+                try:
+                    current = provider()
+                    if current is not None:
+                        ledger.run_expected_version = int(current)
+                except Exception:  # noqa: BLE001
+                    pass
+            return decision
+        except Exception as exc:  # fail closed：门禁自身出错不得放行副作用
+            logger.error(
+                "[AgentExecutor] approval gate error (fail closed) hash=%s "
+                "tool=%s: %s", self.agent_hash, tool_name, exc, exc_info=True,
+            )
+            return DispatchDecision(
+                False, "gate_error",
+                "审批门禁执行失败，本次操作未执行。",
+            )
+
+    async def _record_tool_dispatch(self, *, tool_name: str, arguments, call_id: str,
+                                    ledger):
+        """R5c / T05：Runner 路径在**真正 dispatch 前**写 ToolInvocation。
+
+        * 返回 ``None`` = 可以 dispatch；返回错误文本 = 写入失败，本次不执行
+          （fail closed：没有副作用账本的调用不放行）。
+        * 旧路径（``ledger.run_id`` 为空）逐字不变，不写第二份账。
+        * ``logical_call_id`` 复用 R3b 已贯通的 provider/executor 来源 id；同一
+          ``(run, call_id, attempt)`` 已存在时视为幂等重放，不重复写也不阻断。
+        """
+        # 只有 Runner 显式打开的账本才写 dispatch 副作用账：其它路径即使带 run_id
+        # 也保持旧行为（不新增 DB 写），避免把非 Runner 路径变成隐式写者。
+        run_id = getattr(ledger, "run_id", None) if ledger is not None else None
+        if not run_id or not bool(getattr(ledger, "persist_invocations", False)):
+            return None
+        try:
+            from models import database as _database
+            from services.approval_service import payload_digest
+            from services.execution_store import DuplicateInvocation, ExecutionStore
+
+            store = ExecutionStore(lambda: _database.SessionLocal())
+            try:
+                store.record_invocation(
+                    run_id=run_id,
+                    logical_call_id=call_id or f"tool:{uuid.uuid4().hex}",
+                    attempt=1,
+                    tool_name=tool_name,
+                    arguments_hash=(
+                        payload_digest(arguments)
+                        if isinstance(arguments, dict) else None
+                    ),
+                    status="dispatched",
+                )
+            except DuplicateInvocation:
+                return None
+        except Exception as exc:  # noqa: BLE001 - 记账失败不得静默放行副作用
+            logger.error(
+                "[AgentExecutor] ToolInvocation write failed, dispatch blocked "
+                "hash=%s tool=%s run=%s: %s",
+                self.agent_hash, tool_name, run_id, exc,
+            )
+            return "Error: 无法登记本次工具调用的副作用账本，本次操作未执行。"
+        return None
+
+    async def _finish_tool_invocation(self, *, ledger, logical_call_id: str,
+                                      tool_name: str, started_at: datetime,
+                                      outcome: "ToolOutcome") -> bool:
+        """E-1：工具执行完成后回写同一行 ToolInvocation（不阻塞、失败静默降级）。
+
+        * 只对 Runner 路径（``persist_invocations=True``）写，旧路径零新增 DB 写；
+        * 记账失败只告警，不抛、不阻断对话、不改变工具结果语义；
+        * 同步 DB 往返丢到线程池并设上限，避免阻塞事件循环。
+        """
+        run_id = getattr(ledger, "run_id", None) if ledger is not None else None
+        if not run_id or not bool(getattr(ledger, "persist_invocations", False)):
+            return False
+        finished_at = datetime.utcnow()
+        status, error_code, effect_state = _invocation_completion_fields(outcome)
+        duration_ms = max(0, int((finished_at - started_at).total_seconds() * 1000))
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    _write_invocation_completion,
+                    run_id=run_id,
+                    logical_call_id=logical_call_id,
+                    attempt=1,
+                    tool_name=tool_name,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    status=status,
+                    error_code=error_code,
+                    effect_state=effect_state,
+                ),
+                timeout=INVOCATION_COMPLETION_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 记账失败不得影响主链路
+            logger.warning(
+                "[AgentExecutor] ToolInvocation completion write failed "
+                "(ignored) hash=%s tool=%s run=%s call=%s: %s",
+                self.agent_hash, tool_name, run_id, logical_call_id, exc,
+            )
+            return False
+        logger.info(
+            "[AgentExecutor] ToolInvocation completed run=%s call=%s tool=%s "
+            "status=%s error_code=%s duration_ms=%s",
+            run_id, logical_call_id, tool_name, status, error_code, duration_ms,
+        )
+        return True
 
     @staticmethod
     def _denial_message(decision: AuthorizationDecision) -> str:
@@ -232,6 +719,50 @@ class AgentExecutor:
 
         return None
 
+    # ========== 运行时配置读取 ==========
+
+    def _runtime_channel(self) -> Optional[str]:
+        """本次运行的渠道（来自服务端 ExecutionContext）；缺失时返回 None。
+
+        渠道决定 ``channels/<channel>/<key>`` 命名空间。上下文构造失败不向对话
+        循环抛错：退回「只看 Agent / 全局命名空间」的旧行为。
+        """
+        try:
+            context = self._authorization_context()
+        except Exception:  # noqa: BLE001 - 授权入口会 fail closed，这里只读配置
+            return None
+        channel = getattr(context, "channel", None) if context is not None else None
+        if isinstance(channel, str) and channel.strip():
+            return channel.strip()
+        return None
+
+    def _resolve_deep_thinking(self) -> bool:
+        """读取 ``deep_thinking`` 的运行时有效值（C-2）。
+
+        命名空间以**实际写入路径**为准：设置页把 Web / 微信开关写在
+        ``channels/<channel>/deep_thinking``（``routers/ui_settings.py::_apply_update``
+        与 ``AgentToolsService.set_config(channel=...)`` 同口径），而旧运行时只查
+        ``agents/<agent_hash>/deep_thinking``，且用大小写敏感的 ``== 'True'`` ——
+        设置页写的是小写 ``true``，于是「保存成功但不生效」。
+
+        现在统一走 ``get_effective_config(channel)``：``channels/<channel>/`` 最后
+        应用并覆盖 ``agents/<agent_hash>/`` / ``global/``；布尔解析也由
+        ``_parse_config_value`` 统一（大小写不敏感，``true/1/yes`` 为真）。
+        读取失败按未开启处理，不阻塞对话。
+        """
+        try:
+            config = self.tools.get_effective_config(self._runtime_channel())
+        except Exception as exc:  # noqa: BLE001 - 配置读取失败不应中断对话
+            logger.warning(
+                "[AgentExecutor] deep_thinking 读取失败 hash=%s: %s",
+                self.agent_hash, exc,
+            )
+            return False
+        # 非 mapping 的替身（测试里的 MagicMock 等）不得被当成「已开启」。
+        if not isinstance(config, dict):
+            return False
+        return config.get("deep_thinking") is True
+
     async def chat_with_tools(
         self,
         messages: List[Dict],
@@ -250,34 +781,35 @@ class AgentExecutor:
         _t0 = time.time()
         logger.warning(f"[TIMING] chat_with_tools start, agent={self.agent_hash}, model={model or settings.MAIN_TEXT_MODEL}")
 
-        MAX_TOOL_ROUNDS = 25
-        TOOL_LOOP_TIMEOUT = 120  # 整体工具循环超时（秒）
         actual_model = model or settings.MAIN_TEXT_MODEL
         from services.model_registry import resolve as _exec_resolve
         actual_provider = provider or _exec_resolve(actual_model)["provider"]
         actual_reasoning = reasoning_effort if reasoning_effort is not None else settings.AGENT_LLM_REASONING_EFFORT
-        # 读取 Agent 的 deep_thinking 配置
-        try:
-            from models.database import SessionLocal, AgentConfig
-            _db = SessionLocal()
-            _dt = _db.query(AgentConfig).filter(
-                AgentConfig.agent_hash == self.agent_hash,
-                AgentConfig.key == f'agents/{self.agent_hash}/deep_thinking'
-            ).first()
-            _db.close()
-            if _dt and _dt.value.strip() == 'True':
-                actual_reasoning = 'high'
-                logger.info(f"[AgentExecutor] deep_thinking=True for {self.agent_hash}")
-        except Exception:
-            pass
+        # C-2：deep_thinking 的运行时读取（命名空间 / 大小写由
+        # _resolve_deep_thinking 统一，避免「设置页保存成功但不生效」）。
+        if self._resolve_deep_thinking():
+            actual_reasoning = 'high'
+            logger.info(f"[AgentExecutor] deep_thinking=True for {self.agent_hash}")
 
         # 0. 检查 Agent 状态
         if self.agent_profile.status == "pending":
-            yield Step(step_type="error", content=f"Agent #{self.agent_hash} 尚未初始化，请先通过控制台初始化")
+            yield _make_error_step(
+                f"Agent #{self.agent_hash} 尚未初始化，请先通过控制台初始化",
+                error_code="agent_pending", retryable=False,
+            )
             return
         if self.agent_profile.status == "suspended":
-            yield Step(step_type="error", content=f"Agent #{self.agent_hash} 已被暂停")
+            yield _make_error_step(
+                f"Agent #{self.agent_hash} 已被暂停",
+                error_code="agent_suspended", retryable=False,
+            )
             return
+
+        # T07：本次运行共享的预算账本（由 ChatService 在 run 开始时构造并经
+        # ExecutionContext 传入）。没有账本时保持旧行为；有账本时每一次模型调用、
+        # 工具调用、child 都记在同一本账上。
+        _ledger = self._budget_ledger()
+        _emitted_text = False
 
         # 1. 检查是否需要压缩（跳过内部调用，防止递归）
         total_tokens = self._estimate_tokens(messages)
@@ -521,11 +1053,74 @@ class AgentExecutor:
                 logger.info("[AgentExecutor] Switched to deepseek-reasoner for thinking")
 
         _loop_start = time.time()
+        _total_tool_calls = 0
+        # P0：工具循环时限与 run 预算对齐（缺省 900s，不再是 120s 硬顶），
+        # 且不会超过本次 run 的时间预算/剩余时间。
+        _tool_loop_limit = _resolve_tool_loop_timeout(_ledger)
+        _tool_loop_deadline = (
+            _loop_start + _tool_loop_limit
+            if _tool_loop_limit is not None else None
+        )
         yield Step(step_type="pipeline", content="💬 准备生成回答...")
         for round_num in range(MAX_TOOL_ROUNDS):
-            # 整体超时检查
-            if time.time() - _loop_start > TOOL_LOOP_TIMEOUT:
-                yield Step(step_type="final", content="抱歉，工具执行超时，请简化请求后重试。")
+            # T07：每轮（每次模型调用前）重新检查 deadline / 上下文累计大小 /
+            # 剩余预算。不能只在第一轮压缩，也不能超预算静默继续。
+            if _ledger is not None:
+                try:
+                    # T07：取消请求在轮次边界生效。请求 ≠ 已停止：只有账本确认
+                    # 所有可管理 child 都停止时才输出 cancelled，否则 unknown。
+                    if _ledger.compute_cancel_outcome() is not None:
+                        _cancel_outcome = _ledger.mark_cancelled()
+                        yield _make_terminal_step(
+                            _cancel_outcome, "cancel_requested",
+                            "任务已收到取消请求并停止执行。",
+                        )
+                        return
+                    _ledger.check_deadline()
+                    total_tokens = self._estimate_tokens(working_messages)
+                    if total_tokens > CONTEXT_LIMIT and not self._skip_compact:
+                        working_messages = await self._compact_context(working_messages)
+                        total_tokens = self._estimate_tokens(working_messages)
+                    _in_remaining = _ledger.effective_remaining("input_tokens")
+                    if _in_remaining is not None and total_tokens > _in_remaining:
+                        yield self._budget_terminal(
+                            _ledger, "input_tokens", emitted=_emitted_text,
+                            detail=(
+                                f"上下文约 {total_tokens} tokens，超过剩余输入预算 "
+                                f"{int(_in_remaining)}；本次任务未能完成。"
+                            ),
+                        )
+                        return
+                except BudgetExceeded as _be:
+                    logger.warning(
+                        "[AgentExecutor] budget exhausted hash=%s dim=%s",
+                        self.agent_hash, _be.dimension,
+                    )
+                    yield self._budget_terminal(
+                        _ledger, _be.dimension, emitted=_emitted_text,
+                        detail=str(_be),
+                    )
+                    return
+
+            # P0：工具循环整体时限。放在 run 的 cancel/deadline 检查之后：
+            # 真有 run deadline 时由 deadline_exceeded 表达（更准确）；这里是
+            # 无账本或显式配置更紧时的兜底，到点如实返回 tool_loop_timeout，
+            # 已产生的文本/工具结果按 partial 保留，绝不伪装完成。
+            if _tool_loop_deadline is not None and time.time() > _tool_loop_deadline:
+                _elapsed = time.time() - _loop_start
+                logger.warning(
+                    "[AgentExecutor] tool loop timeout hash=%s elapsed=%.1fs "
+                    "limit=%.1fs round=%s tool_calls=%s",
+                    self.agent_hash, _elapsed, _tool_loop_limit,
+                    round_num, _total_tool_calls,
+                )
+                yield self._tool_loop_terminal(
+                    elapsed=_elapsed,
+                    limit=_tool_loop_limit,
+                    round_num=round_num,
+                    tool_calls=_total_tool_calls,
+                    emitted=_emitted_text,
+                )
                 return
 
             # 如果是第二轮及以后（即工具执行后），先输出分隔空行
@@ -536,45 +1131,142 @@ class AgentExecutor:
             tool_calls = None
             full_content = ""
             _llm_start = time.time()
+            # T07：reserve-before-call。预算不足直接终态，不发起供应商请求。
+            _reservation = None
+            if _ledger is not None:
+                try:
+                    _reservation = _ledger.reserve_model_call(
+                        input_tokens=self._estimate_tokens(working_messages),
+                        label=f"agent_round:{round_num}",
+                    )
+                except BudgetExceeded as _be:
+                    yield self._budget_terminal(
+                        _ledger, _be.dimension, emitted=_emitted_text,
+                        detail=str(_be),
+                    )
+                    return
+            _usage_seen = None
 
+            # T07：在途模型调用也受 deadline 约束（不是只在轮次边界检查）。
+            # `asyncio.timeout` 取消的是 HTTP 流读取协程；上游是否已计费无法确认，
+            # 因此终态 metadata 标 effect_state=unknown，不宣称“已停止/未计费”。
+            _inflight_remaining = _ledger.seconds_remaining() if _ledger is not None else None
+            _timeout_cm = (
+                asyncio.timeout(_inflight_remaining)
+                if _inflight_remaining is not None else contextlib.nullcontext()
+            )
             try:
-                async for event in llm_service.chat_with_tools_stream(
-                    messages=working_messages,
-                    provider=actual_provider,
-                    model=actual_model,
-                    tools=tool_definitions,
-                    reasoning_effort=actual_reasoning,
-                ):
-                    if event["type"] == "token":
-                        # 流式输出文本片段
-                        full_content += event["content"]
-                        yield Step(step_type="token", content=event["content"])
+                async with _timeout_cm:
+                    async for event in llm_service.chat_with_tools_stream(
+                        messages=working_messages,
+                        provider=actual_provider,
+                        model=actual_model,
+                        tools=tool_definitions,
+                        reasoning_effort=actual_reasoning,
+                        budget_ledger=_ledger,
+                        budget_reservation=_reservation,
+                    ):
+                        if event["type"] == "token":
+                            # 流式输出文本片段
+                            full_content += event["content"]
+                            _emitted_text = True
+                            yield Step(step_type="token", content=event["content"])
 
-                    elif event["type"] == "reasoning":
-                        # 深度思考推理过程
-                        yield Step(step_type="reasoning", content=event["content"])
+                        elif event["type"] == "reasoning":
+                            # 深度思考推理过程
+                            yield Step(step_type="reasoning", content=event["content"])
 
-                    elif event["type"] == "tool_call_arg":
-                        # 工具调用参数流（Gen 2 IM Agent 灰度字用）
-                        yield Step(
-                            step_type="tool_call_arg",
-                            content=event.get("content", ""),
-                            tool_name=event.get("tool_name") or "",
-                        )
+                        elif event["type"] == "tool_call_arg":
+                            # 工具调用参数流（Gen 2 IM Agent 灰度字用）
+                            yield Step(
+                                step_type="tool_call_arg",
+                                content=event.get("content", ""),
+                                tool_name=event.get("tool_name") or "",
+                            )
 
-                    elif event["type"] == "done":
-                        # 流结束，获取完整信息
-                        tool_calls = event.get("tool_calls")
-                        full_content = event.get("content", full_content)
+                        elif event["type"] == "done":
+                            # 流结束，获取完整信息
+                            tool_calls = event.get("tool_calls")
+                            full_content = event.get("content", full_content)
+                            _usage_seen = event.get("usage")
+            except TimeoutError:
+                # 到点：明确 deadline 终态；在途请求可能已产生上游副作用。
+                if _ledger is not None:
+                    _ledger.mark_exhausted("seconds")
+                _deadline_step = self._budget_terminal(
+                    _ledger, "seconds", emitted=_emitted_text,
+                    detail="运行已超过截止时间（deadline），在途模型调用被中止；"
+                           "上游是否已计费无法确认。",
+                )
+                _deadline_step.metadata["effect_state"] = "unknown"
+                yield _deadline_step
+                return
+            except LLMRequestTimeout as e:
+                # S-1：LLM 请求整体/连接超时（含 httpcore HTTP/2 流槽位等不到）。
+                # 与 R6 的 run deadline 区分：这是「上游卡死」，不是「预算到点」，
+                # 错误码必须可观测（llm_stream_timeout / llm_request_timeout）。
+                logger.error(
+                    "[AgentExecutor] LLM 请求超时 hash=%s code=%s: %s",
+                    self.agent_hash, getattr(e, "error_code", "llm_request_timeout"), e,
+                )
+                yield _make_error_step(
+                    f"LLM 请求超时（{getattr(e, 'error_code', 'llm_request_timeout')}）: {e}",
+                    error_code=getattr(e, "error_code", "llm_request_timeout"),
+                    retryable=True,
+                )
+                return
+            except LLMConcurrencyLimited as e:
+                # S-1：应用层并发闸满（容量 < 100，永不把请求送到无超时的
+                # httpcore 信号量上）。快速失败，让调用方/用户看到明确错误码。
+                logger.warning(
+                    "[AgentExecutor] LLM 并发受限 hash=%s: %s", self.agent_hash, e,
+                )
+                yield _make_error_step(
+                    f"LLM 并发已达上限（{getattr(e, 'error_code', 'llm_concurrency_limited')}）: {e}",
+                    error_code=getattr(e, "error_code", "llm_concurrency_limited"),
+                    retryable=True,
+                )
+                return
+            except BudgetExceeded as _be:
+                # 预留/结算阶段的预算异常：明确终态，不吞成 llm_error。
+                logger.warning(
+                    "[AgentExecutor] budget exhausted during model call hash=%s dim=%s",
+                    self.agent_hash, _be.dimension,
+                )
+                yield self._budget_terminal(
+                    _ledger, _be.dimension, emitted=_emitted_text,
+                    detail=str(_be),
+                )
+                return
             except Exception as e:
                 logger.error(f"[AgentExecutor] LLM API 调用失败: {e}", exc_info=True)
-                yield Step(step_type="error", content=f"LLM API 调用失败: {e}")
+                yield _make_error_step(
+                    f"LLM API 调用失败: {e}", error_code="llm_error", retryable=True
+                )
                 return
+            finally:
+                # T07：settle-after-call。llm_service 已结算时这里幂等空操作；
+                # 流被中断/没有 done 事件时按未知 usage 保留保守预留（不当 0）。
+                if _reservation is not None:
+                    _reservation.settle(
+                        ModelUsage.from_provider_usage(_usage_seen)
+                        if _usage_seen is not None else None
+                    )
 
             logger.info(f"[PERF] LLM call round {round_num}: {time.time()-_llm_start:.1f}s, tool_calls={len(tool_calls) if tool_calls else 0}")
 
             if not tool_calls:
                 # 没有工具调用，流式输出已完成，返回
+                return
+
+            # T05 预算终态：累计工具调用达到防御性上限 → 明确 partial，不再普通 final。
+            # 放在真正 dispatch 工具之前，避免预算耗尽后仍产生副作用。
+            _total_tool_calls += len(tool_calls)
+            if _total_tool_calls > TOOL_CALL_BUDGET:
+                yield _make_terminal_step(
+                    "partial", "tool_call_budget_exhausted",
+                    "抱歉，工具调用预算已耗尽，请简化请求后重试。",
+                )
                 return
 
             # 有工具调用，执行工具
@@ -599,24 +1291,24 @@ class AgentExecutor:
                 except (json.JSONDecodeError, TypeError):
                     _parsed_args_list.append({})
 
-            # 发送工具调用步骤（简洁提示）
-            if tool_calls:
-                func_names = [tc["function"]["name"] for tc in tool_calls]
-                # 单工具调用：tool_args 是该工具的参数字典
-                # 多工具调用：tool_args 是 {工具名: 参数字典} 的映射
-                _display_args = (
-                    _parsed_args_list[0]
-                    if len(_parsed_args_list) == 1
-                    else {n: a for n, a in zip(func_names, _parsed_args_list)}
+            # 发送工具调用步骤（R3b / T05）：每个 provider/executor 的 stable
+            # logical call id 各自产生一个 tool_call Step，不再把多个调用合并成
+            # 一个 Step 且 tool_call_id=None。这样 tool_call ↔ tool_result 以及
+            # 后续 ToolInvocation 都能用来源 id 贯穿对账，Web 也不必另造 UUID。
+            # 单工具时字段形状与旧实现一致（content/tool_name/tool_args/id 不变）。
+            for _idx, _tc in enumerate(tool_calls):
+                _fn = _tc["function"]["name"]
+                _tc_args = (
+                    _parsed_args_list[_idx]
+                    if _idx < len(_parsed_args_list) else {}
                 )
-                # tool_call_id 用于关联 tool_call ↔ tool_result，让 ChatHistory 正确入库
-                _call_id = tool_calls[0].get("id", "") if len(tool_calls) == 1 else None
+                _source_id = _tc.get("id", "") or ""
                 yield Step(
                     step_type="tool_call",
-                    content=f"🔧 执行工具: {', '.join(func_names)}",
-                    tool_name=func_names[0] if len(func_names) == 1 else None,
-                    tool_args=_display_args,
-                    tool_call_id=_call_id,
+                    content=f"🔧 执行工具: {_fn}",
+                    tool_name=_fn,
+                    tool_args=_tc_args,
+                    tool_call_id=_source_id,
                 )
 
             # 执行每个工具调用，添加工具结果
@@ -642,7 +1334,80 @@ class AgentExecutor:
                     })
                     continue
 
+                # E-1：dispatch 行与完成态回写必须指向同一个稳定 call id。
+                # provider/executor 给了 id 就复用；没给时本进程只生成一次
+                # （而不是 dispatch 与 completion 各生成一个，永远对不上）。
+                _logical_call_id = tc.get("id", "") or f"tool:{uuid.uuid4().hex}"
+
+                # R7 / T08：审批拦截点 —— ToolInvocation 写入之后、真正 dispatch 之前。
+                # 只在显式 flag（FECLAW_APPROVAL_GATE）开启时生效；缺省关闭时
+                # _approval_gate 返回 None，旧行为（不建记录、不等待、不占预留）逐字不变。
+                _approval = await self._approval_gate(
+                    func_name, args, _logical_call_id, _ledger)
+                if _approval is not None and not _approval.allowed:
+                    logger.warning(
+                        "[AgentExecutor] approval gate blocked hash=%s tool=%s "
+                        "outcome=%s request=%s",
+                        self.agent_hash, func_name, _approval.outcome,
+                        _approval.request_id,
+                    )
+                    _gate_msg = f"Error: {_approval.message}"
+                    _gate_msg = await self.tools._truncate_tool_result(
+                        result=_gate_msg,
+                        tool_name=func_name,
+                        tool_args={},
+                        call_id=tc.get("id", ""),
+                    )
+                    working_messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": func_name,
+                        "content": _gate_msg,
+                    })
+                    continue
+
                 # 执行工具（带超时控制 + 流式进度 + 心跳保活）
+                # T07：工具次数预算在真正 dispatch 之前扣，超预算不再产生副作用。
+                if _ledger is not None:
+                    try:
+                        _ledger.check_deadline()
+                        _ledger.consume_tool_call()
+                    except BudgetExceeded as _be:
+                        logger.warning(
+                            "[AgentExecutor] budget exhausted before tool hash=%s tool=%s dim=%s",
+                            self.agent_hash, func_name, _be.dimension,
+                        )
+                        yield self._budget_terminal(
+                            _ledger, _be.dimension, emitted=_emitted_text,
+                            detail=str(_be),
+                        )
+                        return
+
+                # R5c / T05：真正 dispatch 前写 ToolInvocation（Runner 路径）。
+                # 审批门禁（若开启）已先写过 approval_pending；同一调用重复登记按
+                # 幂等处理。写入失败 => fail closed，不产生未记账的副作用。
+                _dispatch_started_at = datetime.utcnow()
+                _record_error = await self._record_tool_dispatch(
+                    tool_name=func_name,
+                    arguments=args,
+                    call_id=_logical_call_id,
+                    ledger=_ledger,
+                )
+                if _record_error:
+                    _record_msg = await self.tools._truncate_tool_result(
+                        result=_record_error,
+                        tool_name=func_name,
+                        tool_args={},
+                        call_id=tc.get("id", ""),
+                    )
+                    working_messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": func_name,
+                        "content": _record_msg,
+                    })
+                    continue
+
                 # 创建工具级进度队列（用于 web_search 等支持流式的工具）
                 _tool_progress_queue = asyncio.Queue()
 
@@ -660,6 +1425,40 @@ class AgentExecutor:
                 tool_result = None
                 try:
                     while True:
+                        # T07：工具执行期间同样受 deadline 约束。取消 tool_task 只对
+                        # 协程有效；同步工具在线程池里可能继续跑，因此标 effect_state
+                        # unknown（不可确认停止），不宣称“已安全停止”。
+                        if _ledger is not None:
+                            try:
+                                _ledger.check_deadline()
+                            except BudgetExceeded:
+                                tool_task.cancel()
+                                if _ledger is not None:
+                                    _ledger.mark_exhausted("seconds")
+                                    _ledger.notes.append("deadline_during_tool")
+                                # E-1：工具已被 dispatch，必须在终态前回写同一行，
+                                # 否则「跑到一半被 deadline 中止」永远停在 dispatched。
+                                await self._finish_tool_invocation(
+                                    ledger=_ledger,
+                                    logical_call_id=_logical_call_id,
+                                    tool_name=func_name,
+                                    started_at=_dispatch_started_at,
+                                    outcome=ToolOutcome(
+                                        status="failed",
+                                        value=None,
+                                        error_code="deadline_exceeded",
+                                        retryable=False,
+                                        effect_state="unknown",
+                                    ),
+                                )
+                                _deadline_step = self._budget_terminal(
+                                    _ledger, "seconds", emitted=_emitted_text,
+                                    detail=(f"工具 {func_name} 执行期间超过 deadline，"
+                                            f"已中止；该工具是否能确认停止未知。"),
+                                )
+                                _deadline_step.metadata["effect_state"] = "unknown"
+                                yield _deadline_step
+                                return
                         # 先非阻塞读取流式进度
                         try:
                             chunk = _tool_progress_queue.get_nowait()
@@ -685,6 +1484,20 @@ class AgentExecutor:
                     if not tool_task.done():
                         tool_task.cancel()
 
+                # T05：把旧字符串工具结果适配为内部 ToolOutcome，用于终态判定与事件显式化。
+                _tool_outcome = ToolOutcome.from_legacy(
+                    tool_result, log_ref=tc.get("id", "") or None
+                )
+
+                # E-1：成功/失败/超时都回写同一行的完成态（不阻塞、失败静默降级）。
+                await self._finish_tool_invocation(
+                    ledger=_ledger,
+                    logical_call_id=_logical_call_id,
+                    tool_name=func_name,
+                    started_at=_dispatch_started_at,
+                    outcome=_tool_outcome,
+                )
+
                 # 发送工具结果步骤（简洁提示）：若 ToolResult 有 summary 则优先用于展示
                 if tool_result is None:
                     result_preview = "Error: 工具执行结果为空"
@@ -698,6 +1511,7 @@ class AgentExecutor:
                     tool_name=func_name,
                     tool_result=tool_result,
                     tool_call_id=tc.get("id", ""),
+                    metadata=_tool_outcome.as_metadata(),
                 )
 
                 # 将工具结果添加为消息
@@ -718,13 +1532,24 @@ class AgentExecutor:
                 })
 
                 # 熔断器：连续错误检测（按工具分别计数，切换工具时重置，上限 5 次）
-                if isinstance(tool_result, str) and tool_result.startswith("Error:"):
+                # T05：用结构化 ToolOutcome.status 判定，不再仅靠 startswith("Error:")。
+                if _tool_outcome.status == "failed":
                     if func_name != last_tool_name:
                         # 切换工具了，重置连续错误
                         consecutive_errors = 0
                     consecutive_errors += 1
                     if consecutive_errors >= 5:
-                        yield Step(step_type="final", content=f"工具 {func_name} 连续失败 5 次，已停止执行")
+                        # 保留旧 step_type="final" 以兼容存量客户端/测试，但显式标注 failed 终态。
+                        yield Step(
+                            step_type="final",
+                            content=f"工具 {func_name} 连续失败 5 次，已停止执行",
+                            metadata={
+                                "outcome": "failed",
+                                "error_code": "tool_consecutive_failures",
+                                "retryable": True,
+                                "terminal": True,
+                            },
+                        )
                         return
                 else:
                     consecutive_errors = 0
@@ -761,8 +1586,11 @@ class AgentExecutor:
             except Exception as _inject_e:
                 logger.warning(f"[AgentExecutor] TOCTOU 注入失败: {_inject_e}")
 
-        # 超过最大轮次，返回提示
-        yield Step(step_type="final", content="抱歉，工具调用次数过多，请简化请求。")
+        # 超过最大轮次（预算耗尽）→ 明确 partial 终态，不再普通 final
+        yield _make_terminal_step(
+            "partial", "max_tool_rounds",
+            "抱歉，工具调用次数过多，请简化请求。",
+        )
 
     async def execute_tool(
         self,
@@ -806,6 +1634,7 @@ class AgentExecutor:
                     self.agent_hash, tool_name, _decision.reason,
                 )
                 return await finalize(f"Error: {self._denial_message(_decision)}")
+        _tool_ledger = getattr(_auth_ctx, "budget_ledger", None) if _auth_ctx is not None else None
 
         # 检查禁用工具
         if tool_name in self.blocked_tools:
@@ -842,10 +1671,16 @@ class AgentExecutor:
 
             # 异步工具直接 await，同步工具在线程池执行（避免阻塞事件循环）
             loop = asyncio.get_event_loop()
-            if inspect.iscoroutinefunction(method):
-                result = await method(**valid_args)
-            else:
-                result = await loop.run_in_executor(None, lambda: method(**valid_args))
+            # T07：把当前 run 的预算账本放进 contextvar，child（spawn_subagent）
+            # 与后台任务据此继承/收紧父预算；B3 的 copy_context 包装原样保留。
+            with bind_budget_ledger(_tool_ledger):
+                if inspect.iscoroutinefunction(method):
+                    result = await method(**valid_args)
+                else:
+                    # B3: 在【调用方】捕获 context，带进线程池。同步 builtin 工具
+                    # 普遍 SessionLocal()，裸 run_in_executor 会回落默认 runtime。
+                    _ctx = contextvars.copy_context()
+                    result = await loop.run_in_executor(None, lambda: _ctx.run(method, **valid_args))
 
             # 处理返回的 coroutine（如 spawn_subagent 的 ThreadPoolExecutor 封装）
             if inspect.iscoroutine(result):

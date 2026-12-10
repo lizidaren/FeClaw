@@ -1,0 +1,193 @@
+"""U-4 pipeline 残留 + N-5「重新生成」重复入库（SSE 路径）。
+
+E2E recheck（8088 @ f1ee613，真实 Edge）实测的两个前端问题：
+
+* **U-4**：回复完成、显示「✓ 已保存」后，聊天区仍留 2 条 ``.pipeline-step``
+  （``🤔 正在准备...`` + ``💬 准备生成回答...``），刷新才消失。聊天已切到 SSE，
+  而「首 token 删最后一步」只写在 WS 分支里，SSE 渲染器只增不减、done 不清理。
+* **N-5**：点「重新生成」把上一条 user 文本塞回输入框重新走 ``sendMessage()``，
+  每次生成新的 ``client_request_id``；后端只按该 ID 幂等（没有 regenerate
+  语义），于是同一句 user 又被写进 DB 一次（界面 2 个相同 user 气泡）。
+
+修复（只改前端，不动 routers/services）：
+
+* SSE 终态（done / error / 断流 / 用户停止）清理所有**未完成**的 pipeline 步骤；
+  首个 token 到来时先让出「准备生成回答」这一步（与 WS 分支同语义）。已 done
+  的搜索步骤是有效产物（带结果弹窗），保留。
+* 「重新生成」复用**原轮的 client_request_id** + 原 payload（无附件时），服务端
+  同 ID 幂等命中已有 run ⇒ 不新增 user 行；前端也不再追加 user 气泡。找不到
+  原始 ID（例如别人发的历史）时明确拒绝，绝不用新 ID 重发把 user 再写一遍。
+
+测试全部是 node 假 DOM（无 jsdom / 无网络 / 不连库）。**真实浏览器未验证**。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEMPLATE = "templates/agent_chat.html"
+DURABLE_JS = "static/js/chat-durable-run.js"
+FAKE_DOM = os.path.join(ROOT, "tests", "fixtures", "chat_durable_fake_dom.js")
+
+needs_node = pytest.mark.skipif(not shutil.which("node"), reason="需要 node")
+
+
+def _read(rel_path: str) -> str:
+    with open(os.path.join(ROOT, rel_path), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _function_block(text: str, signature: str) -> str:
+    """截取顶层函数（缩进 8 空格，闭合行为 `        }`）。"""
+    start = text.index(signature)
+    tail = text[start:]
+    end = tail.index("\n        }\n") + len("\n        }\n")
+    return tail[:end]
+
+
+def _run_harness(scenario: str) -> dict:
+    full_env = dict(os.environ)
+    for key in ("SCENARIO", "TEMPLATE", "DURABLE_JS"):
+        full_env.pop(key, None)
+    full_env.update({
+        "TEMPLATE": os.path.join(ROOT, TEMPLATE),
+        "DURABLE_JS": os.path.join(ROOT, DURABLE_JS),
+        "SCENARIO": scenario,
+    })
+    proc = subprocess.run(
+        ["node", FAKE_DOM], cwd=ROOT, capture_output=True, text=True,
+        encoding="utf-8", env=full_env,
+    )
+    assert proc.returncode == 0, "harness 失败：\n" + (proc.stderr or proc.stdout)
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("{")]
+    assert lines, "harness 没有输出 JSON：\n" + proc.stdout
+    return json.loads(lines[-1])
+
+
+# ======================================================================
+# U-4：终态不留未完成的 pipeline 步骤
+# ======================================================================
+
+@needs_node
+class TestU4PipelineResidue:
+    def test_pipeline_steps_are_gone_when_saved_status_appears(self):
+        out = _run_harness("pipeline")
+        assert out["ok"] is True, out
+        # 先红：修复前这里会剩 ['🤔 正在准备...', '💬 准备生成回答...'] 两条
+        assert out["pipelineStepsAtDone"] == [], out["pipelineStepsAtDone"]
+        # 同一时刻「✓ 已保存」必须已经渲染（不是把状态条一起清掉）
+        assert out["deliveryStatus"].startswith("\u2713 已保存"), out["deliveryStatus"]
+
+    def test_sse_terminal_path_clears_pending_steps(self):
+        text = _read(TEMPLATE)
+        stream = _function_block(text, "async function streamChatTurn(turn, aiMessageEl)")
+        # 首个 token 与 WS 分支同语义：先让出「准备生成回答」这一步
+        assert "_dropLastPendingPipelineStep()" in stream
+        # 终态（done / error / 断流 / 停止）统一清理未完成步骤
+        assert "_clearPendingPipelineSteps()" in stream
+        # 清理只针对未完成的步骤：done 的搜索结果步骤要保留
+        assert ".pipeline-step:not(.done)" in text
+        assert "function _clearPendingPipelineSteps()" in text
+        assert "function _dropLastPendingPipelineStep()" in text
+
+
+# ======================================================================
+# N-5：重新生成复用原轮 ID，不重复写 user
+# ======================================================================
+
+@needs_node
+class TestN5Regenerate:
+    def test_regenerate_reuses_original_client_request_id(self):
+        out = _run_harness("regenerate")
+        assert out["ok"] is True, out
+        assert out["regenerateRequests"] == 1, out
+        body = out["regenerateBody"]
+        assert body is not None, out
+        # 同一个意图 ID + 同一 payload ⇒ 服务端幂等命中，不新建 run
+        assert body["client_request_id"] == out["firstId"], out
+        for field in ("content", "image_url", "file_path", "file_name", "channel", "agent_hash"):
+            assert body.get(field) == out["firstBody"].get(field), (field, out)
+
+    def test_regenerate_does_not_add_a_second_user_bubble(self):
+        out = _run_harness("regenerate")
+        assert out["userBubblesBefore"] == 1, out
+        # 先红：修复前这里会变成 2（sendMessage 又追加了一个 user 气泡）
+        assert out["userBubblesAfter"] == 1, out
+
+    def test_regenerate_still_shows_the_answer(self):
+        out = _run_harness("regenerate")
+        assert out["assistantBubblesAfter"] == out["assistantBubblesBefore"] + 1, out
+        assert "\u4f60\u597d" in out["lastAssistantHtml"], out
+        assert out["deliveryStatus"].startswith("\u2713 已保存"), out["deliveryStatus"]
+        # 重新生成这一轮也不能留 pipeline 残留
+        assert out["pipelineStepsAfter"] == 0, out
+
+    def test_regenerate_is_not_a_new_send(self):
+        text = _read(TEMPLATE)
+        block = _function_block(text, "async function regenerateLast()")
+        # 绝不能再把正文塞回输入框重发（那会生成新 ID → 重复 user 行）
+        assert "sendMessage()" not in block
+        assert "inputField').value = text" not in block
+        # 复用原轮 ID 的入口：user 气泡上挂着 client_request_id
+        lookup = _function_block(text, "function _turnForRegenerate(userEl)")
+        assert "clientRequestId" in lookup
+        assert "DURABLE_RUN.reuse(" in lookup
+        # 轮次只在发送处生成一次 ID；重新生成走「复用原 ID」的入口
+        send = _function_block(text, "async function sendMessage()")
+        assert send.count("DURABLE_RUN.begin({") == 1
+        assert "DURABLE_RUN.reuse(" in text
+
+    def test_regenerate_without_origin_id_refuses_instead_of_duplicating(self):
+        out = _run_harness("regenerate-unknown")
+        assert out["ok"] is True, out
+        # 找不到原始 ID 时不发请求（换新 ID 会把同一句 user 再写一遍）
+        assert out["regenerateRequests"] == 0, out
+        assert any("\u65e0\u6cd5\u91cd\u65b0\u751f\u6210" in t for t in out["errorTexts"]), out
+
+
+# ======================================================================
+# 客户端模块：复用 ID / 本机索引
+# ======================================================================
+
+MODULE_PROBE = r"""
+const m = require(process.env.DURABLE_JS);
+function assert(c, msg) { if (!c) { console.error('ASSERT: ' + msg); process.exit(1); } }
+const store = {};
+const storage = {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem(k, v) { store[k] = String(v); },
+    removeItem(k) { delete store[k]; }
+};
+const id = 'web-ab12cd34-abc123-deadbeef';
+const turn = m.reuse(id, { agentHash: 'ab12cd34', sessionId: 'sess-1', content: '你好', transport: 'sse' });
+assert(turn.client_request_id === id, 'reuse must keep the given id');
+assert(turn.regenerate === true, 'reuse must mark regenerate');
+assert(m.buildRequestPayload(turn, 'ab12cd34').client_request_id === id, 'payload keeps id');
+try { m.reuse('bad id!', { agentHash: 'a', content: 'x' }); assert(false, 'bad id must throw'); }
+catch (e) { assert(/client_request_id/.test(String(e.message)), 'throw message'); }
+assert(m.rememberTurnId('ab12cd34', 'sess-1', '你好', id, storage) === true, 'remember');
+assert(m.findTurnId('ab12cd34', 'sess-1', '你好', storage) === id, 'find by session+content');
+assert(m.findTurnId('ab12cd34', 'sess-2', '你好', storage) === null, 'other session must not match');
+assert(m.findTurnId('ab12cd34', 'sess-1', '别的', storage) === null, 'other content must not match');
+console.log(JSON.stringify({ ok: true, turnKey: m.TURN_INDEX_KEY }));
+"""
+
+
+@needs_node
+class TestRegenerateModule:
+    def test_reuse_and_turn_index_contract(self):
+        env = dict(os.environ)
+        env["DURABLE_JS"] = os.path.join(ROOT, DURABLE_JS)
+        proc = subprocess.run(
+            ["node", "-e", MODULE_PROBE], cwd=ROOT, capture_output=True,
+            text=True, encoding="utf-8", env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert out["ok"] is True, out

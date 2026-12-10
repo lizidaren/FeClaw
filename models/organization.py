@@ -10,7 +10,7 @@ Organization Model — Phase 4
 """
 
 from sqlalchemy import Column, String, Boolean, DateTime, Integer, Index
-from models.database import Base
+from models.orm import Base
 from datetime import datetime
 
 

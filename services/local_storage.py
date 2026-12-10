@@ -12,7 +12,7 @@ LocalStorage — 本地文件系统存储后端
 import os
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List, Dict
 
 from services.file_storage import FileStorage
@@ -189,7 +189,7 @@ class LocalStorage(FileStorage):
                     results.append({
                         "Key": rel,
                         "Size": stat.st_size,
-                        "LastModified": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                        "LastModified": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                     })
                     if len(results) >= max_keys:
                         return results

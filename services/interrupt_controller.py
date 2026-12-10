@@ -27,7 +27,342 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 
+from app_runtime import get_client_notifier
+
 logger = logging.getLogger(__name__)
+
+
+# ============== Durable IRQ（R8b：通知去重持久化） ==============
+#
+# 设计边界（规格 R8 / T09、§5.6）：
+# * 审批结果等通知先落 ``interrupt_records``（pending）再投递；重复通知按唯一键
+#   ``(run_id, approval_id, outcome)``（以及派生的 ``dedup_key``）去重，第二次不再
+#   入队/唤醒进程 —— 重启、重试、双 worker 都不会把同一个审批结果注入两次。
+# * **只在显式 flag 下启用**：``FECLAW_DURABLE_IRQ`` 缺省关闭时 dispatch 逐字不变
+#   （不写库、不加延迟），生产行为与 R8a 一致。
+# * 记录只存最小 metadata（channel / group_id / action / cron_id 等），**绝不**存
+#   消息正文、触发文本或密钥；正文由 MessageStore / Buffer 的唯一写入边界负责。
+# * 库不可用时**退化**为进程内通知并记 warning：宁可重复一次通知，也不丢通知；
+#   因此 durable IRQ 不宣称 at-most-once 的强保证（未验证项：真实库故障/多 worker）。
+
+DURABLE_IRQ_FLAG_ENV = "FECLAW_DURABLE_IRQ"
+
+_DURABLE_FLAG_TRUE = frozenset({"1", "true", "on", "yes", "enable", "enabled"})
+_DURABLE_FLAG_FALSE = frozenset({"0", "false", "off", "no", "disable", "disabled"})
+
+#: 允许写进 ``payload_meta`` 的键（最小 metadata；正文/触发文本/凭证一律不落库）。
+_META_ALLOWED_KEYS = (
+    "channel", "group_id", "action", "cron_id", "irq_round", "watch",
+)
+
+#: dispatch 的“重复通知”哨兵（与 None=未启用/记录失败 区分）。
+_DUPLICATE_NOTIFICATION = object()
+#: 通知在上游（如 reply_buffer 的「先写持久化通知，再唤醒」）已经落库，
+#: dispatch 只需投递并标记 delivered，不重复写记录。
+_EXTERNAL_RECORD = object()
+
+
+def durable_irq_enabled(environ: Optional[Dict[str, str]] = None) -> bool:
+    """是否启用 durable IRQ 去重（**缺省 False**：不改变现有通知路径）。
+
+    优先级：环境变量 ``FECLAW_DURABLE_IRQ`` 显式值 > ``settings.FECLAW_DURABLE_IRQ``。
+    """
+    import os
+
+    env = os.environ if environ is None else environ
+    raw = (env.get(DURABLE_IRQ_FLAG_ENV) or "").strip().lower()
+    if raw in _DURABLE_FLAG_TRUE:
+        return True
+    if raw in _DURABLE_FLAG_FALSE:
+        return False
+    try:
+        from config import settings
+
+        return bool(getattr(settings, "FECLAW_DURABLE_IRQ", False))
+    except Exception:  # pragma: no cover - config 不可用时保守关闭
+        return False
+
+
+@dataclass(frozen=True)
+class InterruptRecordResult:
+    """一次 durable 通知记录的结果。``created=False`` 表示命中唯一键（重复通知）。"""
+
+    record_id: str
+    created: bool
+    status: str
+    dedup_key: str
+    attempt: int = 1
+
+
+def derive_interrupt_dedup_key(
+    *,
+    irq_type: str,
+    agent_hash: str,
+    run_id: Optional[str] = None,
+    approval_id: Optional[str] = None,
+    outcome: Optional[str] = None,
+    dedup_key: Optional[str] = None,
+) -> str:
+    """派生稳定去重键（显式给出优先；审批通知用 ``(run, approval, outcome)``）。"""
+    if dedup_key:
+        return str(dedup_key)[:255]
+    if approval_id and outcome:
+        return f"approval:{run_id or '-'}:{approval_id}:{outcome}"[:255]
+    if run_id:
+        return (
+            f"irq:{irq_type}:{run_id}:{approval_id or '-'}:{outcome or '-'}"
+        )[:255]
+    # 没有稳定身份（消息/定时等）：不去重，每次一条（不影响去重语义）
+    return f"irq:{irq_type}:{agent_hash}:{uuid.uuid4().hex}"[:255]
+
+
+def _sanitize_meta(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """只保留允许的最小 metadata 键（正文/触发文本/凭证一律丢弃）。"""
+    if not payload:
+        return None
+    meta = {}
+    for key in _META_ALLOWED_KEYS:
+        value = payload.get(key)
+        if value is None or isinstance(value, (dict, list)):
+            continue
+        meta[key] = value
+    return meta or None
+
+
+class DurableInterruptLog:
+    """``interrupt_records`` 的持久化读写（每方法自开/自关 session，无进程内缓存）。
+
+    会话工厂按 §A.7 规则取**模块级 ``SessionLocal`` 的当前绑定**，这样
+    ``tests/conftest.py::real_db`` 的 patch 仍然生效，也不会制造两库分裂。
+    """
+
+    def __init__(self, session_factory: Optional[Callable[[], Any]] = None):
+        self._session_factory = session_factory
+
+    def _factory(self) -> Callable[[], Any]:
+        if self._session_factory is not None:
+            return self._session_factory
+        from models.database import SessionLocal
+        return SessionLocal
+
+    @staticmethod
+    def _model():
+        from models.interrupt_record import InterruptRecord
+        return InterruptRecord
+
+    @staticmethod
+    def _utcnow() -> datetime:
+        return datetime.utcnow()
+
+    # ── 写 ──────────────────────────────────────────────────────────────
+
+    def record_pending(
+        self,
+        *,
+        irq_type: str,
+        agent_hash: str,
+        run_id: Optional[str] = None,
+        approval_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        dedup_key: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+        source: str = "interrupt_controller",
+        attempt: int = 1,
+    ) -> InterruptRecordResult:
+        """落一条 ``pending`` 通知；命中唯一键时返回已有行（``created=False``）。
+
+        幂等语义：同一 ``(run_id, approval_id, outcome)``（或同一 ``dedup_key``）的
+        第二次调用不会新增行，也不会覆盖已有状态（已 delivered/consumed 的行保持）。
+        """
+        key = derive_interrupt_dedup_key(
+            irq_type=irq_type, agent_hash=agent_hash, run_id=run_id,
+            approval_id=approval_id, outcome=outcome, dedup_key=dedup_key,
+        )
+        record_id = str(uuid.uuid4())
+        now = self._utcnow()
+        model = self._model()
+
+        session = self._factory()()
+        try:
+            session.add(model(
+                record_id=record_id,
+                dedup_key=key,
+                run_id=run_id,
+                approval_id=approval_id,
+                outcome=outcome,
+                irq_type=str(irq_type),
+                agent_hash=str(agent_hash),
+                source=str(source or "interrupt_controller")[:32],
+                status="pending",
+                attempt=int(attempt),
+                payload_meta=_sanitize_meta(payload),
+                created_at=now,
+                delivered_at=None,
+                consumed_at=None,
+            ))
+            from sqlalchemy.exc import IntegrityError as _IntegrityError
+
+            try:
+                session.commit()
+            except _IntegrityError:
+                session.rollback()
+                existing = self._find_duplicate(session, key, run_id, approval_id, outcome)
+                if existing is None:
+                    raise
+                return InterruptRecordResult(
+                    record_id=existing.record_id,
+                    created=False,
+                    status=existing.status,
+                    dedup_key=existing.dedup_key,
+                    attempt=int(existing.attempt or 1),
+                )
+            return InterruptRecordResult(
+                record_id=record_id, created=True, status="pending",
+                dedup_key=key, attempt=int(attempt),
+            )
+        finally:
+            session.close()
+
+    def _find_duplicate(self, session, key, run_id, approval_id, outcome):
+        model = self._model()
+        row = session.query(model).filter(model.dedup_key == key).one_or_none()
+        if row is not None:
+            return row
+        if run_id and approval_id and outcome:
+            return (
+                session.query(model)
+                .filter(
+                    model.run_id == run_id,
+                    model.approval_id == approval_id,
+                    model.outcome == outcome,
+                )
+                .one_or_none()
+            )
+        return None
+
+    def mark_delivered(self, record_id: Optional[str], *,
+                       attempt: Optional[int] = None) -> bool:
+        """标记已交给进程内队列/唤醒（已 consumed 的行不回退）。"""
+        return self._update_status(record_id, "delivered", attempt=attempt)
+
+    def mark_consumed(self, record_id: Optional[str]) -> bool:
+        """标记已被 WorkLoop / TOCTOU 注入消费。"""
+        return self._update_status(record_id, "consumed")
+
+    def mark_failed(self, record_id: Optional[str]) -> bool:
+        """标记一次投递失败（可重投；consumed 的行不回退）。"""
+        return self._update_status(record_id, "failed")
+
+    def _update_status(self, record_id, status, *, attempt=None) -> bool:
+        if not record_id:
+            return False
+        from sqlalchemy import update as _sa_update
+        from sqlalchemy.exc import OperationalError as _OperationalError
+
+        model = self._model()
+        now = self._utcnow()
+        values: Dict[str, Any] = {"status": status}
+        if status == "delivered":
+            values["delivered_at"] = now
+        if status == "consumed":
+            values["consumed_at"] = now
+        if attempt is not None:
+            values["attempt"] = int(attempt)
+        session = self._factory()()
+        try:
+            try:
+                res = session.execute(
+                    _sa_update(model)
+                    .where(
+                        model.record_id == record_id,
+                        model.status != "consumed",
+                    )
+                    .values(**values)
+                )
+                rowcount = res.rowcount
+            except _OperationalError:
+                session.rollback()
+                return False
+            if rowcount == 1:
+                session.commit()
+                return True
+            session.rollback()
+            return False
+        finally:
+            session.close()
+
+    # ── 读（崩溃恢复：列出未消费通知）────────────────────────────────────
+
+    def list_unconsumed(
+        self,
+        *,
+        agent_hash: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """列出 ``consumed_at IS NULL`` 的通知（含 pending / delivered / failed）。"""
+        model = self._model()
+        session = self._factory()()
+        try:
+            query = session.query(model).filter(model.consumed_at.is_(None))
+            if agent_hash:
+                query = query.filter(model.agent_hash == str(agent_hash))
+            rows = (
+                query.order_by(model.created_at.asc())
+                .limit(max(1, int(limit)))
+                .all()
+            )
+            return [self._to_dict(row) for row in rows]
+        finally:
+            session.close()
+
+    def get(self, record_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not record_id:
+            return None
+        model = self._model()
+        session = self._factory()()
+        try:
+            row = session.query(model).filter(
+                model.record_id == record_id).one_or_none()
+            return self._to_dict(row) if row is not None else None
+        finally:
+            session.close()
+
+    def approval_run_id(self, approval_id: Optional[str]) -> Optional[str]:
+        """从 ``approval_records`` 只读解析 run_id（审批结论通知的去重键需要）。"""
+        if not approval_id:
+            return None
+        try:
+            from models.approval_record import ApprovalRecord
+        except Exception:  # pragma: no cover - 审批表不可用时不去重 run 维度
+            return None
+        session = self._factory()()
+        try:
+            row = session.query(ApprovalRecord).filter(
+                ApprovalRecord.approval_id == str(approval_id)).one_or_none()
+            return getattr(row, "run_id", None) if row is not None else None
+        except Exception:  # 表缺失/库不可用：返回 None，退回 (approval, outcome) 去重
+            return None
+        finally:
+            session.close()
+
+    @staticmethod
+    def _to_dict(row) -> Dict[str, Any]:
+        return {
+            "record_id": row.record_id,
+            "dedup_key": row.dedup_key,
+            "run_id": row.run_id,
+            "approval_id": row.approval_id,
+            "outcome": row.outcome,
+            "irq_type": row.irq_type,
+            "agent_hash": row.agent_hash,
+            "source": row.source,
+            "status": row.status,
+            "attempt": int(row.attempt or 1),
+            "payload_meta": row.payload_meta,
+            "created_at": row.created_at,
+            "delivered_at": row.delivered_at,
+            "consumed_at": row.consumed_at,
+        }
 
 
 # ============== Interrupt Type 常量 ==============
@@ -71,6 +406,9 @@ class Interrupt:
     priority: str = Priority.MEDIUM
     payload: Dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=datetime.utcnow)
+    # R8b：durable IRQ 开启时指向 interrupt_records.record_id（消费时据此落 consumed）。
+    # 缺省 None ⇒ 未启用 durable 或记录失败，旧路径逐字不变。
+    record_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -79,6 +417,7 @@ class Interrupt:
             "priority": self.priority,
             "payload": self.payload,
             "created_at": self.created_at.isoformat(),
+            "record_id": self.record_id,
         }
 
 
@@ -163,12 +502,18 @@ class InterruptController:
 
     单 Worker 模式：直接创建 WorkSession 或入队。
     多 Worker 模式（未来）：通过 Redis PubSub 推送。
+
+    R8b：显式 flag（``FECLAW_DURABLE_IRQ``）开启时，``dispatch`` 先落
+    ``interrupt_records``（pending）再入队/唤醒；同一去重键的重复通知直接丢弃。
+    flag 关闭（缺省）时本类行为与 R8a 逐字一致。
     """
     _instance: Optional["InterruptController"] = None
 
-    def __init__(self):
+    def __init__(self, durable_log: Optional["DurableInterruptLog"] = None):
         self._ws_manager = WorkSessionManager.instance()
         self._on_dispatch_hooks: List[Callable[[Interrupt], None]] = []
+        # 可为测试/调用方显式注入；缺省按 flag 惰性构造（不读库、不建表）。
+        self._durable_log = durable_log
 
     @classmethod
     def instance(cls) -> "InterruptController":
@@ -180,12 +525,112 @@ class InterruptController:
         """注册 dispatch 时的回调（用于日志/监控）。"""
         self._on_dispatch_hooks.append(hook)
 
+    # ── R8b：durable 记录（缺省不启用）──────────────────────────────────
+
+    def _get_durable_log(self) -> Optional["DurableInterruptLog"]:
+        if not durable_irq_enabled():
+            return None
+        if self._durable_log is None:
+            try:
+                self._durable_log = DurableInterruptLog()
+            except Exception as exc:  # noqa: BLE001 - 记录层不可用不阻断通知
+                logger.warning(f"[Interrupt] durable log 不可用，退化进程内通知: {exc}")
+                return None
+        return self._durable_log
+
+    def _pre_record(self, interrupt: Interrupt):
+        """投递前落 durable 记录；返回记录结果 / 重复哨兵 / None(未启用)。
+
+        去重键 ``(run_id, approval_id, outcome)``：审批结论通知从
+        ``approval_records.run_id`` 只读补齐 run 维度；旧路径没有 run 时退化为
+        ``(approval_id, outcome)`` 的派生键，仍然去重。
+        """
+        # 上游已持久化（``interrupt.record_id`` 已设置）：不重复写记录，只投递。
+        if getattr(interrupt, "record_id", None):
+            return _EXTERNAL_RECORD
+        log = self._get_durable_log()
+        if log is None:
+            return None
+        payload = interrupt.payload or {}
+        try:
+            approval_id = payload.get("request_id") or payload.get("approval_id")
+            outcome = payload.get("outcome")
+            run_id = payload.get("run_id")
+            if approval_id and not run_id:
+                run_id = log.approval_run_id(approval_id)
+            result = log.record_pending(
+                irq_type=interrupt.irq_type,
+                agent_hash=interrupt.agent_hash,
+                run_id=run_id,
+                approval_id=approval_id,
+                outcome=outcome,
+                dedup_key=payload.get("dedup_key"),
+                payload=payload,
+                source=payload.get("source") or "interrupt_controller",
+            )
+            if not result.created:
+                logger.info(
+                    "[Interrupt] 重复通知已抑制 agent=%s type=%s key=%s status=%s",
+                    interrupt.agent_hash, interrupt.irq_type,
+                    result.dedup_key, result.status,
+                )
+                return _DUPLICATE_NOTIFICATION
+            interrupt.record_id = result.record_id
+            return result
+        except Exception as exc:  # noqa: BLE001 - 记录失败不丢通知（退化进程内）
+            logger.warning(
+                f"[Interrupt] durable 记录失败，退化进程内通知 agent="
+                f"{interrupt.agent_hash} type={interrupt.irq_type}: {exc}"
+            )
+            return None
+
+    def _post_deliver(self, record, interrupt: Optional[Interrupt] = None) -> None:
+        if record is None or record is _DUPLICATE_NOTIFICATION:
+            return
+        record_id = getattr(record, "record_id", None)
+        if record is _EXTERNAL_RECORD:
+            # 上游（reply_buffer 等）已写持久化通知：record_id 在 interrupt 上。
+            record_id = getattr(interrupt, "record_id", None)
+        if not record_id:
+            return
+        log = self._durable_log
+        if log is None:
+            try:
+                log = DurableInterruptLog()
+                self._durable_log = log
+            except Exception:  # pragma: no cover - 记录层不可用
+                return
+        try:
+            log.mark_delivered(record_id)
+        except Exception as exc:  # noqa: BLE001 - 状态回写失败不影响已投递事实
+            logger.warning(f"[Interrupt] mark_delivered 失败: {exc}")
+
+    def _mark_consumed(self, interrupts: List[Interrupt]) -> None:
+        log = self._durable_log
+        if log is None:
+            return
+        for interrupt in interrupts:
+            record_id = getattr(interrupt, "record_id", None)
+            if not record_id:
+                continue
+            try:
+                log.mark_consumed(record_id)
+            except Exception as exc:  # noqa: BLE001 - 消费标记失败不影响处理
+                logger.warning(
+                    f"[Interrupt] mark_consumed 失败 record={record_id}: {exc}")
+
     def dispatch(self, interrupt: Interrupt) -> None:
         """分发一个中断。
 
         - Agent 正在 WORKING → 追加到 interrupt_queue
         - Agent DORMANT → 创建 WorkSession，并自动启动 _work_loop 处理中断
+
+        R8b：durable IRQ 开启时，先落 pending 记录；重复通知（同一去重键）直接返回，
+        绝不第二次入队/唤醒。记录失败只退化记 warning，不阻断通知。
         """
+        record = self._pre_record(interrupt)
+        if record is _DUPLICATE_NOTIFICATION:
+            return
         ws = self._ws_manager.get(interrupt.agent_hash)
         if ws:
             ws.interrupt_queue.append(interrupt)
@@ -194,6 +639,7 @@ class InterruptController:
                 f"[Interrupt] 入队 agent={interrupt.agent_hash} "
                 f"type={interrupt.irq_type} queue_len={len(ws.interrupt_queue)}"
             )
+            self._post_deliver(record, interrupt)
         else:
             ws = self._ws_manager.get_or_create(
                 interrupt.agent_hash,
@@ -208,6 +654,7 @@ class InterruptController:
             )
             # 自动启动工作循环（关键：否则 WorkSession 永远不处理中断）
             asyncio.create_task(self._work_loop(ws))
+            self._post_deliver(record, interrupt)
             # 触发 hook（扩展用）
             for hook in self._on_dispatch_hooks:
                 try:
@@ -224,6 +671,7 @@ class InterruptController:
         ws.interrupt_queue = []
         if consumed:
             logger.info(f"[Interrupt] 消费 {len(consumed)} 条中断 agent={agent_hash}")
+            self._mark_consumed(consumed)
         return consumed
 
     def consume_pending_messages(self, agent_hash: str) -> List[Interrupt]:
@@ -243,6 +691,7 @@ class InterruptController:
             logger.info(
                 f"[Interrupt] TOCTOU 消费 {len(consumed)} 条 MESSAGE 中断 agent={agent_hash}"
             )
+            self._mark_consumed(consumed)
         return consumed
 
     def close_session(self, agent_hash: str) -> None:
@@ -259,6 +708,7 @@ class InterruptController:
 
                 interrupt = ws.interrupt_queue.pop(0)
                 ws.interrupts_popped += 1
+                self._mark_consumed([interrupt])
                 ws.state = WorkSessionState.PROCESSING
                 await self._handle_interrupt(ws, interrupt)
         except asyncio.CancelledError:
@@ -427,12 +877,15 @@ class InterruptController:
             full = ""
             # Gen 2 IM Agent 灰度字流：web 渠道时把 LLM 中间 token + tool_call_arg 实时推 WS（draft）。
             # Classic Agent / group / wechat / desktop 渠道不受影响（仅 web 走 draft 通道）。
-            _ws_manager = None
+            notifier = None
             if channel in ("web", "mobile"):
-                try:
-                    from routers.client_ws import manager as _ws_manager  # noqa: F401
-                except Exception:
-                    _ws_manager = None
+                # R11b：经通知端口推送；端口未注册时与旧 try/except 同语义
+                # —— 只是跳过 draft 推送，不阻塞本轮 IRQ。
+                notifier = get_client_notifier()
+                if notifier is None:
+                    logger.warning(
+                        "[WorkLoop] WS 通知端口未注册，draft 推送已跳过"
+                    )
 
             async def _push_draft(
                 draft_user_id: Optional[int],
@@ -441,13 +894,13 @@ class InterruptController:
             ) -> None:
                 """只把 draft 推给触发本轮 IRQ 的用户和会话。"""
                 if (
-                    not _ws_manager
+                    not notifier
                     or draft_user_id is None
                     or not draft_session_id
                 ):
                     return
                 try:
-                    await _ws_manager.send_to(
+                    await notifier.send_to(
                         draft_user_id,
                         draft_session_id,
                         payload,
@@ -872,6 +1325,11 @@ __all__ = [
     "WorkSessionManager",
     "InterruptController",
     "CoprocessorService",
+    "DURABLE_IRQ_FLAG_ENV",
+    "durable_irq_enabled",
+    "DurableInterruptLog",
+    "InterruptRecordResult",
+    "derive_interrupt_dedup_key",
     "get_work_session_manager",
     "get_interrupt_controller",
 ]

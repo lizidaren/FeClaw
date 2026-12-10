@@ -11,6 +11,7 @@
     <link rel="stylesheet" href="/static/css/animations.css">
     <link rel="stylesheet" href="/static/css/responsive.css">
     <link rel="stylesheet" href="/static/css/themes.css">
+    <link rel="stylesheet" href="/static/css/ui-base.css">
     <script>window.ROOT_DOMAIN = "{{ feclaw_domain }}";</script>
     <script src="/static/js/token-sync.js"></script>
     <script src="/static/js/auth.js"></script>
@@ -21,7 +22,6 @@
        auth.js 交给 /api/user/session 换成 cookie 后立刻从地址栏抹掉。 #}
     <style>
         /* ========== 基础重置 & 字体（系统字体栈，避免 Google Fonts 被墙阻塞首屏） ========== */
-        * { box-sizing: border-box; }
         body {
             background: #050510;
             color: #fff;
@@ -182,7 +182,7 @@
             border-radius: 100px;
             padding: 0.4rem 1rem 0.4rem 1.2rem;
             font-size: 0.8rem;
-            color: rgba(255,255,255,0.7);
+            color: rgba(255, 255, 255, 0.88); /* 2026-12 对比度：徽标底实测 rgb(98,93,98)，原 rgba(255,255,255,.7) 4.13:1 → .88 ≈5.7:1 */
             font-weight: 500;
             margin-bottom: 2.5rem;
         }

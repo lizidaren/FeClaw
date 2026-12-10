@@ -13,6 +13,8 @@
     <script src="/static/vendor/dompurify.min.js"></script>
     <!-- T16：唯一安全渲染边界 marked → DOMPurify → KaTeX（加载顺序不可调换） -->
     <script src="/static/js/safe-render.js"></script>
+    <!-- P0 持久 run：client_request_id 的生成 / 持久化 / 同轮复用（不依赖 DOM） -->
+    <script src="/static/js/chat-durable-run.js"></script>
     <!-- KaTeX 数学公式（本地托管，避免 CDN 被墙） -->
     <link rel="stylesheet" href="/static/katex.min.css">
     <script src="/static/katex.min.js"></script>
@@ -65,14 +67,14 @@
             align-items: center;
         }
 
-        .sidebar-header h2 {
+        .sidebar-header .sidebar-title {
             font-size: 18px;
             font-weight: 600;
         }
 
         .new-chat-btn {
-            width: 36px;
-            height: 36px;
+            width: 44px;
+            height: 44px;
             border-radius: 10px;
             background: var(--gradient);
             border: none;
@@ -168,10 +170,25 @@
             font-size: 14px;
             flex-shrink: 0;
             padding: 4px;
+            min-width: 44px;
+            min-height: 44px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
         }
 
+        /* FIX-A11Y：仅 hover 才显示的删除按钮，键盘聚焦时必须同样可见，
+           否则焦点环落在一个 opacity:0 的透明元素上（实测 C5）。 */
         .session-item:hover .delete-btn {
             opacity: 1;
+        }
+
+        /* focus 必须**立即**可见：基础规则带 opacity 过渡，仅改 opacity 会让
+           聚焦后的第一帧（含 getComputedStyle）仍是 0，故这里关掉过渡。 */
+        .session-item .delete-btn:focus,
+        .session-item .delete-btn:focus-visible {
+            opacity: 1;
+            transition: none;
         }
 
         .session-item .delete-btn:hover {
@@ -212,6 +229,13 @@
 
         .back-link:hover {
             color: var(--primary);
+        }
+
+        /* FIX-A11Y：应用内导航（返回控制台 / 文件），此前唯一链接是营销页 "/" */
+        .chat-nav {
+            display: flex;
+            align-items: center;
+            gap: 16px;
         }
 
         /* WebSocket 连接状态指示器 */
@@ -346,7 +370,8 @@
             border-radius: 16px;
             padding: 14px 18px;
             color: var(--text-light);
-            font-size: 15px;
+            /* FIX-A11Y：≥16px 避免 iOS 聚焦输入框时自动放大页面（实测 D7） */
+            font-size: 16px;
             font-family: inherit;
             resize: none;
             min-height: 50px;
@@ -455,10 +480,34 @@
             font-size: 13px;
         }
 
+        /* U-7：空输入提示（不改变既有布局，只做轻提示） */
+        .composer-hint {
+            position: fixed;
+            left: 50%;
+            bottom: 108px;
+            transform: translateX(-50%);
+            padding: 8px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            background: var(--bg-message);
+            color: var(--text-light);
+            font-size: 13px;
+            opacity: 0;
+            visibility: hidden;
+            transition: opacity 0.2s, visibility 0.2s;
+            z-index: 20;
+            pointer-events: none;
+        }
+
+        .composer-hint.show {
+            opacity: 1;
+            visibility: visible;
+        }
+
         /* 图片按钮 */
         .image-btn {
-            width: 40px;
-            height: 40px;
+            width: 44px;
+            height: 44px;
             border-radius: 12px;
             background: var(--bg-message);
             border: 1px solid var(--border);
@@ -550,6 +599,27 @@
             font-size: 14px;
         }
 
+        /* 手机端菜单按钮（基础规则必须在媒体查询之前：同优先级下后写者生效，
+           之前放在 @media 之后导致 390px 下 display:none 覆盖了 flex —— 实测 D1） */
+        .mobile-menu-btn {
+            display: none;
+            width: 44px;
+            height: 44px;
+            border-radius: 10px;
+            background: var(--bg-message);
+            border: 1px solid var(--border);
+            color: var(--text-light);
+            font-size: 20px;
+            cursor: pointer;
+            align-items: center;
+            justify-content: center;
+            transition: background 0.2s;
+        }
+
+        .mobile-menu-btn:hover {
+            background: var(--primary);
+        }
+
         /* 响应式 */
         @media (max-width: 768px) {
             .sidebar {
@@ -582,10 +652,6 @@
                 display: block;
             }
             
-            .mobile-menu-btn {
-                display: flex;
-            }
-            
             .messages-container {
                 padding: 16px;
             }
@@ -593,26 +659,22 @@
             .message {
                 max-width: 90%;
             }
+
+            /* 移动端没有 hover，状态提示只占布局宽度；隐藏后视觉不变 */
+            .ws-status-tooltip {
+                display: none;
+            }
         }
 
-        /* 手机端菜单按钮 */
-        .mobile-menu-btn {
-            display: none;
-            width: 40px;
-            height: 40px;
-            border-radius: 10px;
-            background: var(--bg-message);
-            border: 1px solid var(--border);
-            color: var(--text-light);
-            font-size: 20px;
-            cursor: pointer;
-            align-items: center;
-            justify-content: center;
-            transition: background 0.2s;
-        }
-
-        .mobile-menu-btn:hover {
-            background: var(--primary);
+        /* U-14：≤768px 才显示「历史会话」入口。
+           这条规则必须排在基础规则 `.mobile-menu-btn { display: none }` **之后**：
+           两者特异性相同（都是单个类选择器），只有源码顺序能决定胜负。
+           旧实现把 `display: flex` 写在上面的媒体查询块里（基础规则之前），
+           于是被后面的 `display: none` 按顺序覆盖 ⇒ 手机端入口彻底消失。 */
+        @media (max-width: 768px) {
+            .mobile-menu-btn {
+                display: flex;
+            }
         }
 
         /* 滚动条 */
@@ -908,24 +970,25 @@
     </style>
 </head>
 <body>
-    <!-- 手机端侧边栏遮罩 -->
-    <div class="sidebar-overlay" id="sidebarOverlay" onclick="toggleSidebar()"></div>
+    <!-- 手机端侧边栏遮罩（纯视觉/点击关闭；键盘用 Esc，故不进 Tab 顺序与无障碍树） -->
+    <div class="sidebar-overlay" id="sidebarOverlay" aria-hidden="true"></div>
     
-    <!-- 侧边栏 -->
-    <div class="sidebar" id="sidebar">
+    <!-- 侧边栏：<nav> 提供 navigation landmark，标题降级为非标题文本，
+         避免 H2 出现在页面唯一 H1 之前（实测 C8） -->
+    <nav class="sidebar" id="sidebar" aria-label="会话历史">
         <div class="sidebar-header">
-            <h2>对话历史</h2>
+            <div class="sidebar-title">对话历史</div>
             <button class="new-chat-btn" onclick="newChat()" title="新建对话" aria-label="新建对话">+</button>
         </div>
         <div class="session-list" id="sessionList">
             <!-- 动态加载 -->
         </div>
-    </div>
+    </nav>
 
     <!-- 主聊天区域 -->
-    <div class="chat-main">
-        <div class="chat-header">
-            <button class="mobile-menu-btn" onclick="toggleSidebar()" title="历史会话" aria-label="打开历史会话">☰</button>
+    <main class="chat-main">
+        <header class="chat-header">
+            <button class="mobile-menu-btn" onclick="toggleSidebar()" title="历史会话" aria-label="打开历史会话" aria-expanded="false" aria-controls="sidebar">☰</button>
             <div style="display: flex; align-items: center;">
                 <h1 id="chatTitle">新对话</h1>
                 <span class="ws-status" id="wsStatus">
@@ -933,8 +996,11 @@
                     <span class="ws-status-tooltip" id="wsStatusTooltip">WebSocket 已断开</span>
                 </span>
             </div>
-            <a href="/" class="back-link">返回主页</a>
-        </div>
+            <nav class="chat-nav" aria-label="应用导航">
+                <a href="/agent/{{ agent_hash }}/files" class="back-link">📁 文件</a>
+                <a href="/agent/{{ agent_hash }}" class="back-link">← 控制台</a>
+            </nav>
+        </header>
 
         <div class="messages-container" id="messagesContainer" role="log" aria-live="polite" aria-atomic="false">
             <div class="empty-state">
@@ -971,18 +1037,21 @@
             <!-- 隐藏的图片输入 -->
             <input type="file" id="imageInput" aria-label="选择图片" style="display: none;" onchange="handleImageSelect(event)">
         </div>
-    </div>
+    </main>
 
     <script>
         // ======== 配置 ========
-        const USE_WEBSOCKET = true;  // WebSocket 模式（绕过 CDN 缓冲）
+        // P0：发消息走 POST /api/chat/stream 的持久 run 路径 —— 只有这条路径会带
+        // client_request_id（R5b 幂等接受 / R5c Runner），WebSocket 聊天端点当前
+        // 不接 client_request_id，断线即取消且无法恢复。WS 仅保留为在线状态指示。
+        const USE_WEBSOCKET = false;
         const WS_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host + '/api/chat/ws';
         const AGENT_HASH = '{{ agent_hash }}';
 
         // 状态
-        let jwt = null;
         let currentSessionId = null;
         let isStreaming = false;
+        let _composerHintTimer = null;    // U-7：空输入提示的自动隐藏定时器
         let selectedImageBase64 = null;  // 选中的图片 base64 数据
 let selectedFileName = null;     // 选中的文件名（非图片文件）
 let selectedFilePath = null;     // 上传后的 VFS 路径
@@ -993,7 +1062,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             reconnectTimer: null,
             pingCheckTimer: null,
             lastPingTime: 0,
-            _pendingSend: null,
+            // N-1：排队消息必须是**队列**（多槽），单槽时「发 A → 断 → 发 B」
+            // 会把 A 永久覆盖掉（A 变成幽灵消息）。每项 {data, queuedAt, timer}。
+            _pendingQueue: [],
+            // 超过该时限仍未发出 ⇒ 标记失败并保留内容可重试（不静默丢弃）
+            PENDING_TIMEOUT_MS: 30000,
             _shuttingDown: false,
 
             // 消息回调（由 sendMessageWS 注册，done/error 时清除）
@@ -1013,11 +1086,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 if (!dot) return;
                 dot.className = 'ws-status-dot ' + s;
                 if (s === 'connected') {
-                    tooltip.textContent = 'WebSocket 已连接';
+                    tooltip.textContent = USE_WEBSOCKET ? 'WebSocket 已连接' : '对话通道已连接';
                 } else if (s === 'connecting') {
                     tooltip.textContent = '正在重连...';
                 } else {
-                    tooltip.textContent = 'WebSocket 已断开';
+                    tooltip.textContent = USE_WEBSOCKET ? 'WebSocket 已断开' : '对话通道已断开';
                 }
             },
 
@@ -1034,11 +1107,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
                 this.setStatus('connecting');
 
-                // 刷新 JWT（可能已过期/更换）
-                const token = (typeof Auth !== 'undefined' && Auth.getToken) ? Auth.getToken() : localStorage.getItem('feclaw_jwt');
-                if (token) jwt = token;
-
-                const url = WS_URL + '?token=' + encodeURIComponent(jwt) + '&agent_hash=' + encodeURIComponent(AGENT_HASH);
+                // 会话凭据只在服务端 HttpOnly cookie 里：浏览器 WS 握手会自动携带，
+                // 服务端对带 Origin 的握手忽略 ?token=（见 routers/feclaw_chat._ws_extract_token）。
+                // 唯一合法的显式令牌来源是 Auth.setMobileToken（非浏览器/移动端调试），
+                // 不再读 localStorage.feclaw_jwt —— 该键自 T18a 起已无写入方。
+                const mobileToken = (typeof Auth !== 'undefined' && Auth.getMobileToken) ? Auth.getMobileToken() : null;
+                const wsParams = new URLSearchParams({ agent_hash: AGENT_HASH });
+                if (mobileToken) wsParams.set('token', mobileToken);
+                const url = WS_URL + '?' + wsParams.toString();
                 const self = this;
                 const ws = new WebSocket(url);
 
@@ -1046,12 +1122,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     self.lastPingTime = Date.now();
                     self.setStatus('connected');
 
-                    // 发送排队的消息
-                    if (self._pendingSend) {
-                        const data = self._pendingSend;
-                        self._pendingSend = null;
-                        self.ws.send(JSON.stringify(data));
-                    }
+                    // 发送排队的消息（按进入队列的顺序补发）
+                    self._flushPending();
 
                     self.pingCheckTimer = setInterval(() => {
                         if (Date.now() - self.lastPingTime > 90000) {
@@ -1106,7 +1178,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             _handleDrop() {
                 // 如果有排队消息（正在等待重连发送），不触发 onError
-                if (this._pendingSend) {
+                if (this._pendingQueue.length) {
                     this.scheduleReconnect();
                     return;
                 }
@@ -1129,13 +1201,42 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             send(data) {
                 if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-                    // WS 未就绪，排队等待发送
-                    this._pendingSend = data;
-                    console.log('WS 未就绪，已排队消息');
+                    // WS 未就绪，排队等待发送（多槽队列，绝不覆盖已有消息）
+                    this._enqueuePending(data);
+                    console.log('WS 未就绪，已排队消息，队列长度:', this._pendingQueue.length);
                     return false;
                 }
                 this.ws.send(JSON.stringify(data));
                 return true;
+            },
+
+            // 入队 + 超时兜底：30s 还没发出去就出队并回报失败（内容由调用方保留）
+            _enqueuePending(data) {
+                const self = this;
+                const item = { data: data, queuedAt: Date.now(), timer: null };
+                item.timer = setTimeout(function () {
+                    const idx = self._pendingQueue.indexOf(item);
+                    if (idx < 0) return;
+                    self._pendingQueue.splice(idx, 1);
+                    if (typeof self.onSendTimeout === 'function') self.onSendTimeout(item.data);
+                }, this.PENDING_TIMEOUT_MS);
+                this._pendingQueue.push(item);
+            },
+
+            // 连接就绪后按序补发队列里的所有消息（每条只发一次）
+            _flushPending() {
+                if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+                while (this._pendingQueue.length) {
+                    const item = this._pendingQueue.shift();
+                    if (item.timer) { clearTimeout(item.timer); item.timer = null; }
+                    try {
+                        this.ws.send(JSON.stringify(item.data));
+                    } catch (e) {
+                        console.error('WS 补发失败，消息保留在队列:', e);
+                        this._pendingQueue.unshift(item);
+                        break;
+                    }
+                }
             },
 
             disconnect() {
@@ -1153,23 +1254,37 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // 初始化
         document.addEventListener('DOMContentLoaded', async () => {
-            // 先执行完整 auth 检查（含子域名 SSO sync + token 过期验证）
-            if (typeof Auth !== 'undefined') {
+            // FIX-A11Y：首屏即同步侧栏 inert/aria-hidden，避免 Tab 进入屏幕外按钮
+            _syncSidebarA11y();
+            // 唯一的登录判据：服务端 cookie 会话（401 统一由 Auth.checkAuthBeforeRender
+            // / Auth.fetch 处理）。不再用 localStorage.feclaw_jwt 做门禁 ——
+            // T18a 起该键没有写入方，cookie-only 用户会被误踢回 /login。
+            if (typeof Auth !== 'undefined' && typeof Auth.checkAuthBeforeRender === 'function') {
                 const authOk = await Auth.checkAuthBeforeRender();
                 if (!authOk) return;  // checkAuthBeforeRender 已处理跳转
-                jwt = Auth.getToken();
+            }
+
+            if (USE_WEBSOCKET) {
+                // 建立持久 WebSocket 连接
+                ConnectionManager.connect();
             } else {
-                jwt = localStorage.getItem('feclaw_jwt');
-            }
-            if (!jwt) {
-                window.location.href = '/login';
-                return;
+                // 聊天走 SSE 持久 run；这里只让页头的在线状态点反映「通道已就绪」
+                ConnectionManager.setStatus('connected');
             }
 
-            // 建立持久 WebSocket 连接
-            ConnectionManager.connect();
-
-            loadSessions();
+            // 刷新/断线恢复：若上一轮没有终止 DONE，用同一 client_request_id 重放。
+            // 只有真正恢复了一轮才跳过自动打开最近会话（避免覆盖恢复视图）。
+            const recovered = await recoverPendingTurn();
+            // N-1：刷新后先恢复断网期间排队的消息（持久化在 sessionStorage）
+            restoreOfflineOutbox(false);
+            outboxFlushArmed = offlineOutbox.length > 0;
+            // U-13：loadSessions 首次调用会读地址栏里的 ?session=<id>
+            if (!recovered) loadSessions();
+            // N-1：恢复视图时不重开会话，直接补发断网期间排队的消息
+            else if (offlineOutbox.length && isOnline()) {
+                outboxFlushArmed = false;
+                flushOfflineOutbox();
+            }
             
             // 自动聚焦输入框
             document.getElementById('inputField').focus();
@@ -1194,6 +1309,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     selectedImageBase64 = e.target.result;
                     document.getElementById('imagePreview').src = selectedImageBase64;
                     document.getElementById('imagePreviewArea').style.display = 'block';
+                    updateSendButtonState();
                 };
                 reader.readAsDataURL(file);
             } else {
@@ -1216,7 +1332,6 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             try {
                 const resp = await fetch('/api/file/upload?path=' + encodeURIComponent(path), {
                     method: 'POST',
-                    headers: { 'Authorization': `Bearer ${jwt}` },
                     body: formData
                 });
                 if (!resp.ok) {
@@ -1230,6 +1345,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 document.getElementById('imagePreview').style.display = 'none';
                 document.getElementById('filePreviewName').textContent = '📄 ' + file.name;
                 document.getElementById('imagePreviewArea').style.display = 'block';
+                updateSendButtonState();
             } catch (e) {
                 alert('上传失败: ' + e.message);
             }
@@ -1244,32 +1360,122 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             document.getElementById('imagePreview').src = '';
             document.getElementById('imagePreview').style.display = 'block';
             document.getElementById('filePreviewName').textContent = '';
+            updateSendButtonState();
         }
 
-        // 加载会话列表
-        async function loadSessions() {
+        // U-13：会话深链接 `?session=<id>`。
+        // 旧实现只认 `sessions[0]`，且切换会话从不写 URL、不响应后退/前进，
+        // 于是带 ?session= 刷新会被忽略，分享/前进后退都回不到指定会话。
+        function sessionIdFromUrl() {
             try {
-                const response = await fetch('/api/chat/sessions?agent_hash=' + encodeURIComponent(AGENT_HASH), {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
-                
+                if (typeof location === 'undefined' || !location) return null;
+                const search = String(location.search || '');
+                if (!search) return null;
+                const id = new URLSearchParams(search).get('session');
+                return id ? String(id) : null;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        // U-13：只改 URL，但区分「用户主动切换」与「同一会话内刷新」：
+        //   push    —— 用户点击其它会话：产生历史项，浏览器后退能回到上一个会话
+        //   replace —— 首屏/深链接、同一会话内刷新、popstate 恢复：不新增历史项
+        // 旧实现一律 replaceState，切换多少次都没有历史项，后退直接离开聊天页
+        // 落到 /dashboard。
+        function syncSessionUrl(sessionId, mode) {
+            try {
+                if (typeof history === 'undefined' || !history) return;
+                const params = new URLSearchParams(String(location.search || ''));
+                if (sessionId) params.set('session', sessionId);
+                else params.delete('session');
+                const qs = params.toString();
+                const url = String(location.pathname || '') + (qs ? '?' + qs : '')
+                    + String(location.hash || '');
+                const state = { session: sessionId || null };
+                if (mode === 'push' && typeof history.pushState === 'function') {
+                    history.pushState(state, '', url);
+                    return;
+                }
+                if (typeof history.replaceState === 'function') {
+                    history.replaceState(state, '', url);
+                }
+            } catch (e) {
+                // 历史 API 不可用（file:// / 沙箱）时不能影响会话加载
+            }
+        }
+
+        // 首屏只认一次 URL 里的 ?session=（后续 loadSessions 不再把旧深链接抢回来）
+        let deepLinkPending = true;
+
+        // 加载会话列表
+        async function loadSessions(preferredSessionId) {
+            let wanted = (typeof preferredSessionId === 'string' && preferredSessionId)
+                ? preferredSessionId : null;
+            if (!wanted && deepLinkPending) wanted = sessionIdFromUrl();
+            deepLinkPending = false;
+            try {
+                const response = await fetch('/api/chat/sessions?agent_hash=' + encodeURIComponent(AGENT_HASH));
+
                 if (!response.ok) {
-                    if (response.status === 401) {
-                        localStorage.removeItem('feclaw_jwt');
-                        window.location.href = '/login';
-                    }
                     return;
                 }
                 
                 const sessions = await response.json();
                 renderSessionList(sessions);
-                // 自动加载最近会话
-                if (sessions.length > 0 && !currentSessionId) {
-                    loadSession(sessions[0].session_id);
+                // 深链接：优先打开 URL 指定的会话；找不到时回退最新并明确提示
+                if (wanted && !recoveringTurn) {
+                    const hit = sessions.some(function (s) {
+                        return s && s.session_id === wanted;
+                    });
+                    if (hit) {
+                        await loadSession(wanted);
+                        return;
+                    }
+                    showError('未找到会话“' + wanted + '”，已打开最近会话');
+                }
+                // 自动加载最近会话（恢复未完成轮次期间不切走，避免覆盖恢复视图）
+                if (sessions.length > 0 && !currentSessionId && !recoveringTurn) {
+                    await loadSession(sessions[0].session_id);
                 }
             } catch (error) {
                 console.error('加载会话列表失败:', error);
+            } finally {
+                // N-1：会话视图渲染完成后再补发断网队列 —— 否则补发的气泡会被
+                // renderMessages() 的整块重绘覆盖掉（消息发出去了但看不见）。
+                if (outboxFlushArmed && !recoveringTurn && offlineOutbox.length
+                        && isOnline() && !isStreaming) {
+                    outboxFlushArmed = false;
+                    flushOfflineOutbox();
+                }
             }
+        }
+
+        // FIX-A11Y / P2-7：会话标题兜底。
+        // 服务端 topic 目前是 "[web]"（topic_display 为空串），若直接 `topic_display || '对话'`
+        // 则所有会话都叫「对话」（实测 D3 截图）。这里不改后端，用前端已有字段兜底：
+        //   1) topic_display（服务端拆掉渠道前缀后的正文）
+        //   2) 该会话首条用户消息摘要（详情接口加载后缓存，见 loadSession）
+        //   3) 列表接口的 last_message 摘要
+        //   4) 「新对话」
+        const sessionFirstMessageCache = {};  // session_id -> 首条用户消息摘要
+
+        function sessionDisplayTitle(session, messages) {
+            const candidates = [];
+            if (session) {
+                candidates.push(session.topic_display);
+                if (Array.isArray(messages)) {
+                    const firstUser = messages.find(m => m && m.role === 'user' && m.content);
+                    if (firstUser) candidates.push(firstUser.content);
+                }
+                candidates.push(sessionFirstMessageCache[session.session_id]);
+                candidates.push(session.last_message);
+            }
+            for (const raw of candidates) {
+                const text = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+                if (text) return text.length > 30 ? text.slice(0, 30) + '…' : text;
+            }
+            return '新对话';
         }
 
         // 渲染会话列表
@@ -1282,34 +1488,49 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
             
             container.innerHTML = sessions.map(session => {
-                const preview = session.last_message || session.topic || '新对话';
+                // S6（§3.16）：渠道前缀不是正文，标题/预览都只渲染服务端拆好的 topic_display
+                const preview = session.last_message || session.topic_display || '新对话';
                 const isActive = session.session_id === currentSessionId;
-                return `<div class="session-item ${isActive ? 'active' : ''}" data-session-id="${session.session_id}" onclick="loadSessionAndClose('${session.session_id}')">
-                    <div class="session-avatar">💬</div>
+                const title = sessionDisplayTitle(session);
+                // FIX-A11Y：会话项本身可聚焦（role=button + tabindex=0，Enter/Space 激活），
+                // 不再只有内部那个默认 opacity:0 的删除按钮能拿到焦点（实测 C3/C4）。
+                return `<div class="session-item ${isActive ? 'active' : ''}" data-session-id="${session.session_id}"
+                    role="button" tabindex="0"${isActive ? ' aria-current="true"' : ''}
+                    aria-label="打开会话：${escapeAttr(title)}"
+                    onclick="loadSessionAndClose('${session.session_id}')"
+                    onkeydown="handleSessionItemKeydown(event, '${session.session_id}')">
+                    <div class="session-avatar" aria-hidden="true">💬</div>
                     <div class="session-info">
-                        <div class="session-title">${escapeHtml(session.topic || '对话')}</div>
+                        <div class="session-title">${escapeHtml(session.topic_display || title)}</div>
                         <div class="session-preview">${escapeHtml(preview.slice(0, 50))}</div>
                         <div class="session-time">${formatDate(session.updated_at)}</div>
                     </div>
-                    <button class="delete-btn" onclick="deleteSession(event, '${session.session_id}')" aria-label="删除会话">🗑️</button>
+                    <button class="delete-btn" onclick="deleteSession(event, '${session.session_id}')" aria-label="删除会话：${escapeAttr(title)}">🗑️</button>
                 </div>`;
             }).join('');
         }
 
+        // FIX-A11Y：会话项键盘激活（Enter / Space，Space 需阻止页面滚动）
+        function handleSessionItemKeydown(event, sessionId) {
+            if (event.target !== event.currentTarget) return;
+            if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                event.preventDefault();
+                loadSessionAndClose(sessionId);
+            }
+        }
+
         // 加载会话
-        async function loadSession(sessionId) {
+        // options.pushHistory=true 只用于「用户主动切换会话」（产生历史项）；
+        // 首屏深链接、同一会话内刷新、popstate 恢复一律 replace。
+        async function loadSession(sessionId, options) {
+            const previousSessionId = currentSessionId;
             try {
-                const response = await fetch(`/api/chat/sessions/${sessionId}`, {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                const response = await fetch(`/api/chat/sessions/${sessionId}`);
                 
                 if (!response.ok) return;
                 
                 const session = await response.json();
                 currentSessionId = session.session_id;
-                
-                // 更新标题
-                document.getElementById('chatTitle').textContent = session.topic || '对话';
                 
                 // 解析消息（后端存的是 JSON 字符串）
                 let messages = session.messages;
@@ -1317,14 +1538,35 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     try { messages = JSON.parse(messages); } catch(e) { messages = []; }
                 }
                 if (!Array.isArray(messages)) messages = [];
+
+                // 缓存首条用户消息（下次渲染侧栏标题时优先用「首条消息摘要」）
+                try {
+                    const firstUser = messages.find(m => m && m.role === 'user' && String(m.content || '').trim());
+                    if (firstUser) {
+                        sessionFirstMessageCache[session.session_id] =
+                            String(firstUser.content).replace(/\s+/g, ' ').trim().slice(0, 50);
+                    }
+                } catch (e) { /* 缓存失败不影响标题兜底 */ }
+
+                // 更新标题（S6：只渲染服务端派生的 topic_display；FIX-A11Y：为空时用
+                // 首条用户消息兜底，不再一律显示「对话」）
+                document.getElementById('chatTitle').textContent = sessionDisplayTitle(session, messages);
                 
                 // 渲染消息
                 renderMessages(messages);
                 
-                // 更新侧边栏选中状态
+                // 更新侧边栏选中状态（含 aria-current）
                 document.querySelectorAll('.session-item').forEach(el => {
-                    el.classList.toggle('active', el.dataset.sessionId === sessionId);
+                    const active = el.dataset.sessionId === sessionId;
+                    el.classList.toggle('active', active);
+                    if (active) el.setAttribute('aria-current', 'true');
+                    else el.removeAttribute('aria-current');
                 });
+
+                // U-13：地址栏跟着当前会话走；只有用户主动切换到「另一个」会话才 push
+                const pushHistory = !!(options && options.pushHistory)
+                    && session.session_id !== previousSessionId;
+                syncSessionUrl(currentSessionId, pushHistory ? 'push' : 'replace');
             } catch (error) {
                 console.error('加载会话失败:', error);
             }
@@ -1354,9 +1596,13 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             // 公式渲染已由 renderMarkdown（safe-render.js）在消毒后的 DOM 上完成，
             // 不再对 innerHTML 字符串做 $...$ 正则替换（那样会改写属性/代码块）。
 
-            // FIX-D：历史消息给助手气泡加「复制」，最后一条加「重新生成」
+            // FIX-D：历史消息给助手气泡加「复制」，最后一条加「重新生成」。
+            // N-5：只有找得到原始意图 ID 的轮次才给「重新生成」——否则只能用新
+            // ID 重发，等于把同一句 user 再写进库一次。
+            _attachTurnIndexIds(container);
             const asstMsgs = container.querySelectorAll('.message.assistant');
-            asstMsgs.forEach((el, idx) => finalizeMessage(el, idx === asstMsgs.length - 1));
+            const canRegenerate = !!_turnForRegenerate(_lastUserMessageEl(container));
+            asstMsgs.forEach((el, idx) => finalizeMessage(el, idx === asstMsgs.length - 1 && canRegenerate));
 
             scrollToBottom();
         }
@@ -1388,8 +1634,22 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             const aiMessageEl = appendMessage('assistant', '', true);
             setStreaming(true);
 
+            // P0 前置兼容：WS 聊天端点当前不接 durable accept，但同一轮的稳定 ID
+            // 仍先生成并随消息发出（transport='ws' 不会被恢复逻辑重放，避免双跑）。
+            const wsTurn = DURABLE_RUN ? DURABLE_RUN.begin({
+                agentHash: AGENT_HASH,
+                sessionId: currentSessionId,
+                content: msgContent,
+                imageUrl: imageData,
+                filePath: fileDataPath,
+                fileName: fileDataName,
+                transport: 'ws'
+            }) : null;
+            if (wsTurn) _persistTurn(wsTurn);
+
             let fullContent = '';
             let doneReceived = false;
+            let streamIncomplete = false;  // R3b/T05：已知失败 / 未完成
 
             // 注册回调到持久连接上
             let firstToken = true;
@@ -1647,17 +1907,33 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     if (summary) summary.textContent = '🧠 深度思考（已完成）';
                 }
                 currentSessionId = msg.session_id;
+                // R3b / T05：用终止 DONE 的真实 outcome / history_persisted
+                // 呈现终态；history_persisted=false 时绝不显示「已保存」。
+                if (typeof msg.outcome === 'string' && msg.outcome !== 'succeeded') {
+                    streamIncomplete = true;
+                }
+                renderDeliveryStatus(aiMessageEl, msg, streamIncomplete);
                 removeCursor(aiMessageEl);
                 finalizeMessage(aiMessageEl, true);
                 loadSessions();
+                _clearTurn(wsTurn);
                 cleanup();
             };
 
             ConnectionManager.onError = (msg) => {
                 if (doneReceived) return;
+                // R3b / T05：ERROR 不再是流的终点。保留已流出的部分回答
+                // （不删气泡），标记「未完成」；终止 DONE 随后到达时由 onDone
+                // 用真实 outcome / history_persisted 统一收尾。这里不 cleanup，
+                // 避免 null 掉 onDone；先就地复位，兼容旧服务端无 DONE 的情形。
+                streamIncomplete = true;
                 showError(msg.message || '发送失败');
-                aiMessageEl.remove();
-                cleanup();
+                renderDeliveryStatus(aiMessageEl, msg, streamIncomplete);
+                removeCursor(aiMessageEl);
+                finalizeMessage(aiMessageEl, true);
+                setStreaming(false);
+                // WS 端点没有 run 可恢复：重放会重复执行，因此直接清理 pending
+                _clearTurn(wsTurn);
             };
 
             function cleanup() {
@@ -1677,7 +1953,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 session_id: currentSessionId,
                 image_url: imageData,
                 file_path: fileDataPath,
-                file_name: fileDataName
+                file_name: fileDataName,
+                // 稳定意图 ID（后端 WS 端点目前忽略；保留给后续接线，重试仍复用）
+                client_request_id: wsTurn ? wsTurn.client_request_id : undefined
             });
 
             if (!sent) {
@@ -1685,171 +1963,385 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
-        // 发送消息
-        async function sendMessage() {
-            if (USE_WEBSOCKET) {
-                return sendMessageWS();
+        // ======== 持久 run（client_request_id）客户端 ========
+        // 每轮一个稳定 ID：首次发送 / 网络重试 / 刷新恢复都复用同一个
+        // client_request_id，后端据此做 R5b 幂等接受与 R5c 重连订阅。
+        // 生成 / 持久化 / 请求体构造在 static/js/chat-durable-run.js（可单测）。
+        const DURABLE_RUN = window.ChatDurableRun || null;
+        let currentAbort = null;      // 当前 SSE 请求的 AbortController（「停止」用）
+        let currentTurn = null;       // 当前轮次（重试复用同一对象，绝不换 ID）
+        let recoveringTurn = false;   // 恢复中：不让 loadSessions 自动切走会话
+        // N-5：本页面发出过的轮次（client_request_id → turn）。「重新生成」必须
+        // 复用原轮 ID：后端只按 client_request_id 幂等（没有 regenerate 语义），
+        // 换新 ID 会把同一句 user 再写进库一次。
+        const sentTurns = new Map();
+
+        function _turnPayload(turn) {
+            if (!DURABLE_RUN || !turn) return null;
+            return DURABLE_RUN.buildRequestPayload(turn, AGENT_HASH);
+        }
+
+        function _persistTurn(turn) {
+            if (!DURABLE_RUN || !turn) return;
+            DURABLE_RUN.save(turn);
+        }
+
+        function _clearTurn(turn) {
+            if (!DURABLE_RUN || !turn) return;
+            const stored = DURABLE_RUN.load(AGENT_HASH);
+            if (!stored || stored.client_request_id === turn.client_request_id) {
+                DURABLE_RUN.clear(AGENT_HASH);
             }
+        }
 
-            const input = document.getElementById('inputField');
-            const content = input.value.trim();
-            
-            console.log('[sendMessage] content:', content, 'image:', selectedImageBase64 ? 'yes' : 'no', 'file:', selectedFileName, 'isStreaming:', isStreaming);
-            
-            // 如果没有内容且没有图片也没有文件，不发送
-            if ((!content && !selectedImageBase64 && !selectedFilePath) || isStreaming) return;
-
-            // 如果有文件但没有文字，自动添加提示
-            const msgContent = (!content && selectedFilePath) ? '请查看并处理这个文件：' + selectedFileName : content;
-            
-            // 清空输入
-            input.value = '';
-            input.style.height = 'auto';
-            
-            // 显示用户消息（如果有图片，显示图片预览）
-            const userMessageEl = appendMessage('user', msgContent, false, selectedImageBase64, selectedFileName);
-            
-            // 保存数据用于发送
-            const imageData = selectedImageBase64;
-            const fileDataPath = selectedFilePath;
-            const fileDataName = selectedFileName;
-            
-            // 清除选中的图片/文件
-            clearSelectedImage();
-            
-            // 显示 AI 消息占位
-            const aiMessageEl = appendMessage('assistant', '', true);
-            
-            // 禁用发送按钮
-            setStreaming(true);
-            
+        function _parseSseBlock(block) {
+            if (!block) return null;
+            let eventType = '';
+            let dataStr = '';
+            block.split('\n').forEach(function (line) {
+                if (line.indexOf('event: ') === 0) eventType = line.slice(7).trim();
+                else if (line.indexOf('data: ') === 0) dataStr += line.slice(6);
+            });
+            if (!dataStr) return null;
             try {
-                console.log('[sendMessage] Sending request...', 'content:', msgContent, 'hasImage:', !!imageData, 'hasFile:', !!fileDataPath);
-                const response = await fetch('/api/chat/stream', {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': `Bearer ${jwt}`,
-                        'Content-Type': 'application/json',
-                        'Accept': 'text/event-stream'
-                    },
-                    body: JSON.stringify({
-                        content: msgContent || '',
-                        session_id: currentSessionId,
-                        image_url: imageData,  // 包含图片数据
-                        file_path: fileDataPath,
-                        file_name: fileDataName,
-                        // T03a：ChatRequest 的 channel/agent_hash 是必填（extra=forbid），
-                        // 缺了服务端直接 422，SSE 聊天会整体不可用。
-                        channel: 'web',
-                        agent_hash: AGENT_HASH
-                    })
-                });
-                
-                console.log('[sendMessage] Response status:', response.status);
-                
-                if (!response.ok) {
-                    throw new Error(`HTTP ${response.status}`);
-                }
-                
-                // 检查是否支持 ReadableStream
-                if (!response.body || !response.body.getReader) {
-                    // 不支持流式，直接读取全部内容
-                    setStreaming(false);
-                    throw new Error('浏览器不支持流式读取');
-                }
-                
-                // 读取流
-                const reader = response.body.getReader();
-                const decoder = new TextDecoder();
-                let buffer = '';
-                let fullContent = '';
-                
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    
-                    buffer += decoder.decode(value, { stream: true });
-                    
-                    // 解析 SSE 事件（按双换行分割）
-                    const events = buffer.split('\n\n');
-                    buffer = events.pop() || '';
+                return { type: eventType, data: JSON.parse(dataStr) };
+            } catch (e) {
+                console.error('解析 SSE 失败:', e, dataStr);
+                return null;
+            }
+        }
 
-                    for (const eventStr of events) {
-                        const lines = eventStr.split('\n');
-                        let eventType = '';
-                        let dataStr = '';
+        function _terminalRunState(state) {
+            return ['succeeded', 'failed', 'cancelled', 'partial', 'unknown'].indexOf(state) >= 0;
+        }
 
-                        for (const line of lines) {
-                            if (line.startsWith('event: ')) {
-                                eventType = line.slice(7);
-                            } else if (line.startsWith('data: ')) {
-                                dataStr = line.slice(6);
+        // 重连时服务端会带「已持久化消息快照」：终态轮次直接用它恢复完整回答，
+        // 不要逐 token 重放（后端只投递订阅起点之后的新事件）。
+        function _snapshotAssistantText(snapshot) {
+            try {
+                const messages = snapshot && snapshot.messages;
+                if (!Array.isArray(messages) || messages.length === 0) return '';
+                const last = messages[messages.length - 1];
+                if (last && last.role === 'assistant') return String(last.content || '');
+            } catch (e) { /* 快照形状异常：忽略，不因此中断恢复 */ }
+            return '';
+        }
+
+        function _insertBeforeMessage(anchor, text, className) {
+            const el = document.createElement('div');
+            el.className = className;
+            el.textContent = text;
+            document.getElementById('messagesContainer').insertBefore(el, anchor);
+            scrollToBottom();
+        }
+
+        // U-16：SSE 路径的搜索弹窗也要做焦点圈定。
+        // 旧的 Tab 陷阱只写在 USE_WEBSOCKET 的死分支（showSearchModal 所在），
+        // 当前走 SSE，弹窗打开后 Tab 会从关闭按钮逃到 BODY → 菜单/文件/控制台链接。
+        // 这里复用文件页（agent_files.html）已验证的同一实现，保持行为一致。
+        // A11Y-DIALOG-TRAP-BEGIN
+        function _a11yFocusables(root) {
+            if (!root || !root.querySelectorAll) return [];
+            var nodes = root.querySelectorAll(
+                'a[href], button:not([disabled]), input:not([disabled]), ' +
+                'select:not([disabled]), textarea:not([disabled]), ' +
+                '[tabindex]:not([tabindex="-1"])'
+            );
+            return Array.prototype.slice.call(nodes).filter(function (el) {
+                if (el.getClientRects && el.getClientRects().length > 0) return true;
+                return el.offsetParent !== null;
+            });
+        }
+
+        function _a11yTrapTab(event, dialog, active) {
+            var focusables = _a11yFocusables(dialog);
+            if (!focusables.length) { event.preventDefault(); return; }
+            var first = focusables[0];
+            var last = focusables[focusables.length - 1];
+            var inside = !!(dialog.contains && active && dialog.contains(active));
+            if (event.shiftKey) {
+                if (!inside || active === first) { event.preventDefault(); last.focus(); }
+            } else if (!inside || active === last) {
+                event.preventDefault(); first.focus();
+            }
+        }
+        // A11Y-DIALOG-TRAP-END
+
+        // ── 流水线 / 搜索进度（SSE 持久 run 路径）──────────────────────────
+        // 复用 WS 时代的样式类与文案：pipeline-step / search-count-badge /
+        // search-modal-*。SSE 也发 pipeline / search_progress 事件，不能因为
+        // 换传输就把已建立的搜索进度呈现丢掉。
+        let _searchStreams = {};      // { query: 已累积的搜索结果文本 }
+        let _searchModal = null;      // 当前打开的结果弹窗 overlay
+        let _searchModalBody = null;
+        let _searchModalQuery = '';
+        let _searchModalReturnFocus = null;  // 打开弹窗前焦点，关闭后恢复
+
+        function _closeSearchModal(restoreFocus) {
+            const hadModal = !!_searchModal;
+            if (_searchModal) {
+                _searchModal.remove();
+                _searchModal = null;
+            }
+            _searchModalBody = null;
+            _searchModalQuery = '';
+            const prev = _searchModalReturnFocus;
+            _searchModalReturnFocus = null;
+            // 重开弹窗时传 false：不让上一次的焦点恢复抢走新弹窗的首焦点
+            if (hadModal && restoreFocus !== false && prev
+                    && typeof prev.focus === 'function'
+                    && (typeof document.contains !== 'function' || document.contains(prev))) {
+                try { prev.focus(); } catch (e) { /* 来源元素已被移除 */ }
+            }
+        }
+
+        function _openSearchModal(query) {
+            // 先记下来源焦点（画布上的搜索结果步骤），关闭弹窗后还回去
+            const opener = (typeof document !== 'undefined' && document && document.activeElement)
+                ? document.activeElement : null;
+            _closeSearchModal(false);
+            const overlay = document.createElement('div');
+            overlay.className = 'search-modal-overlay';
+            const body = document.createElement('div');
+            body.className = 'search-modal-body';
+            body.innerHTML = renderMarkdown(_searchStreams[query] || '');
+            overlay.innerHTML = `
+                <div class="search-modal" role="dialog" aria-modal="true" aria-label="搜索结果">
+                    <div class="search-modal-header">
+                        <span>🔍 搜索结果：${escapeHtml(query || '')}</span>
+                        <button class="close-btn" aria-label="关闭">✕</button>
+                    </div>
+                </div>
+            `;
+            overlay.querySelector('.search-modal').appendChild(body);
+            overlay.querySelector('.close-btn').onclick = function() { _closeSearchModal(); };
+            overlay.onclick = function(e) { if (e.target === overlay) _closeSearchModal(); };
+            document.body.appendChild(overlay);
+            _searchModal = overlay;
+            _searchModalBody = body;
+            _searchModalQuery = query;
+            _searchModalReturnFocus = (opener && opener !== document.body) ? opener : null;
+            const closeBtn = overlay.querySelector('.close-btn');
+            if (closeBtn) closeBtn.focus();
+        }
+
+        function _findPipelineStep(query) {
+            if (!query) return null;
+            const steps = document.querySelectorAll('.pipeline-step:not(.done)');
+            for (let i = 0; i < steps.length; i++) {
+                const stored = steps[i].dataset.query || '';
+                if (stored && (stored === query
+                        || query.indexOf(stored) === 0 || stored.indexOf(query) === 0)) {
+                    return steps[i];
+                }
+            }
+            return null;
+        }
+
+        // U-4：SSE 路径的 pipeline 步骤必须「有增有减」。
+        // 首个 token 到来时让出最后一个「准备生成回答」步骤（与 WS 分支同语义）；
+        // 搜索步骤（🔍，带结果弹窗）是有效产物，不在这里删。
+        function _dropLastPendingPipelineStep() {
+            const steps = document.querySelectorAll('.pipeline-step:not(.done)');
+            for (let i = steps.length - 1; i >= 0; i--) {
+                if (String(steps[i].textContent || '').indexOf('🔍') === 0) continue;
+                steps[i].remove();
+                return;
+            }
+        }
+
+        // 终态（done / error / 断流 / 用户停止）：清掉所有**未完成**的流水线步骤。
+        // 「✓ 已保存」出现时不再残留「🤔 正在准备...」；已 done 的搜索步骤保留。
+        function _clearPendingPipelineSteps() {
+            const steps = document.querySelectorAll('.pipeline-step:not(.done)');
+            for (let i = steps.length - 1; i >= 0; i--) steps[i].remove();
+        }
+
+        function _attachSearchStep(step, query) {
+            if (!step || !query) return;
+            step.classList.add('clickable');
+            if (!step._searchQuery) {
+                step._searchQuery = query;
+                step.addEventListener('click', function() { _openSearchModal(query); });
+            }
+        }
+
+        function _setSearchBadge(step, query) {
+            if (!step || !query) return;
+            let badge = step.querySelector('.search-count-badge');
+            if (!badge) {
+                badge = document.createElement('span');
+                badge.className = 'search-count-badge';
+                step.appendChild(badge);
+            }
+            badge.textContent = '📝 ' + String((_searchStreams[query] || '').length) + '字';
+        }
+
+        // U-16：Esc 关闭 + Tab/Shift+Tab 圈定在弹窗内（capture 阶段拦截，
+        // 即使焦点已经落到背景元素上也能拉回弹窗）。只挂一次；没有弹窗时是空操作。
+        document.addEventListener('keydown', function(e) {
+            if (!_searchModal) return;
+            if (e.key === 'Escape') { e.preventDefault(); _closeSearchModal(); return; }
+            if (e.key !== 'Tab') return;
+            _a11yTrapTab(e, _searchModal, document.activeElement);
+        }, true);
+
+        // 发送/恢复一轮：内部按同一 client_request_id 重试；只有拿到终止 DONE
+        // 才算完成。断流会保留 pending turn，刷新后由 recoverPendingTurn 重放。
+        async function streamChatTurn(turn, aiMessageEl) {
+            const payload = _turnPayload(turn);
+            if (!payload) throw new Error('持久 run 客户端未加载（chat-durable-run.js）');
+
+            let fullContent = String(turn.partial || '');
+            if (fullContent) updateMessage(aiMessageEl, fullContent);
+            let runId = turn.run_id || null;
+            let doneData = null;
+            let streamIncomplete = false;
+            let stoppedByUser = false;
+            let lastError = null;
+            let firstToken = true;
+            const maxAttempts = 3;
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                if (attempt > 1) {
+                    await new Promise(function (r) { setTimeout(r, 1200 * (attempt - 1)); });
+                }
+                turn.attempts = attempt;
+                turn.run_id = runId;
+                turn.session_id = currentSessionId || turn.session_id;
+                _persistTurn(turn);
+                const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                currentAbort = controller;
+                try {
+                    const response = await fetch('/api/chat/stream', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'text/event-stream'
+                        },
+                        // payload 由同一个 turn 构造：重试时 client_request_id 不变
+                        body: JSON.stringify(payload),
+                        signal: controller ? controller.signal : undefined
+                    });
+                    if (!response.ok) {
+                        const httpErr = new Error('HTTP ' + response.status);
+                        httpErr.status = response.status;
+                        throw httpErr;
+                    }
+                    if (!response.body || !response.body.getReader) {
+                        throw new Error('浏览器不支持流式读取');
+                    }
+                    const reader = response.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buffer = '';
+                    while (!doneData) {
+                        const chunk = await reader.read();
+                        if (chunk.done) break;
+                        buffer += decoder.decode(chunk.value, { stream: true });
+                        // 解析 SSE 事件（按双换行分割）
+                        const blocks = buffer.split('\n\n');
+                        buffer = blocks.pop() || '';
+                        for (let i = 0; i < blocks.length && !doneData; i++) {
+                            const evt = _parseSseBlock(blocks[i]);
+                            if (!evt) continue;
+                            const data = evt.data || {};
+                            const eventType = evt.type;
+                            // 每个事件处理前让出给浏览器渲染
+                            await new Promise(function (r) { setTimeout(r, 0); });
+
+                            if (eventType === 'accepted' || eventType === 'run_state') {
+                                if (data.run_id) runId = data.run_id;
+                                if (data.session_id) currentSessionId = data.session_id;
+                                turn.run_id = runId;
+                                turn.session_id = currentSessionId || turn.session_id;
+                                _persistTurn(turn);
+                                if (eventType === 'run_state' && _terminalRunState(data.state)) {
+                                    const snapText = _snapshotAssistantText(data.snapshot);
+                                    if (snapText && snapText.length > fullContent.length) {
+                                        fullContent = snapText;
+                                        updateMessage(aiMessageEl, fullContent);
+                                    }
+                                }
+                                continue;
                             }
-                        }
-                        
-                        if (!dataStr) continue;
-                        
-                        // 每个事件处理前让出给浏览器渲染
-                        await new Promise(r => setTimeout(r, 0));
-                        
-                        try {
-                            const data = JSON.parse(dataStr);
-                            
+
                             if (eventType === 'token' && data.content) {
+                                // U-4：首个 token 让出「准备生成回答」这一步（WS 同语义）
+                                if (firstToken) {
+                                    firstToken = false;
+                                    _dropLastPendingPipelineStep();
+                                }
                                 fullContent += data.content;
                                 updateMessage(aiMessageEl, fullContent);
-                                // 让出控制权给浏览器，及时渲染每个 token
-                                await new Promise(r => setTimeout(r, 0));
+                                // 每 ~500ms 落一次本地草稿：刷新后先显示已流出部分再续订
+                                if (!turn._lastPersist || Date.now() - turn._lastPersist > 500) {
+                                    turn._lastPersist = Date.now();
+                                    DURABLE_RUN.updatePartial(turn, fullContent);
+                                    _persistTurn(turn);
+                                }
+                                await new Promise(function (r) { setTimeout(r, 0); });
                             }
-                            
+
                             if (eventType === 'thinking') {
-                                // Agent 思考中，显示思考提示
                                 const thinkEl = document.createElement('div');
                                 thinkEl.className = 'thinking-indicator';
                                 thinkEl.textContent = '🤔 ' + (data.content || '思考中...');
                                 document.getElementById('messagesContainer').appendChild(thinkEl);
                             }
-                            
+
                             if (eventType === 'tool') {
-                                // 工具调用
-                                const toolEl = document.createElement('div');
-                                toolEl.className = 'tool-call';
-                                toolEl.textContent = '🔧 ' + (data.tool_name || data.content || '执行工具');
-                                document.getElementById('messagesContainer').appendChild(toolEl);
-                                scrollToBottom();
+                                _insertBeforeMessage(aiMessageEl, '🔧 ' + (data.tool_name || data.content || '执行工具'), 'tool-call');
                             }
-                            
+
                             if (eventType === 'tool_result') {
-                                // 工具执行结果
-                                const resultEl = document.createElement('div');
-                                resultEl.className = 'tool-result';
                                 const resultText = data.content || '';
                                 const preview = resultText.length > 100 ? resultText.slice(0, 100) + '...' : resultText;
-                                resultEl.textContent = '✅ ' + preview;
-                                document.getElementById('messagesContainer').appendChild(resultEl);
-                                scrollToBottom();
+                                _insertBeforeMessage(aiMessageEl, '✅ ' + preview, 'tool-result');
                             }
-                            
+
                             if (eventType === 'pipeline') {
-                                // 流水线状态
                                 const text = data.content || '';
-                                if (text.startsWith('🤔')) {
-                                    const stepEl = document.createElement('div');
-                                    stepEl.className = 'pipeline-step';
-                                    stepEl.textContent = text;
-                                    document.getElementById('messagesContainer').appendChild(stepEl);
-                                } else if (text.startsWith('✅')) {
-                                    const existing = document.getElementById('messagesContainer').querySelectorAll('.pipeline-step');
-                                    const stepEl = document.createElement('div');
-                                    stepEl.className = 'pipeline-step done';
-                                    stepEl.textContent = text;
-                                    document.getElementById('messagesContainer').appendChild(stepEl);
+                                const done = data.done === true || text.indexOf('✅') === 0;
+                                let query = data.query || '';
+                                let step = (done && query) ? _findPipelineStep(query) : null;
+                                // 搜索步骤的 query 只在正文里（"🔍 正在…: query..."）
+                                if (!query && text.indexOf('🔍') === 0) {
+                                    const m = text.match(/: (.+?)\.\.\.$/);
+                                    if (m) query = m[1];
+                                }
+                                if (!step) step = _findPipelineStep(query);
+                                if (!step) {
+                                    step = document.createElement('div');
+                                    step.className = 'pipeline-step';
+                                    document.getElementById('messagesContainer').insertBefore(step, aiMessageEl);
+                                }
+                                step.dataset.query = query ? String(query).slice(0, 40) : '';
+                                step.textContent = text;
+                                if (done) step.classList.add('done');
+                                if (query) {
+                                    if (done && data.result_preview) {
+                                        _searchStreams[query] = String(data.result_preview || '')
+                                            || _searchStreams[query] || '';
+                                    }
+                                    _attachSearchStep(step, query);
                                 }
                                 scrollToBottom();
                             }
 
+                            if (eventType === 'search_progress') {
+                                const query = data.query || '';
+                                const chunk = data.content || '';
+                                if (query) {
+                                    _searchStreams[query] = (_searchStreams[query] || '') + chunk;
+                                    if (_searchModalBody && _searchModalQuery === query) {
+                                        _searchModalBody.innerHTML = renderMarkdown(_searchStreams[query]);
+                                        _searchModalBody.scrollTop = _searchModalBody.scrollHeight;
+                                    }
+                                    _setSearchBadge(_findPipelineStep(query), query);
+                                }
+                            }
+
                             if (eventType === 'reasoning') {
-                                // 深度思考推理过程
                                 let rsnArea = document.getElementById('reasoningArea');
                                 if (!rsnArea) {
                                     rsnArea = document.createElement('details');
@@ -1863,45 +2355,525 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                                     rsnContent.id = 'reasoningContent';
                                     rsnContent.className = 'reasoning-content';
                                     rsnArea.appendChild(rsnContent);
-                                    document.getElementById('messagesContainer').appendChild(rsnArea);
+                                    document.getElementById('messagesContainer').insertBefore(rsnArea, aiMessageEl);
                                 }
                                 const rsnContent = document.getElementById('reasoningContent');
                                 if (rsnContent) rsnContent.textContent += (data.content || '');
                             }
 
-                            if (eventType === 'done') {
-                                currentSessionId = data.session_id;
-                                // 关闭推理区域
-                                const rsnArea = document.getElementById('reasoningArea');
-                                if (rsnArea && rsnArea.open) {
-                                    const summary = rsnArea.querySelector('summary');
-                                    if (summary) summary.textContent = '🧠 深度思考（已完成）';
-                                }
+                            if (eventType === 'error') {
+                                // ERROR 不是终点：保留已流出的部分，等终止 DONE 收尾
+                                streamIncomplete = true;
+                                showError(data.message || '发送失败');
                             }
 
-                            if (eventType === 'error') {
-                                showError(data.message || '发送失败');
-                                aiMessageEl.remove();
+                            if (eventType === 'done') {
+                                doneData = data;
+                                if (data.run_id) runId = data.run_id;
+                                if (data.session_id) currentSessionId = data.session_id;
+                                if (typeof data.outcome === 'string' && data.outcome !== 'succeeded') {
+                                    streamIncomplete = true;
+                                }
+                                if (data.history_persisted === false) streamIncomplete = true;
                             }
-                        } catch (e) {
-                            console.error('解析 SSE 失败:', e, dataStr);
                         }
                     }
+                    if (doneData) break;
+                    // 流结束却没有终止 DONE ⇒ 本次连接没跑完，按同一 ID 重试
+                    throw new Error('连接中断（未收到终止事件）');
+                } catch (e) {
+                    if (e && e.name === 'AbortError') {
+                        stoppedByUser = true;
+                        _clearTurn(turn);
+                        break;
+                    }
+                    lastError = e;
+                    const status = e && e.status;
+                    const retryable = !status || status === 408 || status === 429 || status >= 500;
+                    if (!retryable || attempt >= maxAttempts) break;
+                    console.warn('[sendMessage] 第 ' + attempt + ' 次请求失败，用同一 client_request_id 重试:', e && e.message);
+                } finally {
+                    currentAbort = null;
                 }
-                
-                // 移除光标
-                removeCursor(aiMessageEl);
-                finalizeMessage(aiMessageEl, true);
+            }
 
-                // 刷新会话列表
-                loadSessions();
-                
+            turn.run_id = runId || turn.run_id;
+            turn.session_id = currentSessionId || turn.session_id;
+            DURABLE_RUN.updatePartial(turn, fullContent);
+            if (doneData) {
+                // 已到终态：不再需要恢复
+                _clearTurn(turn);
+                // N-5：记下本轮意图 ID，供「重新生成」复用（不新写 user 行）
+                _rememberSentTurn(turn);
+            } else if (!stoppedByUser) {
+                // 未到终态：保留 pending，刷新/重连时用同一 ID 重放
+                _persistTurn(turn);
+            }
+
+            // U-4：终态（done / error / 断流 / 用户停止）清理未完成的流水线步骤
+            _clearPendingPipelineSteps();
+
+            const terminal = !!doneData;
+            const statusData = terminal ? doneData : { run_id: runId, outcome: null, history_persisted: null };
+            if (terminal) {
+                aiMessageEl.dataset.runId = runId || '';
+            }
+            // R3b / T05：只用终止 DONE 的真实 outcome / history_persisted 收尾；
+            // 没有终止 DONE 一律显示「未完成」，绝不伪装成已保存。
+            renderDeliveryStatus(aiMessageEl, statusData, streamIncomplete || !terminal);
+            removeCursor(aiMessageEl);
+            finalizeMessage(aiMessageEl, true);
+
+            // 「停止」的提示由 stopStreaming() 就地给出，这里只负责复位消息状态。
+            if (!terminal && lastError) {
+                console.warn('[sendMessage] 本轮未完成：', lastError.message || lastError);
+            }
+            return {
+                doneData: doneData,
+                runId: runId,
+                fullContent: fullContent,
+                incomplete: streamIncomplete || !terminal,
+                stoppedByUser: stoppedByUser
+            };
+        }
+
+        // 刷新/重连恢复：同一 client_request_id 重放到同一 run（不新增路由）。
+        async function recoverPendingTurn() {
+            if (!DURABLE_RUN) return false;
+            const pending = DURABLE_RUN.load(AGENT_HASH);
+            if (!pending) return false;
+            if (!DURABLE_RUN.isRecoverable(pending)) {
+                DURABLE_RUN.clear(AGENT_HASH);
+                console.warn('[recover] 上一轮已过期或不可安全重放，已清理');
+                return false;
+            }
+            recoveringTurn = true;
+            currentTurn = pending;
+            if (pending.session_id) currentSessionId = pending.session_id;
+            const container = document.getElementById('messagesContainer');
+            container.innerHTML = '';
+            appendMessage('user', pending.content || '', false, pending.image_url || null, pending.file_name || null);
+            const aiMessageEl = appendMessage('assistant', pending.partial || '', true);
+            setStreaming(true);
+            try {
+                const result = await streamChatTurn(pending, aiMessageEl);
+                if (result.doneData && result.doneData.outcome === 'succeeded'
+                        && result.doneData.history_persisted === true && currentSessionId) {
+                    // 用服务端权威历史替换本地恢复视图，避免与已保存消息重复
+                    await loadSession(currentSessionId);
+                }
+            } catch (error) {
+                console.error('恢复未完成轮次失败:', error);
+                showError('恢复上一轮失败');
+            } finally {
+                setStreaming(false);
+                currentTurn = null;
+                recoveringTurn = false;
+                if (currentSessionId) loadSessions();
+            }
+            return true;
+        }
+
+        // ======== N-1：断网消息队列（多槽 + 持久化 + 超时兜底） ========
+        // 旧实现只有内存单槽 `_pendingSend`：发 A → 断网 → 发 B，A 被覆盖成永久幽灵；
+        // 刷新后队列消失，也没有任何文字提示。现在队列按序补发，并落 sessionStorage，
+        // 刷新不丢；30s 发不出去就标记失败、内容保留可重试（不静默丢弃）。
+        const OFFLINE_OUTBOX_KEY = 'feclaw_offline_outbox_v1:' + AGENT_HASH;
+        const OUTBOX_SEND_TIMEOUT_MS = 30000;
+        let offlineOutbox = [];        // [{turn, queuedAt, firstAttemptAt, failed, aiEl}]
+        let flushingOutbox = false;
+        // 首屏补发只武装一次：避免每次 loadSessions 都去重试同一批失败队列
+        let outboxFlushArmed = false;
+
+        // 只有浏览器明确报告离线才算离线（navigator.onLine 缺失/undefined 时按在线处理，
+        // 不改变既有发送路径与契约测试的行为）。
+        function isOnline() {
+            return !(typeof navigator !== 'undefined' && navigator && navigator.onLine === false);
+        }
+
+        function outboxPersist() {
+            try {
+                if (typeof sessionStorage === 'undefined' || !sessionStorage) return;
+                if (!offlineOutbox.length) {
+                    sessionStorage.removeItem(OFFLINE_OUTBOX_KEY);
+                    return;
+                }
+                const payload = offlineOutbox.map(function (it) {
+                    const copy = {};
+                    for (const k in it.turn) {
+                        if (Object.prototype.hasOwnProperty.call(it.turn, k)) copy[k] = it.turn[k];
+                    }
+                    copy.failed = !!it.failed;
+                    copy.queued_at = it.queuedAt;
+                    // 首次尝试时间一并持久化：刷新后不把「已经试过很久」的时钟清零
+                    copy.first_attempt_at = it.firstAttemptAt || null;
+                    return copy;
+                });
+                sessionStorage.setItem(OFFLINE_OUTBOX_KEY, JSON.stringify(payload));
+            } catch (e) {
+                // 隐私模式 / 配额不足：退化成内存队列，至少本次不丢
+            }
+        }
+
+        function hideOutboxNotice() {
+            const el = document.getElementById('offlineNotice');
+            if (!el) return;
+            try { el.remove(); } catch (e) { /* 桩环境 */ }
+            el.textContent = '';
+        }
+
+        function showOutboxNotice(text) {
+            let el = document.getElementById('offlineNotice');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'offlineNotice';
+                el.className = 'error-message';
+                document.getElementById('messagesContainer').appendChild(el);
+            }
+            el.className = 'error-message';
+            el.textContent = text;
+            const failed = offlineOutbox.filter(function (it) { return it.failed; }).length;
+            el.dataset.pending = String(offlineOutbox.filter(function (it) { return !it.failed; }).length);
+            el.dataset.failed = String(failed);
+            if (failed) {
+                el.title = '点击重试未发出的消息';
+                el.onclick = retryQueuedMessages;
+            } else {
+                el.title = '';
+                el.onclick = null;
+            }
+            scrollToBottom();
+            return el;
+        }
+
+        function renderOutboxNotice() {
+            if (!offlineOutbox.length) {
+                hideOutboxNotice();
+                return;
+            }
+            const pending = offlineOutbox.filter(function (it) { return !it.failed; }).length;
+            const failed = offlineOutbox.length - pending;
+            const total = offlineOutbox.length;
+            let text;
+            if (!isOnline()) {
+                text = '网络已断开，消息待发送（' + total + ' 条排队，恢复后自动补发）';
+            } else if (pending) {
+                text = '正在补发排队消息（' + pending + ' 条待发送）';
+            } else {
+                text = '排队消息发送失败（' + failed + ' 条），内容已保留';
+            }
+            if (failed && isOnline()) {
+                text += '；' + failed + ' 条超时未发出，点击重试';
+            }
+            showOutboxNotice(text);
+        }
+
+        function addOfflineTurn(turn, aiEl) {
+            turn.queued_at = Date.now();
+            offlineOutbox.push({
+                turn: turn,
+                queuedAt: turn.queued_at,
+                firstAttemptAt: null,
+                failed: false,
+                aiEl: aiEl || null
+            });
+            outboxPersist();
+        }
+
+        // 入队（同一内容不重复入队：输入框被保留时连点发送不会变成两条）
+        function queueOfflineTurn(turn, aiEl) {
+            const dup = offlineOutbox.some(function (it) {
+                return !it.failed
+                    && it.turn.content === turn.content
+                    && (it.turn.image_url || null) === (turn.image_url || null)
+                    && (it.turn.file_path || null) === (turn.file_path || null);
+            });
+            if (dup) {
+                renderOutboxNotice();
+                return false;
+            }
+            addOfflineTurn(turn, aiEl);
+            renderOutboxNotice();
+            return true;
+        }
+
+        // 超时/多次失败：标记失败但保留内容（回填输入框，可重试；刷新后仍在队列里）
+        function markOutboxFailed(item) {
+            item.failed = true;
+            if (item.aiEl) {
+                renderDeliveryStatus(item.aiEl, { run_id: null, outcome: null, history_persisted: null }, true);
+                removeCursor(item.aiEl);
+                finalizeMessage(item.aiEl, true);
+                item.aiEl = null;
+            }
+            const input = document.getElementById('inputField');
+            const text = String((item.turn && item.turn.content) || '');
+            if (input && text && !input.value) input.value = text;
+            outboxPersist();
+        }
+
+        function retryQueuedMessages() {
+            offlineOutbox.forEach(function (it) {
+                it.failed = false;
+                it.firstAttemptAt = null;
+            });
+            outboxPersist();
+            flushOfflineOutbox();
+        }
+
+        // 恢复联网后按序补发：每条只发一次（拿到终止 DONE 才出队）
+        async function flushOfflineOutbox() {
+            if (flushingOutbox) return;
+            if (!offlineOutbox.length) { hideOutboxNotice(); return; }
+            if (!isOnline()) { renderOutboxNotice(); return; }
+            if (isStreaming) { renderOutboxNotice(); return; }  // 不打断正在进行的轮次
+            flushingOutbox = true;
+            setStreaming(true);
+            renderOutboxNotice();
+            try {
+                while (isOnline()) {
+                    const item = offlineOutbox.filter(function (it) { return !it.failed; })[0];
+                    if (!item) break;
+                    // 首次尝试后 30s 仍发不出去 ⇒ 标记失败，内容保留可重试
+                    if (item.firstAttemptAt
+                            && (Date.now() - item.firstAttemptAt) > OUTBOX_SEND_TIMEOUT_MS) {
+                        markOutboxFailed(item);
+                        renderOutboxNotice();
+                        continue;
+                    }
+                    if (!item.turn.session_id && currentSessionId) {
+                        item.turn.session_id = currentSessionId;
+                    }
+                    if (!item.firstAttemptAt) item.firstAttemptAt = Date.now();
+                    if (!item.aiEl) {
+                        appendMessage('user', item.turn.content || '', false,
+                            item.turn.image_url || null, item.turn.file_name || null);
+                        item.aiEl = appendMessage('assistant', '', true);
+                    }
+                    let result = null;
+                    try {
+                        result = await streamChatTurn(item.turn, item.aiEl);
+                    } catch (e) {
+                        console.error('[offline] 补发失败:', e);
+                    }
+                    if (result && result.doneData) {
+                        const idx = offlineOutbox.indexOf(item);
+                        if (idx >= 0) offlineOutbox.splice(idx, 1);
+                        outboxPersist();
+                        // N-1：补发成功 ⇒ 清掉输入框里仍留着的同一条草稿。
+                        // 否则用户再点一次发送，同一句会被当成新消息重复入库
+                        // （实测 user 行 1→2）。输入框已有其它内容时不动。
+                        const inputEl = document.getElementById('inputField');
+                        const sentText = String((item.turn && item.turn.content) || '').trim();
+                        if (inputEl && sentText
+                                && String(inputEl.value || '').trim() === sentText) {
+                            inputEl.value = '';
+                            inputEl.style.height = 'auto';
+                            updateSendButtonState();
+                        }
+                        // 后续排队消息接续到同一会话
+                        if (currentSessionId) {
+                            offlineOutbox.forEach(function (it) {
+                                if (!it.failed && !it.turn.session_id) it.turn.session_id = currentSessionId;
+                            });
+                        }
+                        renderOutboxNotice();
+                    } else {
+                        // 没拿到终止事件：交给下一次 online / 重试，不无限循环
+                        item.aiEl = null;
+                        break;
+                    }
+                }
+            } finally {
+                flushingOutbox = false;
+                setStreaming(false);
+                outboxPersist();
+                renderOutboxNotice();
+            }
+        }
+
+        // 刷新后从 sessionStorage 恢复队列（autoFlush=true 时联网即自动补发）
+        function restoreOfflineOutbox(autoFlush) {
+            offlineOutbox = [];
+            try {
+                const raw = (typeof sessionStorage !== 'undefined' && sessionStorage)
+                    ? sessionStorage.getItem(OFFLINE_OUTBOX_KEY) : null;
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (Array.isArray(parsed)) {
+                        parsed.forEach(function (t) {
+                            if (!t || typeof t.client_request_id !== 'string') return;
+                            if (DURABLE_RUN && DURABLE_RUN.ID_RE
+                                    && !DURABLE_RUN.ID_RE.test(t.client_request_id)) return;
+                            offlineOutbox.push({
+                                turn: t,
+                                queuedAt: Number(t.queued_at) || Date.now(),
+                                firstAttemptAt: Number(t.first_attempt_at) || null,
+                                failed: !!t.failed,
+                                aiEl: null
+                            });
+                        });
+                    }
+                }
+            } catch (e) {
+                offlineOutbox = [];
+            }
+            if (!offlineOutbox.length) return false;
+            renderOutboxNotice();
+            if (autoFlush !== false && isOnline()) flushOfflineOutbox();
+            return true;
+        }
+
+        // 事件绑定兜底：桩环境 / 无 window 时不让整段脚本挂掉
+        function onWindowEvent(type, handler) {
+            try {
+                if (typeof window !== 'undefined' && window
+                        && typeof window.addEventListener === 'function') {
+                    window.addEventListener(type, handler);
+                }
+            } catch (e) {
+                // 忽略：聊天主流程不依赖这些监听
+            }
+        }
+
+        // 断网/恢复都由浏览器事件驱动：恢复后立即补发，断网时立即提示
+        onWindowEvent('online', function () {
+            renderOutboxNotice();
+            // 首屏渲染还没结束：交给 loadSessions 结束时补发，避免气泡被重绘覆盖
+            if (outboxFlushArmed) return;
+            flushOfflineOutbox();
+        });
+        onWindowEvent('offline', function () {
+            if (offlineOutbox.length) renderOutboxNotice();
+        });
+
+        // 断网入队的一轮：素材（文字/图片/文件）取自当前输入区，ID 只生成一次
+        function beginOfflineTurn(content) {
+            return DURABLE_RUN.begin({
+                agentHash: AGENT_HASH,
+                sessionId: currentSessionId,
+                content: content || '',
+                imageUrl: selectedImageBase64,
+                filePath: selectedFilePath,
+                fileName: selectedFileName,
+                transport: 'sse'
+            });
+        }
+
+        // 发送消息
+        async function sendMessage() {
+            if (USE_WEBSOCKET) {
+                return sendMessageWS();
+            }
+
+            const input = document.getElementById('inputField');
+            const content = input.value.trim();
+
+            console.log('[sendMessage] content:', content, 'image:', selectedImageBase64 ? 'yes' : 'no', 'file:', selectedFileName, 'isStreaming:', isStreaming);
+
+            // U-7：空输入不能「点了没反应」。按钮已置灰；键盘回车 / 程序化调用
+            // 走到这里时给一条明确提示，绝不静默返回。
+            if ((!content && !selectedImageBase64 && !selectedFilePath) || isStreaming) {
+                if (!isStreaming) showComposerHint('请输入内容');
+                return;
+            }
+
+            // 如果有文件但没有文字，自动添加提示
+            const msgContent = (!content && selectedFilePath) ? '请查看并处理这个文件：' + selectedFileName : content;
+
+            // N-1：断网时绝不再「静默排队」——
+            // 旧实现把待发消息塞进内存单槽 `_pendingSend`（后来者覆盖前者，刷新即丢），
+            // 界面上一个字都不提示。现在：明确提示 + 持久化队列 + 保留输入。
+            if (!isOnline()) {
+                if (!DURABLE_RUN) {
+                    showError('页面组件未加载完整，请刷新后重试');
+                    return;
+                }
+                const offlineTurn = beginOfflineTurn(msgContent);
+                queueOfflineTurn(offlineTurn);
+                // 不清空输入框 / 不清空已选图片：用户能看见「这条还没发出去」，
+                // 也能在恢复后确认内容（队列本身已持久化，刷新不丢）。
+                return;
+            }
+
+            // N-1：同一条内容还在补发队列里时，先触发补发而不是再发一遍；
+            // 否则即时发送 + 队列补发会让同一条消息入库两次。
+            const duplicateQueued = offlineOutbox.some(function (it) {
+                return !it.failed
+                    && String((it.turn && it.turn.content) || '').trim() === msgContent.trim()
+                    && (it.turn.image_url || null) === (selectedImageBase64 || null)
+                    && (it.turn.file_path || null) === (selectedFilePath || null);
+            });
+            if (duplicateQueued) {
+                showComposerHint('该消息正在补发，请稍候');
+                flushOfflineOutbox();
+                return;
+            }
+
+            // 清空输入
+            input.value = '';
+            input.style.height = 'auto';
+            updateSendButtonState();
+
+            // 显示用户消息（如果有图片，显示图片预览）
+            const userMessageEl = appendMessage('user', msgContent, false, selectedImageBase64, selectedFileName);
+
+            // 保存数据用于发送
+            const imageData = selectedImageBase64;
+            const fileDataPath = selectedFilePath;
+            const fileDataName = selectedFileName;
+
+            // 清除选中的图片/文件
+            clearSelectedImage();
+
+            // 显示 AI 消息占位
+            const aiMessageEl = appendMessage('assistant', '', true);
+
+            // 禁用发送按钮
+            setStreaming(true);
+
+            if (!DURABLE_RUN) {
+                showError('页面组件未加载完整，请刷新后重试');
+                removeCursor(aiMessageEl);
+                finalizeMessage(aiMessageEl, false);
+                setStreaming(false);
+                return;
+            }
+
+            // 每轮只在这里生成一次 client_request_id；重试/重连复用同一个 turn。
+            const turn = DURABLE_RUN.begin({
+                agentHash: AGENT_HASH,
+                sessionId: currentSessionId,
+                content: msgContent || '',
+                imageUrl: imageData,
+                filePath: fileDataPath,
+                fileName: fileDataName,
+                transport: 'sse'
+            });
+            currentTurn = turn;
+            _persistTurn(turn);
+            // N-5：把本轮 ID 挂到 user 气泡上（「重新生成」按原 ID 幂等重放）
+            _rememberSentTurn(turn, userMessageEl);
+
+            try {
+                const result = await streamChatTurn(turn, aiMessageEl);
+                // 发送过程中断网：转入持久化队列，恢复联网后按序补发（同一条只发一次）
+                if (result && !result.doneData && !isOnline()) {
+                    queueOfflineTurn(turn, aiMessageEl);
+                }
             } catch (error) {
                 console.error('发送消息失败:', error);
                 showError('发送失败，请重试');
-                aiMessageEl.remove();
+                if (!aiMessageEl.classList.contains('has-actions')) {
+                    removeCursor(aiMessageEl);
+                    finalizeMessage(aiMessageEl, true);
+                }
             } finally {
                 setStreaming(false);
+                if (currentTurn === turn) currentTurn = null;
+                loadSessions();
+                // N-1：本轮结束后如果还有断网排队消息且已恢复联网，继续按序补发
+                if (offlineOutbox.length && isOnline()) flushOfflineOutbox();
             }
         }
 
@@ -1997,14 +2969,164 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             } catch (e) { fail(); }
         }
 
-        // FIX-D：重新生成 —— 重发上一条用户消息
-        function regenerateLast() {
-            const users = document.querySelectorAll('#messagesContainer .message.user');
-            if (!users.length) return;
-            const text = (users[users.length - 1].innerText || '').trim();
-            if (!text) return;
-            document.getElementById('inputField').value = text;
-            sendMessage();
+        // ── N-5：重新生成 ──────────────────────────────────────────────────
+        // 旧实现把上一条 user 文本塞回输入框再 sendMessage()：每次生成新的
+        // client_request_id，后端只按 ID 幂等 ⇒ 同一句 user 被再写一条（E2E 实测
+        // DB 两行、界面两个相同 user 气泡）。后端没有 regenerate 语义且本轮禁改
+        // routers/services，因此这里**复用原轮 ID + 原 payload**：服务端命中
+        // accept_chat_request 的幂等分支，返回已有 run，不新增 user 消息。
+        // 找不到原始 ID 时明确拒绝，绝不用新 ID 把同一句 user 再写一遍。
+        function _userMessageEls(container) {
+            const root = container || document.getElementById('messagesContainer');
+            // 直接遍历子节点：消息气泡都是 messagesContainer 的直接子元素
+            // （不依赖 querySelectorAll，桩 DOM 也能跑）
+            const all = root.children || [];
+            const users = [];
+            for (let i = 0; i < all.length; i++) {
+                if (all[i] && all[i].classList
+                        && all[i].classList.contains('message')
+                        && all[i].classList.contains('user')) {
+                    users.push(all[i]);
+                }
+            }
+            return users;
+        }
+
+        function _lastUserMessageEl(container) {
+            const users = _userMessageEls(container);
+            return users.length ? users[users.length - 1] : null;
+        }
+
+        function _rememberSentTurn(turn, userEl) {
+            if (!turn || !turn.client_request_id) return;
+            if (userEl && userEl.dataset) userEl.dataset.clientRequestId = turn.client_request_id;
+            if (sentTurns.size >= 50) {
+                const oldest = sentTurns.keys().next().value;
+                sentTurns.delete(oldest);
+            }
+            sentTurns.set(turn.client_request_id, turn);
+            // 刷新后仍要能重新生成：只索引无附件的轮次（payload 才能原样重放，
+            // 否则同 ID 异 payload 会被服务端 409 拒绝）
+            if (DURABLE_RUN && typeof DURABLE_RUN.rememberTurnId === 'function'
+                    && !turn.image_url && !turn.file_path) {
+                DURABLE_RUN.rememberTurnId(
+                    AGENT_HASH, turn.session_id || currentSessionId,
+                    turn.content, turn.client_request_id
+                );
+            }
+        }
+
+        // 刷新后：给历史 user 气泡补回本机发出过的原始意图 ID
+        function _attachTurnIndexIds(container) {
+            if (!DURABLE_RUN || typeof DURABLE_RUN.findTurnId !== 'function') return;
+            _userMessageEls(container).forEach(function (el) {
+                const text = String(el.textContent || '');
+                const id = DURABLE_RUN.findTurnId(AGENT_HASH, currentSessionId, text);
+                if (id) el.dataset.clientRequestId = id;
+            });
+        }
+
+        function _turnForRegenerate(userEl) {
+            if (!userEl) return null;
+            const known = (userEl.dataset && userEl.dataset.clientRequestId) || '';
+            if (known && sentTurns.has(known)) {
+                return Object.assign({}, sentTurns.get(known), { regenerate: true });
+            }
+            // 没有 dataset（断网补发 / 恢复后的重绘）：按正文回查本页已发送的轮次
+            const text = String(userEl.textContent || '');
+            const ids = Array.from(sentTurns.keys());
+            for (let i = ids.length - 1; i >= 0; i--) {
+                const t = sentTurns.get(ids[i]);
+                if (!t || String(t.content || '') !== text) continue;
+                if (t.session_id && currentSessionId && t.session_id !== currentSessionId) continue;
+                return Object.assign({}, t, { regenerate: true });
+            }
+            // 刷新后：本机索引里的原 ID（无附件的轮次才入索引）
+            if (DURABLE_RUN && typeof DURABLE_RUN.findTurnId === 'function') {
+                const found = DURABLE_RUN.findTurnId(AGENT_HASH, currentSessionId, text);
+                if (found) {
+                    return DURABLE_RUN.reuse(found, {
+                        agentHash: AGENT_HASH,
+                        sessionId: currentSessionId,
+                        content: text,
+                        transport: 'sse'
+                    });
+                }
+            }
+            return null;
+        }
+
+        // 重新生成：追加一个回答气泡，复用原轮 ID 重新订阅同一 run（不写 user）
+        async function regenerateLast() {
+            if (isStreaming) return;
+            const container = document.getElementById('messagesContainer');
+            const userEl = _lastUserMessageEl(container);
+            if (!userEl) return;
+            if (!DURABLE_RUN) {
+                showError('页面组件未加载完整，请刷新后重试');
+                return;
+            }
+            const turn = _turnForRegenerate(userEl);
+            if (!turn) {
+                // 换新 ID = 服务端再写一条相同 user；宁可拒绝也不重复入库
+                showError('无法重新生成：找不到这一轮的原始请求标识，请重新发送消息');
+                return;
+            }
+            const aiMessageEl = appendMessage('assistant', '', true);
+            setStreaming(true);
+            currentTurn = turn;
+            try {
+                await streamChatTurn(turn, aiMessageEl);
+            } catch (error) {
+                console.error('重新生成失败:', error);
+                showError('重新生成失败，请重试');
+                removeCursor(aiMessageEl);
+                finalizeMessage(aiMessageEl, true);
+            } finally {
+                setStreaming(false);
+                if (currentTurn === turn) currentTurn = null;
+                loadSessions();
+            }
+        }
+
+        // R3b / T05：最小终态呈现——保留已流出的部分内容，不把失败/未持久化
+        // 显示为「已保存」。旧服务端不返回 outcome / history_persisted 时保持
+        // 旧行为（不渲染状态条）。「已保存」只在 history_persisted === true
+        // 且非失败时出现；history_persisted=false 时一律显示「未完成 / 未保存」。
+        function renderDeliveryStatus(el, data, streamIncomplete) {
+            if (!el) return;
+            const d = data || {};
+            const outcome = (typeof d.outcome === 'string') ? d.outcome : null;
+            const persisted = (typeof d.history_persisted === 'boolean')
+                ? d.history_persisted : null;
+            // P0：把持久 run 的身份/结果也放进同一个状态位（不新增视觉元素）
+            const runId = (typeof d.run_id === 'string' && d.run_id) ? d.run_id : null;
+            const hasNewFields = outcome !== null || persisted !== null;
+            const incomplete = streamIncomplete || (outcome !== null && outcome !== 'succeeded');
+            // legacy server（无新字段）且没有显式错误：保持旧行为，不渲染状态条
+            if (!hasNewFields && !incomplete) return;
+            let status = el.querySelector('.delivery-status');
+            if (!status) {
+                status = document.createElement('div');
+                status.className = 'delivery-status';
+                el.appendChild(status);
+            }
+            if (persisted === true && !incomplete) {
+                status.textContent = '\u2713 已保存';
+            } else if (persisted === false) {
+                status.textContent = '\u26A0 未完成，已保留部分内容（本次未保存）';
+            } else {
+                status.textContent = '\u26A0 未完成，已保留部分内容';
+            }
+            // run_id 追加在同一个状态位文本后面（不新增视觉元素）
+            if (runId) status.textContent += '（run ' + runId.slice(0, 8) + '）';
+            // 结构化痕迹：便于排障与自动化断言（视觉不变）
+            status.dataset.runId = runId || '';
+            status.dataset.outcome = outcome || '';
+            status.dataset.historyPersisted = (persisted === null) ? '' : String(persisted);
+            status.title = 'run_id=' + (runId || '-')
+                + ' · outcome=' + (outcome || '-')
+                + ' · history_persisted=' + (persisted === null ? '-' : String(persisted));
         }
 
         // FIX-D：给助手消息追加「复制 / 重新生成」操作条
@@ -2033,6 +3155,46 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             el.classList.add('has-actions');
         }
 
+        // U-7：空输入反馈 —— 无文字/图片/文件时发送键置灰；键盘路径给轻提示。
+        function hasComposerContent() {
+            const input = document.getElementById('inputField');
+            const text = input ? String(input.value || '').trim() : '';
+            return !!(text || selectedImageBase64 || selectedFilePath);
+        }
+
+        function updateSendButtonState() {
+            const btn = document.getElementById('sendBtn');
+            if (!btn) return;
+            if (isStreaming) {
+                // 流式期间按钮是「停止」，必须保持可点
+                btn.disabled = false;
+                return;
+            }
+            const empty = !hasComposerContent();
+            btn.disabled = empty;
+            btn.title = empty ? '请输入内容' : '发送';
+        }
+
+        function showComposerHint(text) {
+            let el = document.getElementById('composerHint');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'composerHint';
+                el.className = 'composer-hint';
+                el.setAttribute('role', 'status');
+                el.setAttribute('aria-live', 'polite');
+                document.body.appendChild(el);
+            }
+            el.textContent = text;
+            el.classList.add('show');
+            if (_composerHintTimer) clearTimeout(_composerHintTimer);
+            _composerHintTimer = setTimeout(function() {
+                el.classList.remove('show');
+                el.textContent = '';
+                _composerHintTimer = null;
+            }, 1800);
+        }
+
         // 设置流式状态（流式期间把发送键就地切换为「停止」）
         function setStreaming(streaming) {
             isStreaming = streaming;
@@ -2051,6 +3213,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 btn.title = '发送';
                 btn.disabled = false;
             }
+            updateSendButtonState();
         }
 
         // 发送/停止二合一入口
@@ -2059,9 +3222,23 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             else sendMessage();
         }
 
-        // 停止生成：服务端 WebSocket 无单消息中断通道，故做「前端断开 + 明确提示」
+        // 停止生成：SSE 走 AbortController；WebSocket 走「断开 + 重连」。
         function stopStreaming() {
             if (!isStreaming) return;
+            if (!USE_WEBSOCKET) {
+                // 只停止「接收」；持久 run 仍在服务端完成（刷新后可按同一 ID 恢复）
+                if (currentAbort) {
+                    try { currentAbort.abort(); } catch (e) { /* 已结束 */ }
+                }
+                if (currentTurn) _clearTurn(currentTurn);
+                setStreaming(false);
+                const note = document.createElement('div');
+                note.className = 'stop-note';
+                note.textContent = '⏹ 已停止接收';
+                document.getElementById('messagesContainer').appendChild(note);
+                scrollToBottom();
+                return;
+            }
             // 1) 清空所有流式回调 → 前端立即停止接收
             ConnectionManager.onToken = null;
             ConnectionManager.onThinking = null;
@@ -2105,8 +3282,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         }
 
         // 新建对话
-        function newChat() {
+        // pushHistory=false 用于 popstate / 删除会话后的内部复位（不新增历史项）
+        function newChat(pushHistory) {
             currentSessionId = null;
+            // U-13：新建会话后地址栏不再指向旧会话
+            syncSessionUrl(null, pushHistory === false ? 'replace' : 'push');
             stickToBottom = true;
             document.getElementById('chatTitle').textContent = '新对话';
             document.getElementById('messagesContainer').innerHTML = `
@@ -2117,34 +3297,113 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             `;
             
             // 更新侧边栏选中状态
-            document.querySelectorAll('.session-item').forEach(el => el.classList.remove('active'));
+            document.querySelectorAll('.session-item').forEach(el => {
+                el.classList.remove('active');
+                el.removeAttribute('aria-current');
+            });
             
             // 手机端关闭侧边栏
             closeSidebar();
         }
 
         // 手机端侧边栏切换
+        // FIX-A11Y：关闭态（移动端 off-canvas）必须同时退出无障碍树与 Tab 顺序。
+        // 旧实现只用 left:-280px 把侧栏移出屏幕，元素仍可聚焦（实测 Tab 落到 x=-57
+        // 的「新建对话」和删除按钮）。桌面端侧栏常驻可见，不能 inert。
+        function _isMobileLayout() {
+            // 防御无 matchMedia 的宿主（如离线 DOM 契约测试的 node harness）
+            return !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+        }
+
+        function _syncSidebarA11y() {
+            const sidebar = document.getElementById('sidebar');
+            if (!sidebar) return;
+            const mobile = _isMobileLayout();
+            const open = sidebar.classList.contains('show');
+            const hidden = mobile && !open;
+            if (hidden) {
+                sidebar.setAttribute('inert', '');
+                sidebar.setAttribute('aria-hidden', 'true');
+            } else {
+                sidebar.removeAttribute('inert');
+                sidebar.removeAttribute('aria-hidden');
+            }
+            const menuBtn = document.querySelector('.mobile-menu-btn');
+            if (menuBtn) menuBtn.setAttribute('aria-expanded', (mobile && open) ? 'true' : 'false');
+            const overlay = document.getElementById('sidebarOverlay');
+            if (overlay) overlay.setAttribute('aria-hidden', open ? 'false' : 'true');
+        }
+
         function toggleSidebar() {
             const sidebar = document.getElementById('sidebar');
             const overlay = document.getElementById('sidebarOverlay');
+            const opening = !sidebar.classList.contains('show');
             sidebar.classList.toggle('show');
-            overlay.classList.toggle('show');
+            if (overlay) overlay.classList.toggle('show');
+            _syncSidebarA11y();
+            if (opening) {
+                // 焦点移入侧栏，键盘用户可立即浏览/切换会话
+                const target = sidebar.querySelector('.session-item') || sidebar.querySelector('.new-chat-btn');
+                if (target) target.focus();
+            } else if (_isMobileLayout()) {
+                const menuBtn = document.querySelector('.mobile-menu-btn');
+                if (menuBtn) menuBtn.focus();
+            }
         }
 
         function closeSidebar() {
             const sidebar = document.getElementById('sidebar');
             const overlay = document.getElementById('sidebarOverlay');
+            // 移动端：先把焦点移出侧栏，再设置 inert/aria-hidden（否则浏览器拒绝
+            // 隐藏聚焦元素）。桌面端侧栏常驻可见、不会 inert，保持焦点不动。
+            if (_isMobileLayout() && sidebar.contains(document.activeElement)) {
+                const menuBtn = document.querySelector('.mobile-menu-btn');
+                if (menuBtn) menuBtn.focus();
+                else if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+            }
             sidebar.classList.remove('show');
-            overlay.classList.remove('show');
+            if (overlay) overlay.classList.remove('show');
+            _syncSidebarA11y();
         }
+
+        // FIX-A11Y：Esc 关闭移动端侧栏（遮罩点击之外的第二条关闭路径）
+        document.addEventListener('keydown', function (e) {
+            if (e.key !== 'Escape') return;
+            const sidebar = document.getElementById('sidebar');
+            if (sidebar && sidebar.classList.contains('show')) {
+                e.preventDefault();
+                closeSidebar();
+            }
+        });
+
+        // 遮罩点击关闭（原内联 onclick 在 [onclick] 扫描里会被判为「可点击不可聚焦」）
+        (function bindSidebarOverlay() {
+            const overlay = document.getElementById('sidebarOverlay');
+            if (overlay) overlay.addEventListener('click', toggleSidebar);
+            // 防御无 window.addEventListener 的宿主（离线 DOM 契约测试）
+            if (typeof window !== 'undefined' && window.addEventListener) {
+                window.addEventListener('resize', _syncSidebarA11y);
+            }
+        })();
 
         // 加载会话后关闭侧边栏（仅手机端）
         function loadSessionAndClose(sessionId) {
-            loadSession(sessionId);
+            // U-13：用户主动切换会话 ⇒ 产生历史项（后退能回到上一个会话）
+            loadSession(sessionId, { pushHistory: true });
             if (window.innerWidth <= 768) {
                 closeSidebar();
             }
         }
+
+        // U-13：后退/前进按地址栏里的 ?session= 恢复会话（没有该参数则回到新对话）
+        onWindowEvent('popstate', function () {
+            const id = sessionIdFromUrl();
+            if (id) {
+                loadSession(id, { pushHistory: false });
+            } else if (currentSessionId) {
+                newChat(false);
+            }
+        });
 
         // 删除会话
         async function deleteSession(event, sessionId) {
@@ -2154,14 +3413,13 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             
             try {
                 await fetch(`/api/chat/sessions/${sessionId}`, {
-                    method: 'DELETE',
-                    headers: { 'Authorization': `Bearer ${jwt}` }
+                    method: 'DELETE'
                 });
                 
                 loadSessions();
                 
                 if (currentSessionId === sessionId) {
-                    newChat();
+                    newChat(false);
                 }
             } catch (error) {
                 console.error('删除会话失败:', error);
@@ -2178,19 +3436,46 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
+        // U-2：服务端时间串是「无时区的 UTC」（如 "2026-12-06T04:32:25"，
+        // 由 datetime.utcnow().isoformat() 产生）。浏览器 `new Date(str)` 会把
+        // 这种「日期时间型」串按**本地时区**解释 ⇒ 东八区里刚创建的会话立刻显示
+        // 「8 小时前」。修复只在显示层：无时区的时间串补 `Z` 再解析；不改后端字段。
+        function parseServerTime(value) {
+            if (value === null || value === undefined || value === '') return null;
+            if (value instanceof Date) return isNaN(value.getTime()) ? null : value;
+            let s = String(value).trim();
+            if (!s) return null;
+            // 纯日期（无时间部分）：按本地日历日处理，没有 UTC 语义可补
+            if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+                const dOnly = new Date(s + 'T00:00:00');
+                return isNaN(dOnly.getTime()) ? null : dOnly;
+            }
+            // 已带时区标记（Z / ±HH:MM / GMT/UTC 字样）：浏览器能正确解析，原样交给它
+            if (/[zZ]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(s) || /\b(?:GMT|UTC)\b/.test(s)) {
+                const aware = new Date(s);
+                return isNaN(aware.getTime()) ? null : aware;
+            }
+            // 「YYYY-MM-DD HH:MM:SS」→ ISO 的 T 分隔，再按「无时区 = UTC」补 Z
+            s = s.replace(/^(\d{4}-\d{2}-\d{2})[ ]+/, '$1T');
+            if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) s += 'Z';
+            const date = new Date(s);
+            return isNaN(date.getTime()) ? null : date;
+        }
+
         // 格式化日期
         function formatDate(dateStr) {
             if (!dateStr) return '';
-            
-            const date = new Date(dateStr);
+
+            const date = parseServerTime(dateStr);
+            if (!date) return '';
             const now = new Date();
             const diff = now - date;
-            
+
             if (diff < 60000) return '刚刚';
             if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
             if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`;
             if (diff < 604800000) return `${Math.floor(diff / 86400000)} 天前`;
-            
+
             return date.toLocaleDateString('zh-CN');
         }
 
@@ -2199,6 +3484,12 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             const div = document.createElement('div');
             div.textContent = text;
             return div.innerHTML;
+        }
+
+        // 属性值转义：escapeHtml 不处理引号，写进 aria-label/data-* 前必须再过一遍
+        // （标题可能来自用户消息，避免 `"` 逃出属性 —— 同 agent_files 的 escapeAttr）
+        function escapeAttr(text) {
+            return escapeHtml(text).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         }
 
         // Markdown 渲染（用于 assistant 消息）
@@ -2224,7 +3515,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         inputField.addEventListener('input', function() {
             this.style.height = 'auto';
             this.style.height = Math.min(this.scrollHeight, 150) + 'px';
+            updateSendButtonState();
         });
+
+        // U-7：首屏空输入即置灰（避免按钮显示为可点、点击却无反应）
+        updateSendButtonState();
 
         // 监听滚动：用户上滑即关闭自动跟随，并显示「回到底部」
         document.getElementById('messagesContainer').addEventListener('scroll', function() {

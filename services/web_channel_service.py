@@ -8,11 +8,15 @@ Web 渠道服务 - ChatService 的 Web 适配层
 - 不重复实现聊天逻辑，调用统一的 ChatService
 """
 import asyncio
+import hashlib
 import json
 import base64
 import time
 import logging
+import os
+import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 from sqlalchemy.orm import Session
@@ -26,6 +30,12 @@ from services.chat_service import ChatService
 from models.chat_input import ChatInput, Attachment
 from services.storage_service import StorageService
 from services.vfs_image_dedup import VFSImageDeduplicationService
+from services.message_store import (
+    MessageRecord,
+    MessageStore,
+    MessageStoreConflictExhausted,
+    message_store_enabled,
+)
 from utils.url_validation import validate_public_http_url
 
 # 渠道定义
@@ -35,7 +45,157 @@ CHANNEL_WEB = "web"
 # （隔离：mobile 和 web 的会话不会互相出现在对方的列表里）
 CHANNEL_MOBILE = "mobile"
 
+# R3b / T05：失败类 outcome（与方案 §5.4 对齐）。ERROR 之后的终止 DONE
+# 不得把已知失败翻成 succeeded；前端据此显示「未完成 / 保留部分内容」。
+_FAILED_OUTCOMES = {"failed", "partial", "cancelled", "unknown"}
+
 logger = logging.getLogger(__name__)
+
+
+# ── P0-1：同会话串行化（进程内）───────────────────────────────────────────
+#
+# 根因：``chat_stream`` 先把 ``session.messages`` 快照成模型上下文、再写本轮
+# user 消息，且没有 per-session 串行化。同会话并发时，后到者会快照到对方刚写入
+# 的 user，模型收到两条连续 user 后按前一条作答；随后两个 assistant 互相覆盖，
+# 后到者的回答永久丢失（HTTP 200、done succeeded/history_persisted=true）。
+#
+# 修复必须在服务端做：按 ``session_id`` 的进程内 ``asyncio.Lock`` 把「快照历史 →
+# 写本轮 user → 模型 → 写 assistant → 终止 DONE」整轮串行化。锁按 event loop
+# 隔离（``asyncio.Lock`` 绑定 loop；测试会为每个 ``asyncio.run`` 新建 loop，复用
+# 别的 loop 的锁会 RuntimeError），且无人使用时从登记表移除，避免无限增长。
+# 多进程 / 多 worker 仍不共享这把锁（见交接「未验证项」）。
+
+class _SessionTurnLocks:
+    """按 ``session_id`` 的进程内串行化锁登记表（event-loop 感知）。"""
+
+    def __init__(self) -> None:
+        self._entries: Dict[str, Dict[str, Any]] = {}
+        self._guard = threading.Lock()
+
+    def _join(self, session_id: str, loop) -> Dict[str, Any]:
+        with self._guard:
+            entry = self._entries.get(session_id)
+            if entry is None or entry["loop"] is not loop:
+                # 换 loop（测试 / 多线程各自的 loop）时换一把新锁，绝不复用旧 loop 的锁。
+                entry = {"loop": loop, "lock": asyncio.Lock(), "waiters": 0}
+                self._entries[session_id] = entry
+            entry["waiters"] += 1
+            return entry
+
+    def _leave(self, session_id: str, entry: Dict[str, Any]) -> None:
+        with self._guard:
+            entry["waiters"] -= 1
+            if entry["waiters"] <= 0 and self._entries.get(session_id) is entry:
+                self._entries.pop(session_id, None)
+
+    @asynccontextmanager
+    async def hold(self, session_id: str):
+        loop = asyncio.get_running_loop()
+        entry = self._join(session_id, loop)
+        try:
+            async with entry["lock"]:
+                yield
+        finally:
+            self._leave(session_id, entry)
+
+    def active_sessions(self) -> int:
+        with self._guard:
+            return len(self._entries)
+
+
+_SESSION_TURN_LOCKS = _SessionTurnLocks()
+
+
+def compose_history_persisted(
+    *,
+    known_failure: Optional[Dict[str, Any]],
+    done_meta: Optional[Dict[str, Any]],
+    user_persisted: Optional[bool],
+) -> bool:
+    """合成终止 DONE 的 ``history_persisted``（跨事件边界覆盖 ChatService 的 DONE）。
+
+    * 已知失败（failed/partial/cancelled/unknown）一律 False —— 不得宣称已保存。
+    * 旧路径（``user_persisted is None``）沿用 R3b 语义：只信 DONE 的 metadata。
+    * 新路径（MessageStore）：本请求的**权威消息 + 必要投影**要全部达契约才 True，
+      即「用户消息批」与「assistant 批」都 ``history_persisted=True``。
+    """
+    if known_failure is not None:
+        return False
+    from_done = bool((done_meta or {}).get("history_persisted", False))
+    if user_persisted is None:
+        return from_done
+    return bool(user_persisted) and from_done
+
+
+# ── R5c：per-run 事件总线的唯一订阅入口（SSE/WS 只订阅，不驱动执行）──────────
+#
+# 总线实现只有一份：``services.run_supervisor.RunEventBus``（进程内 asyncio
+# pub/sub）。本函数是 Web 渠道侧的公开 seam：
+#   * 只从当前 app 的 RunSupervisor 订阅 ``run_id`` 的事件；
+#   * 客户端断开 = 关闭这个 async generator = 退订；它**没有** cancel run 的路径，
+#     所以断连不会杀掉独立执行 task（执行归属见 RunSupervisor）。
+#   * supervisor 未接线（flag 关闭 / 非 runner 路径）时明确返回不可用，绝不伪装执行。
+def subscribe_run_events(run_id: str):
+    """返回订阅 ``run_id`` 事件的 async iterator（SSE 事件字符串）。"""
+    from services.run_supervisor import get_supervisor, sse_event
+
+    supervisor = get_supervisor()
+    if supervisor is None:
+        async def _unavailable():
+            yield sse_event("done", {
+                "run_id": run_id,
+                "outcome": "unknown",
+                "error_code": "runner_unavailable",
+                "history_persisted": None,
+                "usage": {},
+                "missing": True,
+            })
+
+        return _unavailable()
+    return supervisor.subscribe(run_id)
+
+
+# ── R8b：IM 分支的 durable 接受（显式 flag，缺省关闭）───────────────────────
+#
+# 规格 R8 第 1 条：「dispatch 前先 durable accept，IRQ 来源和去重键持久化」。
+# IM 渠道当前的 `use_message_store=False` 分支只写会话消息 + 投递进程内 IRQ，
+# 没有 run 记录，客户端重试也无从幂等。这里把 **IM 入口**接到
+# ``ExecutionStore.accept_run``：
+#   * 只在显式 flag + 调用方给出稳定 ``client_request_id`` 时启用；缺省关闭时
+#     逐字走旧路径（不建 run、不改变 SSR/IRQ 行为）。
+#   * 接受在 ``add_message`` / IRQ dispatch **之前**（先 durable 再副作用）。
+#   * 同 ``client_request_id`` 同 payload ⇒ 命中已有 run（``created=False``）：
+#     不重复写用户消息、不重复投递 IRQ（幂等）；同 ID 异 payload ⇒ 流内 error+DONE。
+#   * 启用前必须由 R9 提供 run 的 claim/finish（WorkLoop 或 Runner）；否则 run 会停在
+#     queued —— 这是刻意不做的边界，本模块不伪造执行者。
+IM_DURABLE_ACCEPT_ENV = "FECLAW_IM_DURABLE_ACCEPT"
+
+
+def im_durable_accept_enabled(environ: Optional[Dict[str, str]] = None) -> bool:
+    """IM durable 接受是否启用（**缺省 False**）。环境变量同名优先于 settings。"""
+    import os
+
+    env = os.environ if environ is None else environ
+    raw = (env.get(IM_DURABLE_ACCEPT_ENV) or "").strip().lower()
+    if raw in ("1", "true", "on", "yes", "enable", "enabled"):
+        return True
+    if raw in ("0", "false", "off", "no", "disable", "disabled"):
+        return False
+    try:
+        return bool(getattr(settings, "FECLAW_IM_DURABLE_ACCEPT", False))
+    except Exception:  # pragma: no cover - config 不可用时保守关闭
+        return False
+
+
+def _ledger_session_factory():
+    """按 §A.7 取**模块级 SessionLocal 的当前绑定**（不复用请求 session）。"""
+    from models import database as _database
+
+    return _database.SessionLocal()
+
+
+class ImAcceptConflict(RuntimeError):
+    """IM durable 接受命中「同 client_request_id、不同 payload」。"""
 
 
 class AgentNotSpecifiedError(ValueError):
@@ -48,6 +208,36 @@ class AgentOwnershipError(PermissionError):
 
 class SessionNotFoundError(LookupError):
     """会话不存在，或会话的 Agent / channel 与当前请求不匹配。"""
+
+
+def _create_attachment_storage():
+    """附件（图片 / 文档）读写的 storage 后端。
+
+    按 ``settings.STORAGE_MODE`` 走既有 ``create_file_storage()`` 工厂：``auto``
+    在 COS 未配置时回退 LocalStorage。若配置模式本身不可用（如强制 cos 但缺
+    bucket / 密钥），同样回退 LocalStorage —— 附件是用户本轮的核心输入，宁可
+    落本地也不能静默变成「上传失败」。两个后端都不可用时抛出，由调用方转成
+    明确失败，绝不报 succeeded。
+
+    P0-4：文档自动解析原先硬用 COS-only 的 ``StorageService()``，本地部署下
+    ``.md/.pdf`` 附件必然读不到内容、被误送进 OCR 分支；改为与图片同源的工厂。
+    """
+    from services.file_storage import create_file_storage
+
+    mode = str(getattr(settings, "STORAGE_MODE", "auto") or "auto").strip().lower()
+    try:
+        return create_file_storage(mode=mode)
+    except Exception as exc:  # noqa: BLE001 - 配置不可用不得让图片静默丢失
+        logger.warning(
+            "[FeClaw] image storage mode %r unavailable (%s); falling back to LocalStorage",
+            mode, exc,
+        )
+    return create_file_storage(mode="local")
+
+
+def _create_image_storage():
+    """图片落盘用的 storage 后端（历史名，等价于附件工厂）。"""
+    return _create_attachment_storage()
 
 
 async def _download_and_save_image_to_vfs(image_url: str, user_id: int, agent_hash: str = None) -> Tuple[Optional[str], Optional[bytes]]:
@@ -81,8 +271,15 @@ async def _download_and_save_image_to_vfs(image_url: str, user_id: int, agent_ha
                 response.raise_for_status()
                 image_bytes = response.content
 
+        # P0-2：图片后端必须走既有 storage 工厂（按 STORAGE_MODE，COS 不可用时
+        # auto 回退 LocalStorage），不得硬用 COS-only 的 ``StorageService()``；
+        # 去重清单与图片本体使用同一个后端。
+        storage = _create_image_storage()
+
         # 🔄 图片去重检查
-        dedup = VFSImageDeduplicationService(user_id=str(user_id), agent_hash=agent_hash)
+        dedup = VFSImageDeduplicationService(
+            user_id=str(user_id), agent_hash=agent_hash, storage_service=storage,
+        )
         existing_path = dedup.find_duplicate(image_bytes)
         if existing_path:
             # 图片已存在，直接复用
@@ -95,7 +292,6 @@ async def _download_and_save_image_to_vfs(image_url: str, user_id: int, agent_ha
         vfs_path = f"/workspace/images/{filename}"
 
         # 写入文件
-        storage = StorageService()
         if agent_hash:
             abs_key = f"feclaw/agents/{agent_hash}/workspace/images/{filename}"
         else:
@@ -125,12 +321,21 @@ class WebChannelService:
         user_id: int,
         agent_hash: Optional[str] = None,
         channel: str = CHANNEL_WEB,
+        message_store: Any = None,
     ):
         self.db = db
         self.user_id = user_id
         self._agent_hash = agent_hash.strip() if agent_hash else None
         self.channel = channel
         self._agent = None
+
+        # R5b：按请求/channel 二选一（flag 缺省关闭 → 生产默认行为逐字不变）。
+        # ``message_store`` 是**按请求**的覆盖值（路由从请求头透传）；None 时读环境默认。
+        self._message_store_enabled = message_store_enabled(
+            channel=channel, request_flag=message_store,
+        )
+        self._message_store = MessageStore() if self._message_store_enabled else None
+        self._message_store_active = self._message_store_enabled
 
     def _get_owned_agent(self):
         """解析并缓存当前用户拥有的 Agent；绝不回退到默认 Agent。"""
@@ -177,10 +382,59 @@ class WebChannelService:
         file_path: Optional[str] = None,
         file_name: Optional[str] = None,
         channel: Optional[str] = None,
+        accepted: Optional[Dict[str, Any]] = None,
+        budget_ledger: Any = None,
     ) -> AsyncGenerator[str, None]:
+        """流式聊天的 public 入口；同会话串行化后委派给 ``_chat_stream_turn``。
+
+        P0-1：同一 ``session_id`` 的整轮处理在本进程内串行化 —— 快照历史 →
+        写本轮 user → 模型 → 写 assistant → 终止 DONE 全部在同一把 per-session
+        锁内完成。后到请求会等前一轮结束，随后重读权威历史再开始，不会把对方的
+        user 当成自己的上下文（串答 / 后到者回答丢失）。
+
+        参数语义见 ``_chat_stream_turn``。
         """
-        流式聊天 - 调用统一的 ChatService
-        
+        effective_channel = channel or self.channel
+        if not effective_channel:
+            raise ValueError("channel required")
+
+        kwargs = dict(
+            session_id=session_id,
+            image_url=image_url,
+            file_path=file_path,
+            file_name=file_name,
+            channel=effective_channel,
+            accepted=accepted,
+            budget_ledger=budget_ledger,
+        )
+
+        _lock_key = (session_id or "").strip()
+        if not _lock_key:
+            # 新会话：服务端刚生成唯一 id，本进程内不存在同会话并发者。
+            async for chunk in self._chat_stream_turn(user_input, **kwargs):
+                yield chunk
+            return
+
+        # P0-1：同会话整轮串行化（进程内）。客户端断开 / 取消同样走 finally 释放。
+        async with _SESSION_TURN_LOCKS.hold(_lock_key):
+            async for chunk in self._chat_stream_turn(user_input, **kwargs):
+                yield chunk
+
+    async def _chat_stream_turn(
+        self,
+        user_input: str,
+        session_id: Optional[str] = None,
+        image_url: Optional[str] = None,
+        file_path: Optional[str] = None,
+        file_name: Optional[str] = None,
+        channel: Optional[str] = None,
+        accepted: Optional[Dict[str, Any]] = None,
+        budget_ledger: Any = None,
+    ) -> AsyncGenerator[str, None]:
+        """流式聊天 - 调用统一的 ChatService（``chat_stream`` 的处理体）。
+
+        调用方 ``chat_stream`` 已按 session_id 串行化；参数语义见其 docstring。
+
         Args:
             user_input: 用户输入
             session_id: 会话 ID（可选）
@@ -197,8 +451,26 @@ class WebChannelService:
             raise ValueError("channel required")
         self.channel = effective_channel
 
+        # R5b/T06：接受事务已在路由返回响应前 commit；这里只把 accepted/run_id
+        # 作为**新增事件**透传给 SSE（旧客户端忽略未知事件不崩）。
+        _run_id = (accepted or {}).get("run_id")
+        if accepted:
+            _accepted_payload = {
+                "run_id": _run_id,
+                "session_id": accepted.get("session_id"),
+                "state": accepted.get("state"),
+                "client_request_id": accepted.get("client_request_id"),
+            }
+            yield f"event: accepted\ndata: {json.dumps(_accepted_payload, ensure_ascii=False)}\n\n"
+
         # 获取或创建会话；已有 session 必须同时匹配 user / agent / channel。
         session = self.get_or_create_session(session_id, channel=effective_channel)
+
+        # P0-1：拿到本会话的串行化锁后，权威 messages 必须重新读一次。
+        # 路由/前置校验可能已把这一行读进本请求的 identity map，SQLAlchemy 会直接
+        # 返回同一实例、不重读已加载的 messages 列 —— 不 refresh 就仍会用「等锁
+        # 之前」的陈旧历史快照，串答依旧发生。
+        self._refresh_session_snapshot(session)
         
         # 图片处理（与微信端相同的逻辑）
         # 如果有图片，保存到 VFS，然后告诉 Agent 图片路径和快速描述
@@ -280,9 +552,35 @@ class WebChannelService:
                     actual_user_input = prefix
                 logger.info(f"[FeClaw] Image saved to VFS: {vfs_path}" + (f", described ({len(image_desc)} chars)" if image_desc else ""))
             else:
-                # 保存失败，提示用户
-                actual_user_input = f"【图片上传失败】\n\n{user_input}" if user_input else "【图片上传失败】"
-                logger.warning(f"[FeClaw] Failed to save image to VFS")
+                # P0-2：图片是本轮请求的**核心输入**。落盘最终失败时绝不能带着
+                # 「【图片上传失败】」文本去调模型、再把终止 DONE 报成 succeeded。
+                # 这里直接以 error + 恰好一个 failed DONE 终止：不写用户消息、
+                # 不进模型，history_persisted=false（没有把半截内容说成已保存）。
+                logger.warning("[FeClaw] Failed to save image to VFS (hard failure)")
+                _img_err = {
+                    "code": "IMAGE_UPLOAD_FAILED",
+                    "message": "图片保存失败，本次请求未发送给模型，可重试。",
+                    "error_code": "image_upload_failed",
+                    "retryable": True,
+                }
+                yield (
+                    "event: error\ndata: "
+                    + json.dumps(_img_err, ensure_ascii=False)
+                    + "\n\n"
+                )
+                yield (
+                    "event: done\ndata: "
+                    + json.dumps({
+                        "session_id": session.session_id,
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "outcome": "failed",
+                        "error_code": "image_upload_failed",
+                        "retryable": True,
+                        "history_persisted": False,
+                    }, ensure_ascii=False)
+                    + "\n\n"
+                )
+                return
         
         # 文件/压缩包处理：前端已上传到 VFS，注入路径信息
         if file_path:
@@ -371,16 +669,22 @@ class WebChannelService:
                 
                 # 自动提取文档内容
                 parsed_content = None
-                _ext = (file_path or "").lower()
+                # 注意：这里必须是**后缀**（".md"），不是整条路径 —— 旧实现把
+                # 整个 file_path 当 suffix 传给 tempfile.mktemp()，会拼出
+                # <tmp>/workspace/uploads/note.md 这种不存在的目录（P0-4 实测）。
+                _ext = os.path.splitext(file_path or "")[1].lower()
                 _doc_exts = {".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".md", ".json", ".csv", ".yaml", ".xml"}
+                abs_key = None
+                _storage = None
                 if any(_ext.endswith(e) for e in _doc_exts):
                     try:
                         import tempfile
                         from services.tools.universal_parser import _extract_text
                         agent_hash = self.agent_hash
                         abs_key = f"feclaw/agents/{agent_hash}/{file_path.lstrip('/')}"
-                        from services.storage_service import StorageService
-                        _storage = StorageService()
+                        # P0-4：按 STORAGE_MODE 选后端（本地部署直接读本地文本），
+                        # 不再硬用 COS-only 的 StorageService()。
+                        _storage = _create_attachment_storage()
                         _data = _storage.get_file_content(abs_key)
                         if _data:
                             _tmp = tempfile.mktemp(suffix=_ext)
@@ -429,10 +733,11 @@ class WebChannelService:
                     yield f"event: pipeline\ndata: {_pipe_data_1}\n\n"
                     
                     try:
-                        from services.storage_service import StorageService as _SS
                         from services.tools.universal_parser import _vlm_chat
                         import fitz as _fitz
-                        _data = _SS().get_file_content(abs_key)
+                        if _storage is None:
+                            _storage = _create_attachment_storage()
+                        _data = _storage.get_file_content(abs_key) if abs_key else None
                         if _data:
                             import tempfile as _tf
                             _tmp = _tf.mktemp(suffix=_ext)
@@ -515,22 +820,75 @@ class WebChannelService:
         # ── IM Agent 路由：直接走 IRQ → WorkLoop（异步处理）──
         # IM Agent 收到消息后应自主决策（不再一问一答），所以 web/mobile 私聊也走 IRQ。
         if self._is_im_agent():
+            # R8b：先把「一次用户意图」durable 接受（存在 run 才 dispatch）；缺省
+            # 关闭（无 client_request_id / flag 关闭）⇒ 旧路径逐字不变。
+            try:
+                _im_run = self._im_durable_accept(
+                    channel=effective_channel,
+                    session_id=session.session_id,
+                    client_request_id=(accepted or {}).get("client_request_id"),
+                    user_input=user_input,
+                    image_url=image_url,
+                    file_path=file_path,
+                )
+            except ImAcceptConflict:
+                yield self._im_conflict_sse(session)
+                return
+            if _im_run is not None and not _im_run["created"]:
+                # 幂等命中：不重复写用户消息、不重复投递 IRQ。
+                yield self._build_queued_sse(
+                    actual_user_input, session, effective_channel,
+                    run_id=_im_run["run_id"], deduplicated=True,
+                    client_request_id=_im_run["client_request_id"],
+                )
+                return
             self.add_message(
                 session,
                 "user",
                 user_input,
                 images=persisted_images,
                 files=persisted_files,
+                # R5 范围明确排除 IM：即使 flag 开启也保持旧路径（只写权威，
+                # 投影由 WorkLoop/IM 渠道自己的契约负责，R8 再迁移）。
+                use_message_store=False,
             )
-            yield self._build_queued_sse(actual_user_input, session, effective_channel)
+            yield self._build_queued_sse(
+                actual_user_input, session, effective_channel,
+                run_id=(_im_run or {}).get("run_id"),
+                client_request_id=(_im_run or {}).get("client_request_id"),
+            )
             return
+
+        # R5b：附件在**写用户消息之前**构建（新路径要把它作为用户消息的必要投影字段，
+        # 与 ChatService 旧路径稍后写入的 ``ChatHistory.attachments`` 逐字段一致）。
+        chat_attachments = []
+        if image_url and vfs_path:
+            chat_attachments.append(Attachment(type="image", url=vfs_path, image_data_url=_image_data_url))
+
+        # R5b：同一请求只走一条路（flag 二选一）—— 开启时把**请求 session** 注入
+        # ChatService，由它用同一个 MessageStore 写 assistant 批的权威 + 投影，
+        # 不再自建 ``get_session()`` 造成「同一请求两个事务各写一半」。
+        _ms_active = getattr(self, "_message_store_active", False)
+
+        # 把**已解析**的 flag 原样下传（不让 ChatService 再读环境变量，避免两边
+        # 解析出不同结论而变成「web 走旧路径 + ChatService 走新路径」的双写）。
+        _ms_enabled = bool(getattr(self, "_message_store_enabled", False))
 
         # 调用统一的 ChatService，并把请求 channel/session 原样透传。
         chat_service = ChatService(
             agent_hash=self.agent_hash,
             channel=effective_channel,
             session_id=session.session_id,
+            message_store=_ms_enabled,
+            message_store_session=(self.db if _ms_active else None),
         )
+
+        # R5c / R6 接线：Runner 注入的 RunBudgetLedger 由 supervisor 持有并在结束时
+        # 先 close 再 finish_run；ChatService 复用**同一本账**（不重复分配预算），
+        # 这样模型/工具/child/后台任务的花费都归到本次 run。
+        if budget_ledger is not None:
+            chat_service._run_budget_ledger = budget_ledger
+            chat_service.run_id = (accepted or {}).get("run_id")
 
         # 从 ConversationSession 加载“本轮之前”的历史消息并注入 ChatContext。
         if session_messages:
@@ -545,36 +903,73 @@ class WebChannelService:
         logger.info(f"[FeClaw] history_loaded_from_session=True (session={session.session_id}, messages={len(session_messages)})")
 
         # 历史装载完成后才持久化当前用户消息，确保模型只接收一次本轮输入。
-        self.add_message(
-            session,
-            "user",
-            user_input,
-            images=persisted_images,
-            files=persisted_files,
-        )
+        # 新路径返回 AppendResult（权威 + 投影的真实结果），旧路径返回 None。
+        try:
+            user_result = self.add_message(
+                session,
+                "user",
+                user_input,
+                images=persisted_images,
+                files=persisted_files,
+                projection_attachments=(chat_attachments if _ms_active else None),
+            )
+        except MessageStoreConflictExhausted:
+            # 409 领域信号：用户消息没有写入（整笔回滚），**不进模型**，
+            # 但仍按 T05 契约给出「一个 error + 恰好一个终止 DONE」，
+            # 绝不静默继续到下载/OCR/模型。
+            _conflict_payload = {
+                "code": "REVISION_CONFLICT",
+                "message": "会话正在被并发写入，本次请求未保存，可重试。",
+                "error_code": "revision_conflict",
+                "retryable": True,
+            }
+            yield f"event: error\ndata: {json.dumps(_conflict_payload, ensure_ascii=False)}\n\n"
+            yield (
+                "event: done\ndata: "
+                + json.dumps({
+                    "session_id": session.session_id,
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                    "outcome": "failed",
+                    "error_code": "revision_conflict",
+                    "retryable": True,
+                    "history_persisted": False,
+                }, ensure_ascii=False)
+                + "\n\n"
+            )
+            return
 
         full_response = ""
         usage = {"input_tokens": 0, "output_tokens": 0}
         tool_calls: List[Dict[str, Any]] = []
 
-        # 构建 ChatInput（新签名，含附件信息）
-        chat_attachments = []
-        if image_url and vfs_path:
-            chat_attachments.append(Attachment(type="image", url=vfs_path, image_data_url=_image_data_url))
+        # R3b / T05：SSE 终止 DONE 透传与稳定工具调用 ID。
+        #   - 每次流最多一个终止 DONE：由本函数**统一在流结束后发一次**，
+        #     ChatService 的 DONE 只贡献 metadata/usage，不在这里直接 return。
+        #   - 遇 ERROR 不再 return：记录首个已知失败，继续消费到终止 DONE，
+        #     已流出的 token 全部保留（partial 不被删除）。
+        #   - ERROR 后的 DONE 不得把已知失败翻成 succeeded。
+        known_failure: Optional[Dict[str, Any]] = None   # 首个失败 ERROR 的终态
+        final_done_meta: Optional[Dict[str, Any]] = None  # 第一个 DONE 的 metadata
+        saw_done = False
 
         async for event in chat_service.chat(input=ChatInput(text=actual_user_input, attachments=chat_attachments)):
+            _evt_meta = event.metadata or {}
             if event.type == ChatEventType.TEXT:
                 # 真正的流式：直接输出每个 token
                 full_response += event.content
                 yield f"event: token\ndata: {json.dumps({'content': event.content}, ensure_ascii=False)}\n\n"
-            
+
             elif event.type == ChatEventType.PRE_TOOL:
                 # 工具调用前的思考（可选显示）
                 yield f"event: thinking\ndata: {json.dumps({'content': event.content}, ensure_ascii=False)}\n\n"
-            
+
             elif event.type == ChatEventType.TOOL_CALL:
-                # Web 协议要求每次工具调用都有稳定 ID，供 tool_result 和历史记录关联。
-                tool_call_id = uuid.uuid4().hex
+                # R3b / T05：直接使用 provider/executor 的 stable logical call id
+                # （ChatService 经 metadata 透传），Web 不再另造 uuid4。
+                # 旧事件流无来源 id 时用一个确定性 legacy id 兜底，保证
+                # tool_call ↔ tool_result 仍能关联，且不引入随机 UUID。
+                _source_id = _evt_meta.get("tool_call_id") or ""
+                tool_call_id = _source_id or f"legacy-{len(tool_calls)}"
                 tool_call = {
                     "id": tool_call_id,
                     "name": event.tool_name or "",
@@ -593,18 +988,27 @@ class WebChannelService:
                 yield f": flush {' ' * 2048}\n\n"
 
             elif event.type == ChatEventType.TOOL_RESULT:
-                # 优先关联最近一个同名且尚未完成的调用。
-                matched_call = next(
-                    (
-                        call for call in reversed(tool_calls)
-                        if call["status"] == "pending"
-                        and (not event.tool_name or call["name"] == event.tool_name)
-                    ),
-                    None,
-                )
+                # 优先用来源 id 精确关联到对应 tool_call；旧事件流再退回
+                # 「最近一个同名且未完成」的匹配。绝不另造随机 UUID。
+                _source_id = _evt_meta.get("tool_call_id") or ""
+                matched_call = None
+                if _source_id:
+                    matched_call = next(
+                        (call for call in tool_calls if call["id"] == _source_id),
+                        None,
+                    )
+                if matched_call is None:
+                    matched_call = next(
+                        (
+                            call for call in reversed(tool_calls)
+                            if call["status"] == "pending"
+                            and (not event.tool_name or call["name"] == event.tool_name)
+                        ),
+                        None,
+                    )
                 if matched_call is None:
                     matched_call = {
-                        "id": uuid.uuid4().hex,
+                        "id": _source_id or f"legacy-{len(tool_calls)}",
                         "name": event.tool_name or "",
                         "args": None,
                         "status": "pending",
@@ -618,13 +1022,18 @@ class WebChannelService:
                     'tool_call_id': matched_call['id'],
                 }, ensure_ascii=False)
                 yield f"event: pipeline\ndata: {_pipe_data_7}\n\n"
-            
+
             elif event.type == ChatEventType.DONE:
-                usage = {
-                    "input_tokens": event.metadata.get("input_tokens", 0),
-                    "output_tokens": event.metadata.get("output_tokens", 0)
-                }
-            
+                # ChatService 级终止 DONE：只记录，不在此 return/发事件。
+                # 后续重复的 DONE 一律吸收，保证「每次流最多一个终止 DONE」。
+                if not saw_done:
+                    saw_done = True
+                    final_done_meta = dict(_evt_meta)
+                    usage = {
+                        "input_tokens": _evt_meta.get("input_tokens", 0),
+                        "output_tokens": _evt_meta.get("output_tokens", 0),
+                    }
+
             elif event.type == ChatEventType.KEEPALIVE:
                 # 心跳注释（加填充字节强制触发 CDN flush）
                 yield ": keepalive " + ("x" * 1024) + "\n\n"
@@ -632,40 +1041,85 @@ class WebChannelService:
             elif event.type == ChatEventType.PIPELINE:
                 # 流水线状态更新
                 payload = {'content': event.content}
-                if event.metadata:
-                    payload['result_preview'] = event.metadata.get('result_preview', '')
-                    payload['query'] = event.metadata.get('query', '')
-                    payload['tool'] = event.metadata.get('tool', '')
-                    payload['done'] = event.metadata.get('done', False)
-                    payload['error'] = event.metadata.get('error', False)
+                if _evt_meta:
+                    payload['result_preview'] = _evt_meta.get('result_preview', '')
+                    payload['query'] = _evt_meta.get('query', '')
+                    payload['tool'] = _evt_meta.get('tool', '')
+                    payload['done'] = _evt_meta.get('done', False)
+                    payload['error'] = _evt_meta.get('error', False)
                 yield f"event: pipeline\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
             elif event.type == ChatEventType.SEARCH_PROGRESS:
                 # 搜索结果的流式内容
                 payload = {'content': event.content}
-                if event.metadata:
-                    payload['query'] = event.metadata.get('query', '')
-                    payload['tool'] = event.metadata.get('tool', '')
+                if _evt_meta:
+                    payload['query'] = _evt_meta.get('query', '')
+                    payload['tool'] = _evt_meta.get('tool', '')
                 yield f"event: search_progress\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
             elif event.type == ChatEventType.REASONING:
                 # 深度思考推理过程
                 yield f"event: reasoning\ndata: {json.dumps({'content': event.content}, ensure_ascii=False)}\n\n"
-            
-            elif event.type == ChatEventType.ERROR:
-                yield f"event: error\ndata: {json.dumps({'code': 'LLM_ERROR', 'message': event.error_message}, ensure_ascii=False)}\n\n"
-                return
-        
-        # 保存 AI 回复及结构化工具调用，供 session detail 完整恢复。
-        self.add_message(
-            session,
-            "assistant",
-            full_response,
-            tool_calls=tool_calls or None,
-        )
 
-        # 返回完成事件
-        yield f"event: done\ndata: {json.dumps({'session_id': session.session_id, 'usage': usage}, ensure_ascii=False)}\n\n"
+            elif event.type == ChatEventType.ERROR:
+                # R3b / T05：ERROR 不再是流的终点。透传新字段（旧字段
+                # code/message 保留，旧客户端忽略未知字段不崩），记录首个
+                # 已知失败，然后继续消费到终止 DONE。
+                err_payload = {"code": "LLM_ERROR", "message": event.error_message}
+                for _k in ("outcome", "error_code", "retryable", "history_persisted"):
+                    if _k in _evt_meta:
+                        err_payload[_k] = _evt_meta[_k]
+                yield f"event: error\ndata: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                if known_failure is None and _evt_meta.get("outcome") in _FAILED_OUTCOMES:
+                    known_failure = {
+                        "outcome": _evt_meta["outcome"],
+                        "error_code": _evt_meta.get("error_code"),
+                        "retryable": bool(_evt_meta.get("retryable", True)),
+                    }
+
+        # 保存 AI 回复及结构化工具调用，供 session detail 完整恢复。
+        # 失败/部分完成时不删除已聚合的 full_response（保留部分回答）。
+        #
+        # R5b：新路径下 assistant 批的**权威 + 投影**已由 ChatService 用同一个
+        # MessageStore / 请求 session 写过（见 chat_service._save_conversation），
+        # 这里**绝不再写一次**（否则就是双写、并在权威里留下重复 assistant）。
+        if not _ms_active:
+            self.add_message(
+                session,
+                "assistant",
+                full_response,
+                tool_calls=tool_calls or None,
+            )
+
+        # 统一的唯一终止 DONE：新增字段只追加，不删旧字段（session_id/usage）。
+        # 即便 ChatService 因早期失败（如配额耗尽）未发 DONE，也在这里补一个，
+        # 保证客户端总能收到恰好一个终止 DONE，不会断流。
+        dm = final_done_meta or {}
+        done_payload: Dict[str, Any] = {
+            "session_id": session.session_id,
+            "usage": usage,
+            "outcome": (known_failure["outcome"] if known_failure
+                        else dm.get("outcome", "succeeded")),
+            # 已知失败时绝不宣称已保存；否则按真实持久化结果合成：
+            # 新路径要求「用户消息批」与「assistant 批」都达契约（覆盖 DONE 边界）。
+            "history_persisted": compose_history_persisted(
+                known_failure=known_failure,
+                done_meta=dm,
+                user_persisted=(getattr(user_result, "history_persisted", None)
+                                if _ms_active else None),
+            ),
+        }
+        _error_code = (known_failure or {}).get("error_code") or dm.get("error_code")
+        if _error_code is not None:
+            done_payload["error_code"] = _error_code
+        if _run_id:
+            # R5b：终止 DONE 追加 run_id（新增字段，旧客户端忽略不崩）。
+            done_payload["run_id"] = _run_id
+        if known_failure is not None:
+            done_payload["retryable"] = known_failure.get("retryable", True)
+        elif "retryable" in dm:
+            done_payload["retryable"] = dm["retryable"]
+        yield f"event: done\ndata: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
 
     def get_or_create_session(
         self,
@@ -712,6 +1166,24 @@ class WebChannelService:
         self.db.refresh(session)
 
         return session
+
+    def _refresh_session_snapshot(self, session) -> None:
+        """（P0-1）进入会话锁后重读权威行，避免用「等锁之前」的陈旧 messages。
+
+        单会话串行化只保证「不会同时有第二个写者」，不保证本请求 ORM identity
+        map 里的 ``messages`` 是最新值（路由的 session 校验会先读一次）。刷新失败
+        时退化为现有快照，不阻断本轮（真正的写库仍以 ``add_message`` 为准）。
+        """
+        refresh = getattr(self.db, "refresh", None)
+        if refresh is None:
+            return
+        try:
+            refresh(session)
+        except Exception as exc:  # noqa: BLE001 - 刷新失败不阻断本轮
+            logger.warning(
+                "[FeClaw] refresh session before snapshot failed (session=%s): %s",
+                getattr(session, "session_id", None), exc,
+            )
     
     def _parse_messages(self, messages_json: str) -> list:
         """安全解析消息 JSON"""
@@ -798,8 +1270,23 @@ class WebChannelService:
         images: Optional[List[Dict[str, Any]]] = None,
         files: Optional[List[Dict[str, Any]]] = None,
         tool_calls: Optional[List[Dict[str, Any]]] = None,
-    ) -> None:
-        """添加消息，并完整保留附件与工具调用等结构化字段。"""
+        projection_attachments: Optional[List[Any]] = None,
+        projection_meta: Optional[Dict[str, Any]] = None,
+        use_message_store: Optional[bool] = None,
+    ) -> Any:
+        """添加消息，并完整保留附件与工具调用等结构化字段。
+
+        返回：旧路径返回 ``None``（逐字保持既有行为，调用方无需改）；新路径
+        （``_message_store_active``）返回 :class:`services.message_store.AppendResult`，
+        其中 ``history_persisted`` 是权威 + 必要投影的真实持久化结果。
+
+        两条路径**同一请求只能走一条**（flag 二选一），绝不双写：
+
+        * 旧路径：只把消息追加进 ``ConversationSession.messages``（权威），投影仍由
+          ``ChatService._save_conversation`` 用自己的 session 写（R5b 之前的行为）。
+        * 新路径：同一个请求 ``self.db`` 事务内写权威 + 必要投影（``ChatHistory``），
+          用 ``revision`` CAS 防丢；冲突抛 ``MessageStoreConflictExhausted``（路由可 409）。
+        """
         if isinstance(message_or_role, dict):
             source = message_or_role
             message: Dict[str, Any] = {
@@ -823,12 +1310,39 @@ class WebChannelService:
             if tool_calls is not None:
                 message["tool_calls"] = tool_calls
 
+        _active = (getattr(self, "_message_store_active", False)
+                   if use_message_store is None else bool(use_message_store))
+        if _active:
+            record = MessageRecord(
+                role=message["role"],
+                content=message["content"],
+                timestamp=message.get("timestamp"),
+                images=message.get("images"),
+                files=message.get("files"),
+                tool_calls=message.get("tool_calls"),
+                meta=projection_meta,
+                attachments=projection_attachments,
+            )
+            return self._message_store.append_with_retry(
+                session=self.db,
+                session_id=session.session_id,
+                records=[record],
+                # classic 会话的 channel 列刻意留空（渠道在 topic 前缀），
+                # 投影渠道必须用请求渠道，否则历史行会从 web 静默变成 NULL。
+                channel=self.channel,
+                max_attempts=5,
+            )
+
+        # P0：``messages`` 列在 MySQL 上是 MEDIUMTEXT（16MB），不再受旧 TEXT 64KB
+        # 上限约束（超过即 1406 整笔回滚）。这里仍是**整段 JSON 全量重写**，写放大
+        # 约 O(n²)；按消息分表 / 按 seq 追加是后续独立迁移（见 message_store 模块注释）。
         messages = self._parse_messages(session.messages)
         messages.append(message)
         session.messages = json.dumps(messages, ensure_ascii=False)
         session.message_count = len(messages)
         session.updated_at = datetime.utcnow()
         self.db.commit()
+        return None
 
     # ========== IM Agent IRQ 路由 ==========
 
@@ -840,38 +1354,17 @@ class WebChannelService:
         ).first()
         return bool(agent and getattr(agent, "agent_mode", "classic") == "im")
 
-    def _build_queued_sse(self, user_input: str, session, channel: str) -> str:
+    def _build_queued_sse(self, user_input: str, session, channel: str, *,
+                          run_id: Optional[str] = None,
+                          deduplicated: bool = False,
+                          client_request_id: Optional[str] = None) -> str:
         """构造 IM Agent 占位 SSE 事件并投递 IRQ。
 
         - 前端 SSE 流立刻以 queued 事件结束
         - WorkLoop 异步处理 IRQ，处理完后通过 WebSocket push 回前端
+        - R8b：``deduplicated=True`` 表示同 client_request_id 的重复请求命中已有
+          run —— **不再写用户消息、不再投递 IRQ**，只把 run_id 告诉客户端。
         """
-        from services.interrupt_controller import (
-            InterruptController,
-            Interrupt,
-            InterruptType,
-            Priority,
-        )
-
-        ic = InterruptController.instance()
-        ic.dispatch(Interrupt(
-            irq_type=InterruptType.MESSAGE,
-            agent_hash=self.agent_hash,
-            priority=Priority.HIGH,
-            payload={
-                "channel": channel,
-                "user_id": self.user_id,
-                "agent_hash": self.agent_hash,
-                "session_id": session.session_id,
-                "msg_id": None,
-                "trigger_content": user_input[:1000],
-                "trigger_sender": "用户",
-            },
-        ))
-        logger.info(
-            f"[WebChannel] IM Agent IRQ 投递 agent={self.agent_hash} "
-            f"user={self.user_id} session={session.session_id}"
-        )
         payload = {
             "status": "queued",
             "agent_hash": self.agent_hash,
@@ -879,7 +1372,125 @@ class WebChannelService:
             "session_id": session.session_id,
             "message": "IM Agent 收到消息，将在 WorkLoop 中异步处理。回复将通过 WebSocket 推送。",
         }
+        if run_id:
+            payload["run_id"] = run_id
+        if client_request_id:
+            payload["client_request_id"] = client_request_id
+        if deduplicated:
+            payload["deduplicated"] = True
+            return f"event: queued\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        from services.interrupt_controller import (
+            InterruptController,
+            Interrupt,
+            InterruptType,
+            Priority,
+        )
+
+        irq_payload = {
+            "channel": channel,
+            "user_id": self.user_id,
+            "agent_hash": self.agent_hash,
+            "session_id": session.session_id,
+            "msg_id": None,
+            "trigger_content": user_input[:1000],
+            "trigger_sender": "用户",
+        }
+        if run_id:
+            # R8b：durable 接受的 run 绑定到 IRQ 来源（供 Runner/WorkLoop claim 与
+            # interrupt_records 的 run 维度去重）；旧路径（无 run）不新增字段。
+            irq_payload["run_id"] = run_id
+        ic = InterruptController.instance()
+        ic.dispatch(Interrupt(
+            irq_type=InterruptType.MESSAGE,
+            agent_hash=self.agent_hash,
+            priority=Priority.HIGH,
+            payload=irq_payload,
+        ))
+        logger.info(
+            f"[WebChannel] IM Agent IRQ 投递 agent={self.agent_hash} "
+            f"user={self.user_id} session={session.session_id} run={run_id}"
+        )
         return f"event: queued\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def _im_durable_accept(self, *, channel: str, session_id: Optional[str],
+                           client_request_id: Optional[str], user_input: str,
+                           image_url: Optional[str] = None,
+                           file_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """IM 分支的 durable 接受（先落 run，再 add_message / dispatch）。
+
+        返回 ``{"run_id", "created", "state", "client_request_id"}``；未启用
+        （flag 关闭 / 没有 client_request_id）返回 ``None`` ⇒ 旧路径逐字不变。
+        同 ID 异 payload 抛 :class:`ImAcceptConflict`（由调用方在流内转成
+        error + 终止 DONE，绝不进模型/IRQ）。接受失败（库不可用）返回 None 并记
+        error：宁可退化旧路径也不丢用户消息（去重能力随之降级，见未验证项）。
+        """
+        if not client_request_id or not im_durable_accept_enabled():
+            return None
+        request_id = str(client_request_id).strip()
+        if not request_id:
+            return None
+        request_payload = {
+            "channel": channel,
+            "content": user_input,
+            "file": file_path,
+            "image_digest": (
+                hashlib.sha256(str(image_url).encode("utf-8")).hexdigest()
+                if image_url else None
+            ),
+        }
+        from services.execution_store import ExecutionStore, RequestConflict
+
+        try:
+            store = ExecutionStore(_ledger_session_factory)
+            accepted = store.accept_run(
+                user_id=self.user_id,
+                agent_hash=self.agent_hash,
+                channel=channel,
+                client_request_id=request_id,
+                request_payload=request_payload,
+                session_id=session_id,
+            )
+        except RequestConflict as exc:
+            raise ImAcceptConflict(
+                f"client_request_id={request_id} 已用于不同 payload") from exc
+        except Exception as exc:  # noqa: BLE001 - 接受失败不丢用户消息
+            logger.error(
+                "[WebChannel:IM] durable accept 失败，退化旧路径（不丢消息）: %s", exc,
+                exc_info=True,
+            )
+            return None
+        logger.info(
+            "[WebChannel:IM] durable accept agent=%s channel=%s run=%s created=%s",
+            self.agent_hash, channel, accepted.run_id, accepted.created,
+        )
+        return {
+            "run_id": accepted.run_id,
+            "created": bool(accepted.created),
+            "state": accepted.state,
+            "client_request_id": accepted.client_request_id,
+        }
+
+    def _im_conflict_sse(self, session) -> str:
+        """同 client_request_id 异 payload：流内 error + 恰好一个终止 DONE。"""
+        payload = {
+            "code": "REQUEST_CONFLICT",
+            "message": "client_request_id 已用于不同内容的请求，本次未执行。",
+            "error_code": "client_request_id_conflict",
+            "retryable": False,
+        }
+        done = {
+            "session_id": getattr(session, "session_id", None),
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+            "outcome": "failed",
+            "error_code": "client_request_id_conflict",
+            "retryable": False,
+            "history_persisted": False,
+        }
+        return (
+            f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            f"event: done\ndata: {json.dumps(done, ensure_ascii=False)}\n\n"
+        )
 
     # ========== Gen 2 (IM Agent) Channel-Driven Stream ==========
 
@@ -949,6 +1560,7 @@ class WebChannelService:
         image_url: Optional[str] = None,
         file_path: Optional[str] = None,
         file_name: Optional[str] = None,
+        client_request_id: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Gen 2 (IM Agent) Channel-Driven 流式聊天
@@ -970,7 +1582,45 @@ class WebChannelService:
         # 1. 按 (agent_hash, channel) 取/建会话
         session = self.get_or_create_im_session(channel)
 
-        # 2. 图片/文件预处理（与经典路径同源，未来可下沉复用）
+        # 2. R8b：durable 接受（先落 run 再下载/写消息/投递）。缺省（flag 关闭或
+        #    没有 client_request_id）返回 None ⇒ 旧路径逐字不变。
+        #    启用前必须由 R9 提供 run 的 claim/finish；否则 run 会停在 queued。
+        try:
+            im_run = self._im_durable_accept(
+                channel=channel,
+                session_id=session.session_id,
+                client_request_id=client_request_id,
+                user_input=user_input,
+                image_url=image_url,
+                file_path=file_path,
+            )
+        except ImAcceptConflict:
+            yield self._im_conflict_sse(session)
+            return
+        if im_run is not None and not im_run["created"]:
+            # 幂等命中：不重复写用户消息、不重复投递 IRQ。
+            queued = {
+                "status": "queued",
+                "agent_hash": self.agent_hash,
+                "channel": channel,
+                "session_id": session.session_id,
+                "run_id": im_run["run_id"],
+                "client_request_id": im_run["client_request_id"],
+                "deduplicated": True,
+                "message": "该请求已接受并投递，本次不重复执行。",
+            }
+            yield f"event: queued\ndata: {json.dumps(queued, ensure_ascii=False)}\n\n"
+            yield (
+                "event: done\ndata: "
+                + json.dumps({"session_id": session.session_id, "usage": {},
+                              "run_id": im_run["run_id"],
+                              "deduplicated": True}, ensure_ascii=False)
+                + "\n\n"
+            )
+            return
+
+        # 3. 图片/文件预处理（与经典路径同源，未来可下沉复用）。
+        #    放在 durable 接受之后：接受失败/冲突时不做下载与 VFS 写入。
         actual_user_input = user_input
         vfs_path = None
         if image_url:
@@ -991,7 +1641,7 @@ class WebChannelService:
                     f"【图片上传失败】\n\n{user_input}" if user_input else "【图片上传失败】"
                 )
 
-        # 3. 记录用户消息到会话，保留附件结构化元数据。
+        # 4. 记录用户消息到会话，保留附件结构化元数据。
         self.add_message(
             session,
             "user",
@@ -1004,28 +1654,32 @@ class WebChannelService:
             ),
         )
 
-        # 4. 投递 IRQ → Coprocessor WorkLoop（不调用 ChatService 直接 chat）
+        # 5. 投递 IRQ → Coprocessor WorkLoop（不调用 ChatService 直接 chat）
+        irq_payload = {
+            "channel": channel,
+            "user_id": self.user_id,
+            "agent_hash": self.agent_hash,
+            "session_id": session.session_id,
+            "msg_id": None,
+            "trigger_content": actual_user_input[:1000],
+            "trigger_sender": "用户",
+        }
+        if im_run is not None:
+            irq_payload["run_id"] = im_run["run_id"]
         ic = InterruptController.instance()
         ic.dispatch(Interrupt(
             irq_type=InterruptType.MESSAGE,
             agent_hash=self.agent_hash,
             priority=Priority.HIGH,
-            payload={
-                "channel": channel,
-                "user_id": self.user_id,
-                "agent_hash": self.agent_hash,
-                "session_id": session.session_id,
-                "msg_id": None,
-                "trigger_content": actual_user_input[:1000],
-                "trigger_sender": "用户",
-            },
+            payload=irq_payload,
         ))
         logger.info(
             f"[WebChannel:IM] IRQ dispatched agent={self.agent_hash} "
-            f"channel={channel} user={self.user_id} session={session.session_id}"
+            f"channel={channel} user={self.user_id} session={session.session_id} "
+            f"run={(im_run or {}).get('run_id')}"
         )
 
-        # 5. SSE 流：返回 queued 占位 + done 终止
+        # 6. SSE 流：返回 queued 占位 + done 终止
         queued_payload = {
             "status": "queued",
             "agent_hash": self.agent_hash,
@@ -1033,5 +1687,11 @@ class WebChannelService:
             "session_id": session.session_id,
             "message": "IM Agent 收到消息，将在 WorkLoop 中异步处理。回复将通过 WebSocket 推送。",
         }
+        if im_run is not None:
+            queued_payload["run_id"] = im_run["run_id"]
+            queued_payload["client_request_id"] = im_run["client_request_id"]
         yield f"event: queued\ndata: {json.dumps(queued_payload, ensure_ascii=False)}\n\n"
-        yield f"event: done\ndata: {json.dumps({'session_id': session.session_id, 'usage': {}}, ensure_ascii=False)}\n\n"
+        done_payload = {"session_id": session.session_id, "usage": {}}
+        if im_run is not None:
+            done_payload["run_id"] = im_run["run_id"]
+        yield f"event: done\ndata: {json.dumps(done_payload, ensure_ascii=False)}\n\n"

@@ -43,6 +43,25 @@ class Settings(BaseSettings):
     # 数据库 URL
     DATABASE_URL: str = "mysql+pymysql://root:@localhost:3306/FeClaw"
 
+    # ─── DB 连接池（F3：先止血，再谈长调用）───────────────────────────────
+    # 真机实测（notes/refactor/verify/stream-slots/REPORT.md §2.3(c) / soak-06）：
+    # 40 连发里 7 条精确 30.0s、14 次
+    # ``QueuePool limit of size 5 overflow 10 reached, connection timed out,
+    # timeout 30.00``、7 个 run 以 ``runner_crashed`` 结束。用户体感是「发出去
+    # 30s 没 token」，但根因是 **DB 连接池排队**，不是 LLM 超时。
+    #
+    # SQLAlchemy 默认 pool_size=5 / max_overflow=10 / pool_timeout=30s。实测后台
+    # 并发峰值 8 条（记忆/画像/反思/统计）+ 前台 chat 与 runner 的短会话就把
+    # 15 条连接耗干，于是后来者排满 30s 才失败。
+    #   * pool_size 5 → 10：把「后台 8 条并发 + 前台」的稳态装得下（5+10=15
+    #     已实测不够；10+20=30 留出 2 倍余量，且远低于 MySQL 默认
+    #     max_connections=151）；
+    #   * pool_timeout 30 → 10：池满时 10s 就有界失败（run 记 failed、前端可重试），
+    #     不再让用户空等 30s，也不再拖到大模型侧超时之后。
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 20
+    DB_POOL_TIMEOUT: float = 10.0
+
     # LLM 配置
     ZHIPU_API_KEY: str = ""
     DEEPSEEK_API_KEY: str = ""
@@ -79,6 +98,52 @@ class Settings(BaseSettings):
     FALLBACK_LLM_PROVIDER: str = "zhipuai"  # 主 LLM 失败时 fallback 的提供商，空 = 不启用 fallback
     FALLBACK_LLM_MODEL: str = "glm-4.7"
     DEFAULT_RECOGNITION_MODEL: str = "glm-4.6v"
+
+    # ─── LLM 请求超时 / 应用层并发闸（S-1：上游无超时挂起的兜底）────────
+    # 为什么需要：httpcore 的 HTTP/2 ``_max_streams_semaphore.acquire()`` **不在任何
+    # httpx timeout 内**（连接池 pool=10s 只包 wait_for_connection）。服务端
+    # MAX_CONCURRENT_STREAMS=100 一旦被「开了不结束」的流占满，第 101 个请求就会
+    # 永久卡住：没有 socket 活动、没有 read timeout、事件循环完全空闲。
+    # 以下四个配置把「永久」降级为「有界失败」，并让应用层并发永远够不到 100。
+    # 整体墙钟上限（秒，含连接建立 + 流式消费全程）。<=0 = 不设上限（不推荐）。
+    LLM_REQUEST_TIMEOUT: float = 300.0
+    # 流式请求相邻两块数据之间的最大静默（秒）。<=0 = 不设空闲上限。
+    # 独立的读数上限：整体 300s 内也可能中途卡死 200s，只在「无数据」时兜底。
+    LLM_STREAM_IDLE_TIMEOUT: float = 120.0
+    # 应用层并发 LLM 请求上限（自建信号量）。必须显著小于 httpcore 的
+    # MAX_CONCURRENT_STREAMS(100)；<=0 = 关闭闸门。
+    LLM_MAX_CONCURRENT_REQUESTS: int = 20
+    # 等待并发槽位的上限（秒）；超时后快速失败 ``llm_concurrency_limited``，
+    # 绝不无限排队。<0 = 不设上限。
+    LLM_CONCURRENCY_WAIT_TIMEOUT: float = 30.0
+    # ─── 半死连接发现 / 共享 client 重建（L-3：卡死后连接没被丢弃）──────────
+    # 真机实测：每 4–5 条顺序对话必现 120s `llm_stream_timeout`，卡住时上游
+    # socket Recv-Q 恒定不读、Send-Q=0，超时后**下一条也 120s 失败**，再下一条
+    # 才恢复（每次事故 ≈ 2×120s）。根因是共享 httpx client（http2=True、连接
+    # 复用）里的一条半死连接被后续请求继续复用。
+    #
+    # 只包 ``client.send()``（等响应头 / 等 HTTP/2 流槽位）的短超时（秒），
+    # 必须显著小于 ``LLM_STREAM_IDLE_TIMEOUT``（120s）：
+    # 空闲上限是给「长回答块间静默」留的，不能用来发现半死连接。
+    # <=0 = 关闭短超时（回落到 min(整体剩余, 空闲上限)）。
+    LLM_STREAM_CONNECT_TIMEOUT: float = 30.0
+    # 连续多少次「连接层」失败后强制丢弃并重建共享 client。
+    # 1（默认）= 每次超时/传输异常立即重建（一条半死连接不该等到下一次事故）；
+    # N>1 = 连续 N 次才重建；<=0 = 只做有界失败、不重建（不推荐）。
+    LLM_CLIENT_REBUILD_AFTER_TIMEOUTS: int = 1
+    # ─── F1：响应头超时后的「同一请求内换连接重试一次」───────────────────
+    # 根因结论（notes/refactor/verify/stream-slots/REPORT.md §4.1/§5 F1）：
+    # 120s 超时的形态是「请求已发出、上游没回响应头」，几乎必然是一次性的
+    # 僵尸连接/网络抖动。此时丢弃半死 client 后用**新 client**在同一请求内
+    # 重试一次，远好于让用户直接吃一次 30s 失败。
+    #   * 只对 send 阶段生效（由 LLM_STREAM_CONNECT_TIMEOUT 判定）；
+    #   * 已经产出 token 后的空闲超时**永不重试**（会造成重复输出）；
+    #   * 只重试一次，避免把等待/费用放大成 N 倍。
+    # 1（默认）= 开启；<=0 = 关闭（回到「直接失败 + 重建」）。
+    LLM_STREAM_HEADER_RETRY: int = 1
+    # 重试前至少要剩下的整体预算（秒）：不够就不重试，避免「两次超时」比
+    # 一次失败更糟。仅当 LLM_REQUEST_TIMEOUT > 0 时有意义。
+    LLM_STREAM_HEADER_RETRY_MIN_REMAINING: float = 1.0
 
     # OAuth / OIDC Client 配置
     # 默认使用 FirstEntrancePlatform 兼容路径，可覆盖以接入任意 OIDC Provider
@@ -120,6 +185,36 @@ class Settings(BaseSettings):
 
     # 向量存储后端: "cos"（腾讯云）或 "numpy"（本地回退）
     VECTOR_STORAGE_BACKEND: str = "numpy"
+
+    # ── 语义检索相关度下限 / 索引线程（refactor fix-index-thread）──
+    # rerank 之后的**最终**相关度下限。实测（knowledge 模块 e2e）：完全不相关
+    # 的查询 top rerank ≈ 0.417，相关查询 ≈ 0.746。旧实现 rerank 后没有下限，
+    # 于是「不相关」也会返回 3 条弱相关结果。<=0 表示关闭该下限。
+    SEARCH_MIN_SCORE: float = 0.45
+    # 索引线程内语义分块的硬超时（秒）。跨事件循环复用 http client 时 httpcore
+    # 会**永久挂起**（不抛异常），`except` 兜不住，必须由 asyncio.wait_for 兜底；
+    # 到点回退非语义（Markdown/段落）分块，避免索引线程永久停在 running。
+    SEMANTIC_CHUNK_TIMEOUT: float = 60.0
+    # 上传/PUT 响应同步等待索引终态的上限（秒）。在预算内完成则直接返回
+    # indexed/skipped/error + reason；超时返回 running + 可查询路径（GET /api/file）。
+    INDEX_SYNC_WAIT_SECONDS: float = 1.5
+
+    # ── 独立路径（R1b-B2：Runtime 显式注入；默认值保持现状，生产行为不变）──
+    # 文件锁 SQLite：历史 services/file_locker.py 硬编码 /tmp/feclaw_file_locks.db
+    # （Windows 实测写入 C:\tmp\feclaw_file_locks.db）。它用裸 sqlite3，不走
+    # SQLAlchemy；real_db 的 sys.modules 扫描也扫不到，必须由 Runtime 路径注入。
+    FECLAW_FILE_LOCK_DB: str = "/tmp/feclaw_file_locks.db"
+    # Numpy 向量存储根目录：历史 vector_search_service.py 用 __file__ 派生
+    # <repo>/data/vectors。REPO 根即本文件所在目录。
+    VECTOR_ROOT: str = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data", "vectors"
+    )
+    # 考向独立 SQLite：历史 kaoxiang_models.py / vector_search_service.py 用
+    # __file__ 派生 <repo>/data/kaoxiang.db；Runtime.kaoxiang 与直接 sqlite3
+    # 读取共用同一条路径，别留两套路径。
+    FECLAW_KAOXIANG_DB: str = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data", "kaoxiang.db"
+    )
 
     # TOTP 安全策略
     # Q21/M17：此开关原意是「False=可通过 TOTP 访问任何 Agent」，但自 Q19/C2 起
@@ -269,12 +364,95 @@ class Settings(BaseSettings):
     # 缓存配置
     CACHE_TTL: int = 300  # 搜索结果缓存 TTL（秒）
     TOOL_TIMEOUT: int = 300  # 工具调用超时（秒）
+    # 工具循环整体时限（秒）：一次 run 内所有工具轮次的总时限。与 RunBudget 的
+    # 时间预算（RUN_BUDGET_MAX_SECONDS）同层，**不是**单条工具调用超时（见
+    # TOOL_TIMEOUT）。基线是 120s 硬顶，比 900s 的 run 预算先到，导致预算内可
+    # 跑完的多步工具任务被误判超时；缺省与 run 预算对齐为 900，可用同名环境变量
+    # TOOL_LOOP_TIMEOUT 覆盖。真实生效值还会与 run 时间预算/剩余时间取更小者，
+    # 因此配置得更宽也不会超过一次 run 的时间预算。
+    TOOL_LOOP_TIMEOUT: float = 900.0
     SESSION_CLEANUP_DAYS: int = 7  # 会话历史保留天数
 
     # ─── 上下文 / 压缩限制（P1.1: 魔法数字收口） ───
     CONTEXT_LIMIT_TOKENS: int = 110000          # 触发上下文压缩的 token 阈值
     CONTEXT_COMPACTION_THRESHOLD: float = 0.15   # 压缩后保留比例（group_service 用）
     COMPACTION_MAX_TOKENS: int = 80000           # MessageCompactor 压缩目标 token 数
+
+    # ─── 运行预算 / 截止时间（T07 / R6）──────────────────────────────
+    # 这是「一次 AgentRun」的 RunBudget（模型/tool/token/时间/成本），与群发言轮次
+    # （GroupDispatchPolicy）、检索重试次数（RetryPolicy）是三类不同预算，不得混用。
+    # 缺省给有限值：不允许出现“没有上限的免费任务”。None 表示该维度不限额。
+    RUN_BUDGET_ENABLED: bool = True
+    RUN_BUDGET_MAX_TOOL_CALLS: Optional[int] = 200
+    RUN_BUDGET_MAX_INPUT_TOKENS: Optional[int] = 200000
+    RUN_BUDGET_MAX_OUTPUT_TOKENS: Optional[int] = 65536
+    RUN_BUDGET_MAX_CHILD_RUNS: Optional[int] = 4
+    RUN_BUDGET_MAX_SECONDS: Optional[float] = 900.0
+    # 人民币成本上限：只有配置了可确定单价时才计量；否则不得把成本当 0。
+    RUN_BUDGET_MAX_COST_CNY: Optional[float] = None
+    LLM_PRICE_CNY_PER_1K_INPUT: Optional[float] = None
+    LLM_PRICE_CNY_PER_1K_OUTPUT: Optional[float] = None
+    # 每次模型调用前为 output 预留的保守 token 数（真实 usage 返回后结算释放）。
+    RUN_BUDGET_OUTPUT_RESERVE_TOKENS: int = 2048
+    # 供应商重试失败一次时，无法确认 usage，按输入保守估计记账的 token（不当 0）。
+    RUN_BUDGET_UNKNOWN_RETRY_TOKENS: int = 1024
+    # 子助手（child）的独立收紧上限；父预算更紧时取更小者。
+    RUN_BUDGET_SUBAGENT_MAX_TOOL_CALLS: int = 8
+    RUN_BUDGET_SUBAGENT_MAX_OUTPUT_TOKENS: int = 4096
+
+    # ─── 单进程 Runner（R5c）────────────────────────────────────────────
+    # 开启后：classic Web 的 accept 成功请求由 RunSupervisor claim，并在**独立
+    # asyncio task** 里执行；SSE/WS 只订阅事件（客户端断开只退订，不取消 run）。
+    # **缺省关闭 = 生产行为逐字不变**；与 client_request_id 同时开放才是幂等前提
+    # （方案 §A.10 硬约束）。
+    FECLAW_RUNNER: bool = False
+    # claim 的 lease 秒数（单 claim + 终态 fencing 的租约窗口）。
+    FECLAW_RUNNER_LEASE_SECONDS: float = 60.0
+    # R5d：runner 心跳续租间隔（秒）。None/0 = 按 ``lease / 3`` 自动。
+    RUN_HEARTBEAT_INTERVAL_SEC: Optional[float] = None
+    # R5d：判定「running 但心跳已过期」的阈值（秒）。None/0 = ``lease * 1.5``
+    # （默认略大于 lease）。小于 lease 属危险配置：会把还活着的 run 收成 unknown。
+    RUN_HEARTBEAT_STALE_SEC: Optional[float] = None
+    # R5d：周期回收任务的间隔（秒，默认 60s）。低频只扫 ``running`` 的过期行；
+    # 回收终态固定 ``unknown``（崩溃的 run 无法确认结果，不伪装成功）。
+    RUN_REAPER_INTERVAL_SEC: float = 60.0
+    # S-2：无进展回收阈值（秒）。``running`` 但超过该时长没有任何执行进展
+    # （SSE 事件 / 工具 keepalive）⇒ 收成 ``unknown`` + ``stalled_no_progress``。
+    # 心跳只证明进程活着，不能证明执行有进展 —— 进程内卡死（例如等上游 HTTP/2
+    # 流槽位）时 lease 会一直新鲜，必须用这条独立判据。<=0 = 关闭。
+    RUN_STALL_STALE_SEC: float = 300.0
+
+    # ─── Durable IRQ（R8b）───────────────────────────────────────────────
+    # 开启后：审批/中断通知先落 ``interrupt_records``（pending）再入队/唤醒；
+    # 同一 ``(run_id, approval_id, outcome)`` 的重复通知按唯一键抑制。
+    # **缺省关闭 = 现有进程内通知路径逐字不变**（环境变量同名优先）。
+    FECLAW_DURABLE_IRQ: bool = False
+    # IM 渠道 durable 接受（R8b）：开启且调用方给出 client_request_id 时，
+    # IM 分支先用 ExecutionStore.accept_run 落 run，再投递 IRQ；同 ID 幂等。
+    # **缺省关闭**；启用前必须由 R9 提供 run 的 claim/finish（否则留下 queued 孤儿）。
+    FECLAW_IM_DURABLE_ACCEPT: bool = False
+
+    # ─── ReplyDelivery 外部投递账本（R9 / T09）────────────────────────────
+    # 开启后：外部 push（群/微信/Web/Desktop/cron）在**发送前**先落
+    # ``reply_deliveries``（pending），发送后落 delivered/failed/unknown；同一
+    # ``idempotency_key`` 的第二次入队被抑制、不重复发送。
+    # **缺省关闭 = 现有发送路径逐字不变**（不写库、不多一次 DB 往返）。
+    FECLAW_REPLY_DELIVERY: bool = False
+
+    # ─── cron occurrence 去重（R9 / T09）─────────────────────────────────
+    # 开启后：定时任务按 (task_id, occurrence_at) 幂等 claim（复用
+    # reply_deliveries.idempotency_key），同一 occurrence 只投递一次；错过窗口的
+    # occurrence 不批量补发（只补最近一条宽限内的）。
+    # **缺省关闭 = 现有 cron 行为逐字不变**。注意：APScheduler 当前从未 start，
+    # cron 本来就不会触发；本 flag 只是去重能力的开关，不负责「让 cron 跑起来」。
+    FECLAW_CRON_OCCURRENCE_DEDUP: bool = False
+
+    # ─── 群聊单事务发送（R10a）────────────────────────────────────────────
+    # 开启（且 FECLAW_REPLY_DELIVERY 同时开启）后，群聊 flush 把
+    # 「reply_deliveries pending → GroupMessage → 条件消费 buffer → delivered」
+    # 合并进同一事务；任一步失败整笔回滚。成员分发/回链在 commit 之后。
+    # **缺省关闭 = 旧的三事务路径逐字不变**。
+    FECLAW_GROUP_SEND_SINGLE_TX: bool = False
 
     # 日志配置
     LOG_LEVEL: str = "INFO"
@@ -314,6 +492,20 @@ class Settings(BaseSettings):
     # Q25: 沙箱内存上限（MB）。deploy/helper/helper.c 读这同一个变量，
     # 默认 128MB 对 numpy/matplotlib 不够；helper 硬上限 512MB。
     FECLAW_RLIMIT_MEM_MB: int = 512
+    # VFS 内部 API 的 Unix Domain Socket 路径（沙箱内 seccomp 只放行 AF_UNIX）。
+    # 留空 = 禁用 UDS（仅保留 legacy TCP 回退）。目录不可写时运行时回退到
+    # /tmp/feclaw-vfs.sock。
+    VFS_UDS_PATH: str = "/run/feclaw/vfs.sock"
+    # UDS 防 DoS：每 token 限速（req/s）、进程级总闸、请求体上限、连接上限。
+    VFS_UDS_RATE_LIMIT: int = 200            # 每 token 每秒请求数
+    VFS_UDS_GLOBAL_RATE_LIMIT: int = 1000    # 全进程每秒请求数（兜住无效 token 洪泛）
+    # 0 = 自动：SANDBOX_MAX_FILE_SIZE * 1.4。bootstrap 的 _VFSFileIO.close()
+    # 会把整个文件 base64 后一次性 PUT，100MB 文件的 body ≈ 134MB，不能按 1MB 砍。
+    VFS_UDS_MAX_BODY_BYTES: int = 0
+    VFS_UDS_MAX_CONNECTIONS: int = 64        # uvicorn limit_concurrency
+    # 同时进行的大 body 上传数（>8MB 视为大 body）。每个 100MB 上传在服务端
+    # 解析 JSON 时可能占用数百 MB，必须单独限并发，否则 64 连接可打爆内存。
+    VFS_UDS_MAX_LARGE_UPLOADS: int = 2
 
     # FUSE 文件系统配置
     FUSE_ENABLED: bool = True

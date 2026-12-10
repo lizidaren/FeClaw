@@ -66,6 +66,9 @@ class ReflectionService:
                     tools=get_tool_schemas(),
                     request_type="reflection_check",
                     tool_filter=_reflection_tool_filter,
+                    # F2：反思是后台任务（Session Memory 提取成功后触发），
+                    # 非流式、可能多轮；走独立 http2=False client。
+                    background=True,
                 )
 
                 tool_calls = response.get("tool_calls")

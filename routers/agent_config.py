@@ -16,9 +16,10 @@ from sqlalchemy.orm import Session
 
 from config import settings
 from models.database import get_db, AgentProfile, AgentConfig
-from services.agent_init_service import agent_init_service, DEFAULT_SOUL, DEFAULT_IDENTITY
+from services.agent_init_service import agent_init_service
 from utils.auth import get_current_user, User
 from utils.agent_access import agent_belongs_to_user
+from utils.csrf import csrf_protect
 from services.model_registry import resolve as resolve_model, PROVIDER_META
 
 logger = logging.getLogger(__name__)
@@ -76,7 +77,8 @@ async def generate_persona(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """使用 DeepSeek 生成人格配置内容"""
     # 验证所有权
@@ -162,7 +164,8 @@ async def generate_persona_stream(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """使用 DeepSeek 流式生成人格配置内容，返回 SSE 流"""
     # 验证所有权
@@ -264,54 +267,171 @@ async def generate_persona_stream(
     )
 
 
+# ── S4：Agent 人格配置读取的来源 / 版本语义（FRONTEND-CONTRACT §3.7 / §5.1）──
+# 旧实现：VFS 读失败就用 DEFAULT_SOUL / DEFAULT_IDENTITY 顶上并返回
+# `status:"success"` —— 页面无法区分「默认模板」与「这个 Agent 的真实人格」。
+# 新契约：响应带 `source`（db|env|default|error）与 `revision`；
+#   未配置 → 内容为空 + 明确「未配置」；读取失败 → `source:"error"` + error_code，
+#   两种情况下都**不**把默认人格当作真实内容返回。
+_VFS_ERROR_PREFIX = "Error:"
+# VirtualFileSystem._read_file 把「文件不存在」也编码成 "Error: 文件不存在: <path>"
+# （见 services/virtual_filesystem.py），必须与「读取失败」区分开。
+_VFS_MISSING_MARKERS = ("文件不存在", "路径不存在", "not found", "NoSuchKey", "No such key")
+
+
+def _read_agent_vfs_field(vfs, path: str):
+    """读取一个 VFS 人格字段 → ``(content, source)``。
+
+    source 取值：
+      * ``"vfs"``    —— 读到真实内容（来自 VFS/COS，即权威存储）；
+      * ``"missing"``—— 文件不存在 = 尚未配置（不是错误）；
+      * ``"error"``  —— 读取失败（存储不可用 / 被锁 / 未知错误），必须显式表达。
+    """
+    try:
+        raw = vfs.read_file(path)
+    except Exception as exc:  # noqa: BLE001 - 读取失败必须可表达，不能吞成默认值
+        logger.warning("[agent_config] VFS 读取失败 %s: %s", path, exc)
+        return "", "error"
+    if raw is None:
+        return "", "missing"
+    text = raw if isinstance(raw, str) else str(raw)
+    if text.startswith(_VFS_ERROR_PREFIX):
+        if any(marker in text for marker in _VFS_MISSING_MARKERS):
+            return "", "missing"
+        logger.warning("[agent_config] VFS 返回错误文本 %s: %s", path, text[:200])
+        return "", "error"
+    return text, "vfs"
+
+
+def _read_agent_persona(db: Session, agent_hash: str):
+    """读取 AgentConfig 里的 persona → ``(value, updated_at_iso, source)``。
+
+    与 ``agent_init_service._read_config_db`` 同 key 口径（``agents/{hash}/persona``），
+    但**不吞 DB 异常**：本函数让异常冒到端点，由端点转成 ``source:"error"``
+    （旧路径 `load_agent_persona()` 把 DB 故障与「没配置」都返回 None，无法区分）。
+    """
+    row = db.query(AgentConfig).filter(
+        AgentConfig.key == f"agents/{agent_hash}/persona",
+        AgentConfig.agent_hash == agent_hash,
+    ).first()
+    if row is None:
+        return "", "", "missing"
+    updated_at = row.updated_at.isoformat() if getattr(row, "updated_at", None) else ""
+    return (row.value or ""), updated_at, "db"
+
+
+def _config_revision(parts: dict) -> str:
+    """配置 revision：内容 + 更新时间 的稳定摘要（同一份数据恒等）。"""
+    import hashlib
+
+    blob = json.dumps(parts, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
 @router.get("/api/agent/{agent_hash}/config")
 async def load_agent_config(
     agent_hash: str,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user)
 ):
-    """加载 Agent 配置（soul / identity / user / persona = 全部从 VFS/COS 读取）"""
+    """加载 Agent 配置（soul / identity / user / persona 全部从 VFS/COS + DB 读取）。
+
+    S4 响应契约（旧字段全部保留）::
+
+        {
+          "status": "success" | "error",
+          "ok": bool,
+          "soul": str, "identity": str, "user": str, "persona": str,
+          "source": "db" | "env" | "default" | "error",
+          "sources": {"soul": "vfs|missing|error", "identity": ..., "user": ...,
+                      "persona": "db|missing|error"},
+          "configured": bool,
+          "revision": "<稳定摘要>" | null,
+          "error_code": null | "config_read_error",
+          "message": str
+        }
+
+    * ``source=="default"`` + ``configured==false``：**未配置**（内容为空，
+      不返回 DEFAULT_SOUL/DEFAULT_IDENTITY 冒充真实人格）；
+    * ``source=="error"``：读取失败（DB/VFS 不可用），不是「已生效」；
+    * ``env`` 保留给后续由环境变量提供默认配置的路径（当前不产生）。
+    """
 
     # Verify agent ownership（agent_init_service 已经包含验证）"""
-    _verify_agent_ownership(agent_hash, user, db)
+    agent = _verify_agent_ownership(agent_hash, user, db)
 
     # 从 VFS (COS) 读取 soul/identity/user，AgentConfig 不再维护这些副本
     from services.agent_tools_service import AgentToolsService
     svc = AgentToolsService(agent_hash)
 
-    soul = DEFAULT_SOUL
-    identity = DEFAULT_IDENTITY
-    user_content = ""
+    soul, soul_src = _read_agent_vfs_field(svc.vfs, "/workspace/agent/soul.md")
+    identity, identity_src = _read_agent_vfs_field(svc.vfs, "/workspace/agent/identity.md")
+    user_content, user_src = _read_agent_vfs_field(svc.vfs, "/workspace/agent/user.md")
 
     try:
-        soul_raw = svc.vfs.read_file("/workspace/agent/soul.md")
-        if soul_raw:
-            soul = soul_raw
-    except Exception:
-        pass
+        persona, persona_updated_at, persona_src = _read_agent_persona(db, agent_hash)
+    except Exception as exc:  # noqa: BLE001 - 必须表达成 source="error"，不回落默认值
+        logger.error("[agent_config] 读取 persona 失败 agent=%s: %s", agent_hash, exc)
+        persona, persona_updated_at, persona_src = "", "", "error"
 
-    try:
-        id_raw = svc.vfs.read_file("/workspace/agent/identity.md")
-        if id_raw:
-            identity = id_raw
-    except Exception:
-        pass
+    sources = {
+        "soul": soul_src,
+        "identity": identity_src,
+        "user": user_src,
+        "persona": persona_src,
+    }
+    read_failed = "error" in sources.values()
 
-    try:
-        usr_raw = svc.vfs.read_file("/workspace/agent/user.md")
-        if usr_raw:
-            user_content = usr_raw
-    except Exception:
-        pass
+    content_present = any(
+        text.strip() for text in (soul, identity, user_content, persona)
+    )
+    configured_at = getattr(agent, "configured_at", None)
+    # P1-D4：`configured` 与页面闸门（routers/feclaw_domain._check_agent_configured）
+    # 共用同一个判据，不再出现「读接口说已配置、访问 /settings 又被 302」。
+    # 这里额外把 persona（AgentConfig）也算作内容：读接口的 source/message 本来就
+    # 认它，避免同一响应里 configured 与 source="db" 自相矛盾。
+    from services.agent_init_service import agent_is_configured
+    configured = agent_is_configured(
+        agent,
+        bool(soul.strip() or identity.strip() or user_content.strip() or persona.strip()),
+    )
 
-    persona = agent_init_service.load_agent_persona(agent_hash) or ""
+    if read_failed:
+        source = "error"
+        message = "配置读取失败：服务端存储不可用（详见服务端日志）"
+    elif content_present:
+        source = "db"
+        message = ""
+    else:
+        source = "default"
+        message = "未配置：尚未保存过人格配置"
+
+    revision = None
+    if not read_failed:
+        revision = _config_revision({
+            "soul": soul,
+            "identity": identity,
+            "user": user_content,
+            "persona": persona,
+            "persona_updated_at": persona_updated_at,
+            "configured_at": configured_at.isoformat() if configured_at else "",
+        })
 
     return {
-        "status": "success",
+        # 旧字段：status / soul / identity / user / persona 全部保留。
+        "status": "error" if read_failed else "success",
+        "ok": not read_failed,
         "soul": soul,
         "identity": identity,
         "user": user_content,
-        "persona": persona
+        "persona": persona,
+        # S4 新字段：来源 / 版本 / 未配置或失败的明确表达。
+        "source": source,
+        "sources": sources,
+        "configured": configured,
+        "revision": revision,
+        "error_code": "config_read_error" if read_failed else None,
+        "message": message,
     }
 
 
@@ -320,7 +440,8 @@ async def save_agent_config(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """保存 Agent 配置（soul / identity / user / bootstrap + persona merge）"""
     agent = _verify_agent_ownership(agent_hash, user, db)

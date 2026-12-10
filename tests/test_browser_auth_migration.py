@@ -147,7 +147,13 @@ class TestCookieOnlyBrowserFlow:
         assert changed.status_code == 200, changed.text
 
         # 3) 登出（服务端清 cookie，含 host-only/domain 变体 + TOTP + CSRF）
-        logout = client.post("/api/auth/logout")
+        #    P1/E2E-5：登出也是写端点，浏览器由 token-sync.js 自动补双提交头；
+        #    本用例断言不变（仍要求 200 + 之后 401），只补上浏览器本就发送的头。
+        #    注意：改密成功会**轮换** CSRF cookie，登出必须用当前 cookie 值
+        #    （与浏览器每次从可读 cookie 取值的 token-sync 行为一致）。
+        csrf = client.cookies.get("feclaw_csrf")
+        assert csrf
+        logout = client.post("/api/auth/logout", headers={"X-CSRF-Token": csrf})
         assert logout.status_code == 200, logout.text
 
         # 4) 之后必须 401
@@ -327,7 +333,17 @@ class TestBrowserCookieOnlyFlow:
                 page.goto(f"{BASE_URL}/login", wait_until="domcontentloaded")
                 page.fill("#usernameInput", username)
                 page.fill("#passwordInput", password)
-                page.click("#localLoginBtn")
+                # 2026-12-06：原实现点完只等 domcontentloaded。登录是 fetch 后
+                # location 跳转，当前页并不会导航，`wait_for_load_state` 立刻返回，
+                # 于是抢在 /api/user/login 响应与 Set-Cookie 之前读 cookie，
+                # 断言 `jwt == []` 必红（实测：立即读为空、3s 后有值）。
+                # 改为等登录响应 + 等跳转完成，消除竞态。
+                with page.expect_response(
+                    lambda r: "/api/user/login" in r.url, timeout=15000
+                ) as login_resp:
+                    page.click("#localLoginBtn")
+                assert login_resp.value.ok, f"登录请求失败: {login_resp.value.status}"
+                page.wait_for_url("**/dashboard", timeout=15000)
                 page.wait_for_load_state("domcontentloaded")
 
                 # 1) 会话令牌不可被脚本读取（cookie 是 HttpOnly）

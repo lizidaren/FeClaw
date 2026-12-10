@@ -20,6 +20,7 @@ T18a（认证迁移 / CSRF / 注册门禁 / 限流统一）在本文件落的点
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from datetime import datetime, date
 from pydantic import BaseModel
 from typing import Optional, List
@@ -33,7 +34,9 @@ from models.database import get_db, User, AgentProfile, ChatHistory, FilePermiss
 from models.group import GroupMoments
 from utils.auth import (
     hash_password,
+    hash_password_async,
     verify_password,
+    verify_password_async,
     create_jwt_token,
     get_current_user,
     get_current_user_id,
@@ -101,7 +104,7 @@ def _client_ip(request: Request) -> str:
 async def _enforce_rate_limit(guard, key: str, message: str) -> None:
     """限流统一入口。
 
-    - 受限 → 429
+    - 受限 → 429 + `Retry-After`（窗口剩余秒数，L-2）
     - 后端不可用且 `RATE_LIMIT_FAIL_MODE=closed` → 503（**不**静默放行）
     """
     try:
@@ -113,9 +116,23 @@ async def _enforce_rate_limit(guard, key: str, message: str) -> None:
             detail={"status": "temporarily_unavailable", "message": "认证服务暂时不可用，请稍后再试"},
         )
     if limited:
+        # L-2：真机实测注册/登录 429 没有 Retry-After，客户端只能盲猜重试时机。
+        # 取值必须是窗口剩余时间（由限流器给出），不能硬编码；拿不到时保守给窗口。
+        try:
+            retry_after = int(guard.retry_after_seconds(key))
+        except Exception:  # pragma: no cover - 自定义 guard 无该方法时兜底
+            logger.debug("[RateLimit] retry_after 不可用，回落 %s", key.split(":", 1)[0])
+            retry_after = int(getattr(settings, "RATE_LIMIT_DEFAULT_RETRY_AFTER", 60))
+        retry_after = max(1, retry_after)
         raise HTTPException(
             status_code=429,
-            detail={"status": "error", "message": message},
+            detail={
+                "status": "error",
+                "message": message,
+                "error_code": "rate_limited",
+                "retry_after": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
         )
 
 
@@ -334,7 +351,8 @@ async def get_vfs_upload_url(
     body: UploadUrlRequest,
     expires: int = Query(3600, ge=60, le=86400, description="URL expiry in seconds"),
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Get a presigned PUT URL for uploading a file to VFS.
@@ -366,7 +384,8 @@ async def create_vfs_dir(
     hash: str,
     body: MkdirRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Create a VFS directory.
@@ -392,7 +411,8 @@ async def delete_vfs_path(
     hash: str,
     path: str = Query(..., description="VFS path to delete"),
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Delete a VFS file or empty directory.
@@ -428,7 +448,8 @@ async def move_vfs_path(
     hash: str,
     body: MoveRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Rename or move a VFS file/directory.
@@ -467,7 +488,8 @@ async def set_vfs_permission(
     hash: str,
     body: PermissionRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Set file permission for an Agent on a VFS path.
@@ -503,7 +525,8 @@ async def receive_vfs_events(
     hash: str,
     body: FileEventsRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Receive file operation event notifications from Desktop.
@@ -531,7 +554,8 @@ async def update_agent_settings(
     hash: str,
     body: AgentSettingsRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Update agent display settings (sync from Desktop).
@@ -579,7 +603,8 @@ async def update_agent_avatar(
     hash: str,
     body: AgentAvatarRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Set or clear agent avatar URL."""
     agent = _get_agent_or_404(db, hash, user_id)
@@ -597,7 +622,8 @@ async def update_agent_avatar(
 async def delete_agent(
     hash: str,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Delete an agent by hash (full cleanup)."""
     agent = _get_agent_or_404(db, hash, user_id)
@@ -667,7 +693,8 @@ async def update_agent_config(
     hash: str,
     body: UpdateAgentConfigRequest,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Update agent configuration: persona, tools, and/or config files.
@@ -819,7 +846,9 @@ async def register_user(
                 raise HTTPException(status_code=400, detail={"status": "error", "message": "邮箱已被注册"})
 
         # 创建用户 — P0.4 bcrypt：salt 嵌入 hash 本身，无需单独存
-        password_hash = hash_password(password)
+        # L-3：bcrypt(cost=12) ≈200ms，必须在**线程池**里算（原先同步跑在事件循环
+        # 线程 ⇒ 注册被串行化，620 次 126.5s，限流阈值 500/60s 永远打不到）。
+        password_hash = await hash_password_async(password)
 
         # T18a：新用户**不再默认无限 pro**。
         # `REGISTRATION_DEFAULT_TIER` 为 None 时回落到列默认值（旧库仍是 pro）；
@@ -841,7 +870,18 @@ async def register_user(
             user.email = email
 
         db.add(user)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # L-3 附带：bcrypt 挪进线程池后，两个同名注册可以真正并发 ——
+            # 「先查后插」的窗口从理论变成可触发。唯一约束仍是最终裁决者，
+            # 这里把它翻译成与预检查一致的 400，而不是 500。
+            db.rollback()
+            _audit("register", ip=client_ip, username=username, result="conflict")
+            raise HTTPException(
+                status_code=400,
+                detail={"status": "error", "message": "用户名或邮箱已被注册"},
+            )
         db.refresh(user)
 
         _audit(
@@ -937,13 +977,14 @@ async def login_user(
             raise HTTPException(status_code=401, detail={"status": "error", "message": "用户名或密码错误"})
 
         # 验证密码 — P0.4：新签名 verify_password(password, password_hash)
-        if not verify_password(password, user.password_hash):
+        # L-3：同上，校验也走线程池（bcrypt.checkpw 同成本）。
+        if not await verify_password_async(password, user.password_hash):
             _audit("login", ip=client_ip, username=username, result="bad_password")
             raise HTTPException(status_code=401, detail={"status": "error", "message": "用户名或密码错误"})
 
         # P0.4 透明懒迁移：legacy SHA-256+salt 用户登录成功后自动升级到 bcrypt
         if needs_rehash(user.password_hash):
-            user.password_hash = hash_password(password)
+            user.password_hash = await hash_password_async(password)
             user.salt = None
             user.password_version = 2
             db.commit()
@@ -1080,7 +1121,7 @@ async def change_password(
     )
 
     # 验证当前密码 — P0.4：新签名
-    if not verify_password(body.current_password, user.password_hash):
+    if not await verify_password_async(body.current_password, user.password_hash):
         _audit("change_password", ip=client_ip, user_id=user.id, result="bad_current")
         raise HTTPException(status_code=400, detail={"message": "当前密码错误"})
 
@@ -1089,7 +1130,7 @@ async def change_password(
         raise HTTPException(status_code=400, detail={"message": "新密码至少 6 位"})
 
     # 更新密码 — P0.4：bcrypt，salt 嵌入 hash
-    user.password_hash = hash_password(body.new_password)
+    user.password_hash = await hash_password_async(body.new_password)
     user.salt = None
     user.password_version = 2
     db.commit()
@@ -1184,7 +1225,8 @@ async def get_user_permissions(
 async def create_agent(
     request: Request,
     user_id: int = Depends(get_current_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     为当前用户创建一个新 Agent
@@ -1236,6 +1278,10 @@ async def get_agent_by_hash(
         "name": agent.name,
         "description": agent.description,
         "agent_type": agent.agent_type or "classic",
+        # S3：状态展示值由服务端唯一派生（只新增字段；status 语义不变）。
+        "status": agent.status,
+        "status_label": agent.status_label,
+        "status_tone": agent.status_tone,
         "created_at": format_timestamp(agent.created_at) if agent.created_at else None,
         "avatar_url": agent.avatar_url
     })
@@ -1299,6 +1345,7 @@ async def create_user_moment(
     body: CreateMomentRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Manually create a moment for a specific group.
@@ -1394,6 +1441,10 @@ async def search_all(
                 return {"status": "ok", "items": []}
 
             svc = VectorSearchService()
+            # I-2：相关度下限可配（rerank 分数量纲）。实测不相关查询 top≈0.417，
+            # 相关查询≈0.746；阈值过滤为空时必须说「无相关结果」而不是假 0 条。
+            from services.vector_search_service import search_min_score
+            min_rerank_score = search_min_score()
             tasks = []
             for agent in agents:
                 tasks.append(
@@ -1401,7 +1452,7 @@ async def search_all(
                         query=q,
                         top_k=limit,
                         agent_hash=agent.hash,
-                        min_score=0.05,
+                        min_rerank_score=min_rerank_score,
                     )
                 )
             results_list = await asyncio.wait_for(
@@ -1428,6 +1479,21 @@ async def search_all(
                         "timestamp": 0,
                         "source": "vfs",
                     })
+            # 语义检索不可用 ≠ 没有匹配结果：必须让调用方看到明确状态
+            # （P0：旧实现返回 status:"ok" + items:[]，前端误以为「0 条结果」）。
+            unavailable = svc.embedding_unavailable_status()
+            if not items and unavailable:
+                return {**unavailable, "items": []}
+            if not items:
+                message = "无相关结果"
+                if min_rerank_score > 0:
+                    message += f"（低于相关度下限 {min_rerank_score:g}）"
+                return {
+                    "status": "ok",
+                    "items": [],
+                    "message": message,
+                    "reason": f"min_score={min_rerank_score:g}",
+                }
             return {"status": "ok", "items": items[:limit]}
         except asyncio.TimeoutError:
             return {"status": "timeout", "items": []}
@@ -1467,6 +1533,9 @@ async def search_all(
                     "timestamp": 0,
                     "source": "textbook",
                 })
+            unavailable = svc.embedding_unavailable_status()
+            if not items and unavailable:
+                return {**unavailable, "items": []}
             return {"status": "ok", "items": items}
         except asyncio.TimeoutError:
             return {"status": "timeout", "items": []}

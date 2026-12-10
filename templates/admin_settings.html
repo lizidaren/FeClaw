@@ -13,52 +13,52 @@
     <link rel="stylesheet" href="/static/css/animations.css">
     <link rel="stylesheet" href="/static/css/responsive.css">
     <link rel="stylesheet" href="/static/css/themes.css">
+    <link rel="stylesheet" href="/static/css/theme.css">
+    <link rel="stylesheet" href="/static/css/ui-base.css">
     <style>
-        /* ─── 浅色主题变量 ─── */
+        /* ─── 深色主题变量（2026-12 统一深色；token 见 /static/css/theme.css） ─── */
         :root {
-            --bg: #f5f5f8;
-            --card-bg: #ffffff;
-            --card-border: #e8e8ee;
-            --card-shadow: 0 1px 3px rgba(20, 20, 40, 0.04), 0 1px 2px rgba(20, 20, 40, 0.03);
-            --card-shadow-hover: 0 2px 8px rgba(20, 20, 40, 0.06), 0 1px 3px rgba(20, 20, 40, 0.04);
+            --bg: var(--fc-bg);
+            --card-bg: var(--fc-surface);
+            --card-border: var(--fc-border);
+            --card-shadow: var(--fc-shadow);
+            --card-shadow-hover: var(--fc-shadow-lg);
 
             --header-bg: #1e1e2e;
             --header-border: #2a2a3e;
             --header-text: #ffffff;
             --header-text-dim: rgba(255, 255, 255, 0.72);
 
-            --text-primary: #1a1a2e;
-            --text-secondary: #555555;
-            --text-tertiary: #5f5f6b; /* FIX-D 对比度：浅色页 #888 3.54:1 → #5f5f6b 6.30:1 */
+            --text-primary: var(--fc-text);
+            --text-secondary: var(--fc-text-secondary);
+            --text-tertiary: var(--fc-text-dim); /* FIX-D 对比度：深色底 #9a9aab on #1a1a2e 6.16:1（原浅色页 #5f5f6b 6.30:1） */
             --text-on-dark: #ffffff;
 
-            --input-bg: #ffffff;
-            --input-border: #d0d0d8;
-            --input-border-focus: #667eea;
-            --input-text: #1a1a2e;
-            --input-placeholder: #757575; /* FIX-D 对比度：浅色 placeholder #999 2.85:1 → #757575 ≥4.5:1 */
+            --input-bg: var(--fc-surface-2);
+            --input-border: var(--fc-border);
+            --input-border-focus: var(--fc-accent);
+            --input-text: var(--fc-text);
+            --input-placeholder: var(--fc-text-dim); /* FIX-D 对比度：深色 placeholder #9a9aab on #12122a 6.62:1（原浅色 #757575 ≥4.5:1） */
 
-            --divider: #e8e8ee;
+            --divider: var(--fc-border);
 
-            --accent: #4338ca; /* FIX-D 对比度：浅色页 #667eea 文字 3.36:1 → #4338ca 7.26:1（按钮填充白字 7.90:1） */
-            --accent-hover: #3730a3;
-            --accent-soft: #eef0fc;
-            --accent-2: #5b21b6;
-            --accent-gradient: linear-gradient(135deg, #4338ca, #5b21b6); /* FIX-D 对比度：白字压 #667eea 3.66:1 → #4338ca 7.90:1 */
+            --accent: var(--fc-accent); /* FIX-D 对比度：深色底 #667eea on #1a1a2e 4.66:1（文字/图标）；按钮填充改用 --fc-accent-fill，白字 4.81:1 */
+            --accent-hover: var(--fc-accent-hover);
+            --accent-soft: var(--fc-accent-soft);
+            --accent-2: var(--fc-accent);
+            --accent-gradient: linear-gradient(135deg, var(--fc-accent-fill), var(--fc-accent-hover)); /* FIX-D 对比度：白字压渐变端点 4.81:1 / 6.49:1 */
 
-            --success: #15803d; /* FIX-D 对比度：浅底 #22c55e 2.07:1 → #15803d 4.56:1 */
-            --success-soft: #e8f8ee;
-            --error: #b91c1c; /* FIX-D 对比度：浅底 #ef4444 3.20:1 → #b91c1c 5.51:1 */
-            --error-soft: #fde8e8;
-            --warning: #b45309; /* FIX-D 对比度：浅底 #f59e0b 1.95:1 → #b45309 4.56:1 */
-            --warning-soft: #fdf3e0;
-            --info: #1d4ed8; /* FIX-D 对比度：浅底 #3b82f6 3.18:1 → #1d4ed8 5.79:1 */
-            --info-soft: #e6efff;
+            --success: var(--fc-success); /* FIX-D 对比度：深色底 #4ade80 on #1a1a2e 9.79:1（原浅色 #15803d 4.56:1） */
+            --success-soft: var(--fc-success-soft);
+            --error: var(--fc-error); /* FIX-D 对比度：深色底 #ff6b6b on #1a1a2e 6.15:1（原浅色 #b91c1c 5.51:1） */
+            --error-soft: var(--fc-error-soft);
+            --warning: var(--fc-warning); /* FIX-D 对比度：深色底 #fbbf24 on #1a1a2e 10.22:1（原浅色 #b45309 4.56:1） */
+            --warning-soft: var(--fc-warning-soft);
+            --info: var(--fc-info); /* FIX-D 对比度：深色底 #60a5fa on #1a1a2e 6.71:1（原浅色 #1d4ed8 5.79:1） */
+            --info-soft: var(--fc-info-soft);
         }
 
-        * { box-sizing: border-box; }
-        /* FIX-D：键盘导航可见焦点环（浅色页用深靛 #4338ca） */
-        :focus-visible { outline: 2px solid #4338ca !important; outline-offset: 2px !important; }
+        /* FIX-D：键盘导航可见焦点环已收敛到 /static/css/ui-base.css（深色 #667eea） */
 
         html, body {
             background: var(--bg);
@@ -230,14 +230,14 @@
             box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.12);
         }
         .form-row input[readonly] {
-            background: #f5f5fa;
+            background: var(--fc-surface-2);
             color: var(--text-secondary);
             cursor: not-allowed;
         }
         .form-row .key-display {
             display: inline-block;
             padding: 7px 12px;
-            background: #f5f5fa;
+            background: var(--fc-surface-2);
             border: 1px solid var(--card-border);
             border-radius: 6px;
             color: var(--text-secondary);
@@ -283,7 +283,7 @@
             padding: 9px 20px;
             border-radius: 8px;
             border: 1px solid var(--card-border);
-            background: #ffffff;
+            background: var(--fc-surface);
             color: var(--text-primary);
             font-size: 14px;
             cursor: pointer;
@@ -296,8 +296,8 @@
             color: var(--accent);
         }
         .btn-primary {
-            background: var(--accent);
-            border-color: var(--accent);
+            background: var(--fc-accent-fill);
+            border-color: var(--fc-accent-fill);
             color: #ffffff;
             font-weight: 500;
         }
@@ -307,10 +307,11 @@
             color: #ffffff;
         }
         .btn-primary:disabled {
-            /* FIX-D 对比度：禁用态原先 opacity:0.5 把白字压在浅底 → 2.03:1，改用显式灰底深字 */
-            background: #c8cbe0;
-            border-color: #c8cbe0;
-            color: #4a4f63;
+            /* FIX-D 对比度：禁用态用显式深灰底 + 浅灰字（#b0b0c0 on #2a2a4a = 6.42:1），
+             * 不用 opacity:0.5 把文字压到不可读（旧浅色页此处为 2.03:1）。 */
+            background: #2a2a4a;
+            border-color: #2a2a4a;
+            color: #b0b0c0;
             cursor: not-allowed;
             opacity: 1;
         }
@@ -345,7 +346,7 @@
             gap: 14px;
             align-items: center;
             padding: 12px 14px;
-            background: #fafafd;
+            background: var(--fc-surface-2);
             border: 1px solid var(--card-border);
             border-radius: 10px;
         }
@@ -458,7 +459,7 @@
         .stat-card.user    { border-left-color: #3b82f6; }
         .stat-card.user    .value { color: #3b82f6; }
         .stat-card.agent   { border-left-color: #8b5cf6; }
-        .stat-card.agent   .value { color: #8b5cf6; }
+        .stat-card.agent   .value { color: #a78bfa; } /* FIX-D 对比度：深色底 #8b5cf6 4.03:1 → #a78bfa 6.27:1 */
         .stat-card.chat    { border-left-color: #22c55e; }
         .stat-card.chat    .value { color: #22c55e; }
         .stat-card.storage { border-left-color: #f59e0b; }
@@ -466,7 +467,7 @@
         .stat-card.model   { border-left-color: #06b6d4; }
         .stat-card.model   .value { color: #06b6d4; }
         .stat-card.db      { border-left-color: #6366f1; }
-        .stat-card.db      .value { color: #6366f1; }
+        .stat-card.db      .value { color: #818cf8; } /* FIX-D 对比度：深色底 #6366f1 3.82:1 → #818cf8 5.72:1 */
         /* LLM 状态点 */
         .stat-card .pill {
             display: inline-block;
@@ -485,7 +486,7 @@
             justify-content: space-between;
             align-items: center;
             padding: 10px 14px;
-            background: #fafafd;
+            background: var(--fc-surface-2);
             border: 1px solid var(--card-border);
             border-radius: 8px;
             font-size: 13px;
@@ -518,7 +519,7 @@
         .growth-bar-row .bar-wrap {
             flex: 1;
             height: 14px;
-            background: #f0f0f4;
+            background: var(--fc-surface-2);
             border-radius: 4px;
             overflow: hidden;
         }
@@ -627,7 +628,7 @@
 
         /* ─── 底部状态栏 (集中显示未配置项) ─── */
         .status-bar {
-            background: #f5f5fa;
+            background: var(--fc-surface-2);
             border: 1px solid var(--divider);
             border-radius: 10px;
             padding: 14px 18px;
@@ -672,7 +673,7 @@
             text-align: center;
         }
         .status-bar li code {
-            background: rgba(0, 0, 0, 0.04);
+            background: rgba(255, 255, 255, 0.08);
             padding: 1px 6px;
             border-radius: 4px;
             font-size: 12px;
@@ -974,11 +975,6 @@
     </div>
 
     <script>
-        // ─── JWT ───
-        function getJwt() {
-            return localStorage.getItem('feclaw_jwt') || '';
-        }
-
         // ─── Tab 切换 ───
         document.querySelectorAll('.tab-btn').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -993,8 +989,10 @@
 
         // ─── 通用 fetch ───
         async function api(url, opts = {}) {
+            // S8：管理员会话只在 HttpOnly cookie 里（同源 fetch 自动携带），
+            // 不再手拼 Authorization（localStorage.feclaw_jwt 自 T18a 起无写入方）。
             const headers = Object.assign(
-                { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + getJwt() },
+                { 'Content-Type': 'application/json' },
                 opts.headers || {}
             );
             const resp = await fetch(url, Object.assign({ headers }, opts));
@@ -1438,13 +1436,18 @@
         }
 
         function renderStats(d) {
+            // S5：计数为 null/undefined 表示服务端「查不出来」（routers/admin_panel.py
+            // 的 count_errors 里有原因）——显示「—／加载失败」，绝不显示成绿色的 0。
+            const failed = (k) => d[k] === null || d[k] === undefined;
+            const val = (k) => failed(k) ? '—' : String(d[k]);
+            const errOf = (k) => (d.count_errors || {})[k] || '';
             // 业务色 + emoji 让数据一眼可读
             const cards = [
-                { label: '用户总数',     value: d.user_count,       sub: '今日 +' + d.new_users_today,   cls: 'user',    emoji: '👥' },
-                { label: 'Agent 总数',   value: d.agent_count,      sub: '今日 +' + d.new_agents_today,  cls: 'agent',   emoji: '🤖' },
-                { label: '对话次数',     value: d.chat_count,       sub: '今日 +' + d.messages_today,   cls: 'chat',    emoji: '💬' },
-                { label: '模型调用',     value: d.model_calls_today,sub: '累计 ' + d.model_calls_total,  cls: 'model',   emoji: '⚡' },
-                { label: '存储用量',     value: d.storage_used,     sub: d.storage_mode,                cls: 'storage', emoji: '💾' },
+                { label: '用户总数',   value: val('user_count'),        sub: failed('new_users_today')  ? '加载失败' : '今日 +' + d.new_users_today,   cls: 'user',    emoji: '👥', bad: failed('user_count'),        err: errOf('user_count') },
+                { label: 'Agent 总数', value: val('agent_count'),       sub: failed('new_agents_today') ? '加载失败' : '今日 +' + d.new_agents_today,  cls: 'agent',   emoji: '🤖', bad: failed('agent_count'),       err: errOf('agent_count') },
+                { label: '对话次数',   value: val('chat_count'),        sub: failed('messages_today')   ? '加载失败' : '今日 +' + d.messages_today,    cls: 'chat',    emoji: '💬', bad: failed('chat_count'),        err: errOf('chat_count') },
+                { label: '模型调用',   value: val('model_calls_today'), sub: failed('model_calls_total') ? '加载失败' : '累计 ' + d.model_calls_total, cls: 'model',   emoji: '⚡', bad: failed('model_calls_today'), err: errOf('model_calls_today') },
+                { label: '存储用量',   value: d.storage_used,           sub: d.storage_mode,                cls: 'storage', emoji: '💾', bad: false, err: '' },
             ];
             // 数据库单独渲染 (有状态色)
             const dbOk = d.db_status === 'connected';
@@ -1457,7 +1460,7 @@
             `;
             document.getElementById('stats-cards').innerHTML =
                 cards.map(c => `
-                    <div class="stat-card ${c.cls}">
+                    <div class="stat-card ${c.cls}${c.bad ? ' err' : ''}"${c.bad && c.err ? ` title="${escapeAttr(c.err)}"` : ''}>
                         <div class="emoji">${c.emoji}</div>
                         <div class="label">${escapeHtml(c.label)}</div>
                         <div class="value">${escapeHtml(String(c.value))}</div>
@@ -1466,12 +1469,25 @@
                 `).join('') + dbHtml;
 
             // LLM 状态 — 用 pill 展示
+            // S5：「key 已配置」≠「探测成功」。probe_ok 只在真的探过之后才是 true/false，
+            // 未探测（null）显示「已配置 · 未探测」，不再用 key 非空冒充 OK。
             const llmCards = Object.entries(d.llm_status || {}).map(([id, st]) => {
-                const ok = st === 'ok';
-                return `<div class="stat-card ${ok ? 'ok' : 'err'}">
-                    <div class="emoji">${ok ? '🟢' : '🔴'}</div>
+                // 兼容旧后端字符串形态（'ok' / 'no_key'），但不再把 'ok' 当探测成功
+                if (typeof st === 'string') {
+                    st = { key_configured: st === 'ok', probe_ok: null, probe_state: 'not_probed' };
+                }
+                const keyOk = !!(st && st.key_configured);
+                const probe = (st && typeof st.probe_ok === 'boolean') ? st.probe_ok : null;
+                const cardCls = probe === true ? 'ok' : ((probe === false || !keyOk) ? 'err' : 'warn');
+                const dot = probe === true ? '🟢' : (!keyOk ? '🔴' : '🟡');
+                const pillCls = probe === true ? 'ok' : ((probe === false || !keyOk) ? 'err' : '');
+                const text = probe === true ? '探测通过'
+                    : (probe === false ? '探测失败'
+                    : (keyOk ? '已配置 · 未探测' : '未配置'));
+                return `<div class="stat-card ${cardCls}">
+                    <div class="emoji">${dot}</div>
                     <div class="label">LLM · ${escapeHtml(id)}</div>
-                    <div class="value"><span class="pill ${ok ? 'ok' : 'err'}">${ok ? 'OK' : escapeHtml(st)}</span></div>
+                    <div class="value"><span class="pill ${pillCls}">${escapeHtml(text)}</span></div>
                 </div>`;
             }).join('');
             document.getElementById('stats-cards').innerHTML += llmCards;
@@ -1525,6 +1541,13 @@
             const div = document.createElement('div');
             div.textContent = s;
             return div.innerHTML;
+        }
+
+        // 属性值必须转义引号：escapeHtml 走 textContent→innerHTML，不会转 " 和 '。
+        function escapeAttr(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+            });
         }
 
         // ─── 启动 ───

@@ -46,13 +46,15 @@
     <script src="/static/vendor/dompurify.min.js"></script>
     <!-- T16：唯一安全渲染边界 marked → DOMPurify（加载顺序不可调换） -->
     <script src="/static/js/safe-render.js"></script>
-    <!-- COS SDK (本地托管，避免 unpkg 被墙) -->
-    <script src="/static/cos-js-sdk-v5.min.js"></script>
+    <!-- S6：不再加载 COS SDK —— 直传改由服务端签发的预签名 URL，
+         删除走服务端 DELETE /api/file，前端不持有任何对象存储凭证。 -->
+    <!-- 2026-12 统一深色：token + 公共基础规则 -->
+    <link rel="stylesheet" href="/static/css/theme.css">
+    <link rel="stylesheet" href="/static/css/ui-base.css">
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        /* FIX-D：键盘导航可见焦点环（浅色页用深靛 #4338ca） */
-        :focus-visible { outline: 2px solid #4338ca !important; outline-offset: 2px !important; }
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f5; min-height: 100vh; }
+        /* 2026-12 统一深色：原浅色页（#f5f5f5 底 + 白卡）迁到深色 token；
+         * 焦点环由 ui-base.css 提供（#667eea）。 */
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: var(--fc-bg); color: var(--fc-text); min-height: 100vh; }
         .header {
             background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
             padding: 15px 20px;
@@ -69,33 +71,35 @@
             border-radius: 6px;
             cursor: pointer;
         }
-        .breadcrumb { background: white; padding: 12px 20px; border-bottom: 1px solid #eee; }
-        .breadcrumb a { color: #667eea; text-decoration: none; }
+        .breadcrumb { background: var(--fc-surface-2); padding: 12px 20px; border-bottom: 1px solid var(--fc-border); }
+        .breadcrumb a { color: var(--fc-accent); text-decoration: none; }
         .toolbar { padding: 15px 20px; display: flex; gap: 10px; }
         .toolbar button {
             padding: 8px 16px;
-            border: 1px solid #ddd;
-            background: white;
+            border: 1px solid var(--fc-border);
+            background: var(--fc-surface);
+            color: var(--fc-text);
             border-radius: 6px;
             cursor: pointer;
         }
         .toolbar button.primary {
-            background: #667eea;
+            /* FIX-D 对比度：白字压 #667eea 3.66:1 → #5a67d8 4.81:1 */
+            background: var(--fc-accent-fill);
             color: white;
-            border-color: #667eea;
+            border-color: var(--fc-accent-fill);
         }
-        .file-list { background: white; margin: 0 20px 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+        .file-list { background: var(--fc-surface); margin: 0 20px 20px; border-radius: 8px; box-shadow: var(--fc-shadow); }
         .file-item {
             display: flex; align-items: center;
             padding: 12px 15px;
-            border-bottom: 1px solid #eee;
+            border-bottom: 1px solid var(--fc-border);
             transition: background 0.2s;
         }
-        .file-item:hover { background: #f8f8f8; }
+        .file-item:hover { background: rgba(255, 255, 255, 0.04); }
         .file-item .icon { font-size: 20px; margin-right: 12px; cursor: default; }
-        .file-item .name { flex: 1; cursor: pointer; color: #333; }
-        .file-item .name:hover { color: #667eea; }
-        .file-item .size { color: #5f5f6b; margin-right: 8px; font-size: 14px; }
+        .file-item .name { flex: 1; cursor: pointer; color: var(--fc-text); }
+        .file-item .name:hover { color: var(--fc-accent); }
+        .file-item .size { color: var(--fc-text-dim); margin-right: 8px; font-size: 14px; }
         .file-item-wrap { display: flex; align-items: center; flex: 1; cursor: pointer; }
 
         /* 三点按钮 */
@@ -104,38 +108,38 @@
             border: none; background: none;
             border-radius: 4px;
             cursor: pointer;
-            font-size: 18px; color: #5f5f6b;
+            font-size: 18px; color: var(--fc-text-dim);
             display: flex; align-items: center; justify-content: center;
             position: relative;
             flex-shrink: 0;
         }
-        .three-dot-btn:hover { background: #e8e8e8; color: #333; }
+        .three-dot-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--fc-text); }
 
         /* 三点菜单面板 */
         .dot-menu-panel {
             display: none;
             position: fixed;
             z-index: 999;
-            background: #fff;
+            background: var(--fc-surface);
             border-radius: 8px;
-            box-shadow: 0 4px 20px rgba(0,0,0,0.15), 0 1px 3px rgba(0,0,0,0.1);
+            box-shadow: var(--fc-shadow-lg);
             min-width: 260px;
             padding: 12px 0;
-            border: 1px solid #e0e0e0;
+            border: 1px solid var(--fc-border);
         }
         .dot-menu-panel.active { display: block; }
         .dot-menu-panel .menu-file-name {
             padding: 4px 16px 8px;
             font-size: 14px; font-weight: 600;
-            color: #333;
+            color: var(--fc-text);
             word-break: break-all;
-            border-bottom: 1px solid #eee;
+            border-bottom: 1px solid var(--fc-border);
             margin-bottom: 6px;
         }
         .dot-menu-panel .menu-meta {
             padding: 4px 16px 8px;
-            font-size: 12px; color: #5f5f6b;
-            border-bottom: 1px solid #eee;
+            font-size: 12px; color: var(--fc-text-dim);
+            border-bottom: 1px solid var(--fc-border);
             margin-bottom: 6px;
             line-height: 1.6;
         }
@@ -143,17 +147,17 @@
             display: flex; align-items: center; gap: 8px;
             padding: 8px 16px;
             cursor: pointer;
-            font-size: 14px; color: #333;
+            font-size: 14px; color: var(--fc-text);
             transition: background 0.15s;
             border: none; background: none; width: 100%; text-align: left;
         }
-        .dot-menu-panel .menu-item:hover { background: #f5f5f5; }
-        .dot-menu-panel .menu-item.danger { color: #e74c3c; }
-        .dot-menu-panel .menu-item.danger:hover { background: #ffebee; }
+        .dot-menu-panel .menu-item:hover { background: rgba(255, 255, 255, 0.06); }
+        .dot-menu-panel .menu-item.danger { color: var(--fc-error); }
+        .dot-menu-panel .menu-item.danger:hover { background: var(--fc-error-soft); }
 
-        .empty-state { text-align: center; padding: 60px 20px; color: #5f5f6b; }
+        .empty-state { text-align: center; padding: 60px 20px; color: var(--fc-text-dim); }
         .empty-state .icon { font-size: 48px; margin-bottom: 15px; }
-        .back-link { display: inline-block; padding: 10px 20px; color: #667eea; text-decoration: none; }
+        .back-link { display: inline-block; padding: 10px 20px; color: var(--fc-accent); text-decoration: none; }
 
         /* 编辑弹窗 */
         .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 1000; }
@@ -162,7 +166,7 @@
         .modal-header { padding: 12px 20px; border-bottom: 1px solid #333; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
         .modal-header h2 { font-size: 15px; color: #ccc; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .modal-header .header-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
-        .modal-header button { background: none; border: none; font-size: 22px; cursor: pointer; color: #5f5f6b; }
+        .modal-header button { background: none; border: none; font-size: 22px; cursor: pointer; color: var(--fc-text-dim); }
         .modal-header button:hover { color: #ccc; }
 
         /* 模式切换按钮 */
@@ -177,7 +181,7 @@
             white-space: nowrap;
         }
         .mode-toggle-btn:hover { background: #444; border-color: #777; }
-        .mode-toggle-btn.active { background: #667eea; border-color: #667eea; color: white; }
+        .mode-toggle-btn.active { background: var(--fc-accent-fill); border-color: var(--fc-accent-fill); color: white; }
 
         /* 编辑器容器 */
         .editor-container { flex: 1; display: flex; min-height: 0; overflow: hidden; }
@@ -195,32 +199,32 @@
         .editor-pane #configEditor #configTypeWidget { margin-bottom: 10px; }
         .editor-pane #configEditor #configValueEdit { width: 100%; min-height: 80px; padding: 14px; background: #1e1e1e; color: #d4d4d4; border: 1px solid #3c3c3c; border-radius: 6px; font-family: 'Monaco','Consolas','Fira Code',monospace; font-size: 14px; line-height: 1.5; resize: vertical; outline: none; box-sizing: border-box; }
         .editor-pane #configEditor #configValueEdit:focus { border-color: #569cd6; }
-        .editor-pane #configEditor #configMeta { margin-top: 12px; font-size: 12px; color: #5f5f6b; display: flex; gap: 16px; }
+        .editor-pane #configEditor #configMeta { margin-top: 12px; font-size: 12px; color: var(--fc-text-dim); display: flex; gap: 16px; }
 
         /* 预览面板 (Markdown 渲染 / 媒体预览 / 不支持) */
         .preview-pane {
             display: none;
             position: absolute; top: 0; left: 0; right: 0; bottom: 0;
             overflow: auto;
-            background: #fff;
-            color: #333;
+            background: var(--fc-surface-2);
+            color: var(--fc-text);
             padding: 30px 40px;
             font-size: 15px; line-height: 1.8;
         }
         .preview-pane.active { display: block; }
-        .preview-pane h1, .preview-pane h2, .preview-pane h3 { margin-top: 24px; margin-bottom: 12px; color: #1a1a1a; }
-        .preview-pane h1 { font-size: 1.8em; border-bottom: 1px solid #eee; padding-bottom: 8px; }
-        .preview-pane h2 { font-size: 1.4em; border-bottom: 1px solid #f0f0f0; padding-bottom: 6px; }
+        .preview-pane h1, .preview-pane h2, .preview-pane h3 { margin-top: 24px; margin-bottom: 12px; color: var(--fc-text); }
+        .preview-pane h1 { font-size: 1.8em; border-bottom: 1px solid var(--fc-border); padding-bottom: 8px; }
+        .preview-pane h2 { font-size: 1.4em; border-bottom: 1px solid var(--fc-border); padding-bottom: 6px; }
         .preview-pane p { margin-bottom: 12px; }
-        .preview-pane code { background: #f5f5f5; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
-        .preview-pane pre { background: #f5f5f5; padding: 16px; border-radius: 6px; overflow-x: auto; margin-bottom: 16px; }
+        .preview-pane code { background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+        .preview-pane pre { background: rgba(255, 255, 255, 0.06); padding: 16px; border-radius: 6px; overflow-x: auto; margin-bottom: 16px; }
         .preview-pane pre code { background: none; padding: 0; }
-        .preview-pane blockquote { border-left: 4px solid #667eea; padding: 8px 16px; margin: 12px 0; color: #555; background: #f9f9f9; }
+        .preview-pane blockquote { border-left: 4px solid var(--fc-accent); padding: 8px 16px; margin: 12px 0; color: var(--fc-text-secondary); background: rgba(255, 255, 255, 0.04); }
         .preview-pane table { border-collapse: collapse; width: 100%; margin-bottom: 16px; }
-        .preview-pane th, .preview-pane td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
-        .preview-pane th { background: #f5f5f5; font-weight: 600; }
+        .preview-pane th, .preview-pane td { border: 1px solid var(--fc-border); padding: 8px 12px; text-align: left; }
+        .preview-pane th { background: rgba(255, 255, 255, 0.06); font-weight: 600; }
         .preview-pane img { max-width: 100%; }
-        .preview-pane a { color: #667eea; }
+        .preview-pane a { color: var(--fc-accent); }
 
         /* 媒体预览 (video/audio) */
         .media-preview {
@@ -273,10 +277,22 @@
         .cm-s-default .cm-link { color: #569cd6; }
 
         .modal-actions { padding: 15px 20px; border-top: 1px solid #333; display: flex; justify-content: flex-end; gap: 10px; background: #252526; }
+        /* 编辑器底部按钮（.cancel/.save）原先无样式 ⇒ 深色下会退回浏览器默认浅色按钮 */
+        .modal-actions .cancel,
+        .modal-actions .save {
+            padding: 8px 18px; border-radius: 6px; border: 1px solid #3c3c3c;
+            font-size: 13px; cursor: pointer; background: #333; color: #d4d4d4;
+        }
+        .modal-actions .cancel:hover,
+        .modal-actions .save:hover { background: #3c3c3c; }
+        .modal-actions .save {
+            background: var(--fc-accent-fill); border-color: var(--fc-accent-fill); color: #fff;
+        }
+        .modal-actions .save:hover { background: var(--fc-accent-hover); border-color: var(--fc-accent-hover); }
 
         /* 上传进度 */
-        .upload-progress { padding: 10px 20px; background: #e8f5e9; border-radius: 6px; margin: 10px 20px; }
-        .upload-progress.error { background: #ffebee; }
+        .upload-progress { padding: 10px 20px; background: var(--fc-success-soft); color: var(--fc-text); border-radius: 6px; margin: 10px 20px; }
+        .upload-progress.error { background: var(--fc-error-soft); color: var(--fc-error); }
 
         /* 移动端适配 */
         @media (max-width: 768px) {
@@ -294,50 +310,68 @@
         }
         .unsaved-overlay.active { display:flex; }
         .unsaved-dialog {
-            background:white; border-radius:12px; padding:28px 32px;
-            max-width:420px; width:90%; box-shadow:0 8px 32px rgba(0,0,0,0.15);
+            background:var(--fc-surface); border-radius:12px; padding:28px 32px;
+            max-width:420px; width:90%; box-shadow:var(--fc-shadow-lg);
             text-align:center;
         }
-        .unsaved-dialog h3 { margin:0 0 8px; color:#1a1a2e; font-size:18px; }
-        .unsaved-dialog p { margin:0 0 24px; color:#666; font-size:14px; line-height:1.5; }
+        .unsaved-dialog h3 { margin:0 0 8px; color:var(--fc-text); font-size:18px; }
+        .unsaved-dialog p { margin:0 0 24px; color:var(--fc-text-secondary); font-size:14px; line-height:1.5; }
         .unsaved-actions { display:flex; gap:10px; justify-content:center; }
         .unsaved-actions button {
             padding:10px 24px; border-radius:8px; border:none; font-size:14px;
             cursor:pointer; font-weight:600; transition:all 0.2s;
         }
-        .unsaved-actions .btn-discard { background:#f0f0f0; color:#666; }
-        .unsaved-actions .btn-discard:hover { background:#e0e0e0; }
-        .unsaved-actions .btn-cancel { background:#f0f0f0; color:#666; }
-        .unsaved-actions .btn-cancel:hover { background:#e0e0e0; }
+        .unsaved-actions .btn-discard { background:rgba(255,255,255,0.08); color:var(--fc-text); }
+        .unsaved-actions .btn-discard:hover { background:rgba(255,255,255,0.14); }
+        .unsaved-actions .btn-cancel { background:rgba(255,255,255,0.08); color:var(--fc-text); }
+        .unsaved-actions .btn-cancel:hover { background:rgba(255,255,255,0.14); }
         .unsaved-actions .btn-save-close {
-            background:linear-gradient(135deg,#667eea,#764ba2); color:white;
+            /* FIX-D 对比度：白字压原 #667eea 渐变 3.66:1 → 深色填充渐变 ≥4.81:1 */
+            background:linear-gradient(135deg,var(--fc-accent-fill),var(--fc-accent-hover)); color:white;
         }
         .unsaved-actions .btn-save-close:hover { opacity:0.9; }
+        /* 新建文件/目录弹窗的按钮容器是内联 flex（不是 .unsaved-actions），
+         * 深色下补一份同款样式，避免退回浏览器默认浅色按钮。 */
+        #newFileOverlay .btn-discard,
+        #newFileOverlay .btn-cancel {
+            padding:10px 24px; border-radius:8px; border:none; font-size:14px;
+            cursor:pointer; font-weight:600; background:rgba(255,255,255,0.08); color:var(--fc-text);
+        }
+        #newFileOverlay .btn-discard:hover,
+        #newFileOverlay .btn-cancel:hover { background:rgba(255,255,255,0.14); }
+        #newFileOverlay .btn-save-close {
+            padding:10px 24px; border-radius:8px; border:none; font-size:14px;
+            cursor:pointer; font-weight:600;
+            background:linear-gradient(135deg,var(--fc-accent-fill),var(--fc-accent-hover)); color:white;
+        }
+        #newFileOverlay .btn-save-close:hover { opacity:0.9; }
         </style>
 </head>
 <body>
-    <div class="header">
+    <header class="header">
         <div>
             <h1>📁 FeClaw 文件管理</h1>
             <span class="agent" id="agentHash">加载中...</span>
         </div>
         <button onclick="logout()">🚪 退出</button>
-    </div>
+    </header>
     <a href="{{ home_url }}" class="back-link">← 返回主页</a>
-    <div class="breadcrumb" id="breadcrumb"></div>
+    <nav class="breadcrumb" id="breadcrumb" aria-label="路径导航"></nav>
+    <main class="files-main">
     <div class="toolbar">
         <button class="primary" onclick="newFile()" id="btnNewFile">📝 新建文件</button>
         <button class="primary" onclick="newFolder()" id="btnNewDir" style="margin-left:6px">📁 新建目录</button>
         <button onclick="uploadFile()" id="btnUpload">📤 上传</button>
         <button onclick="loadFiles()">🔄 刷新</button>
-        <span id="readonlyBadge" style="display:none;padding:4px 10px;background:#ffebee;color:#c62828;border-radius:4px;font-size:12px;font-weight:600;margin-left:10px">🔒 只读目录</span>
-        <span id="configInfoBadge" style="display:none;padding:4px 10px;background:#e3f2fd;color:#1565c0;border-radius:4px;font-size:12px;margin-left:10px">⚙️ 建议通过 <a href="/settings" style="color:#1565c0;font-weight:600" target="_blank">配置管理 →</a> 修改</span>
+        <span id="readonlyBadge" style="display:none;padding:4px 10px;background:rgba(255,107,107,0.14);color:#ff9a9a;border-radius:4px;font-size:12px;font-weight:600;margin-left:10px">🔒 只读目录</span>
+        <span id="configInfoBadge" style="display:none;padding:4px 10px;background:rgba(96,165,250,0.14);color:#93c5fd;border-radius:4px;font-size:12px;margin-left:10px">⚙️ 建议通过 <a href="/settings" style="color:#93c5fd;font-weight:600" target="_blank">配置管理 →</a> 修改</span>
         <input type="file" id="fileUploadInput" style="display: none;" onchange="handleFileUpload(event)" aria-label="上传文件">
     </div>
     <div class="upload-progress" id="uploadProgress" style="display: none;"></div>
-    <div class="file-list" id="fileList">
+    <div class="file-list" id="fileList" aria-live="polite">
         <div class="empty-state"><div class="icon">⏳</div><p>加载中...</p></div>
     </div>
+    </main>
 
     <!-- 三点菜单浮层 -->
     <div class="dot-menu-panel" id="dotMenuPanel">
@@ -401,7 +435,7 @@
             var el = document.getElementById('fileList');
             if (el) el.innerHTML = '<div class="empty-state"><div class="icon">⚠️</div>'
                 + '<p>' + msg + '</p>'
-                + '<button onclick="location.reload()" style="margin-top:12px;padding:8px 16px;border:1px solid #ddd;background:#fff;border-radius:6px;cursor:pointer">🔄 重试</button>'
+                + '<button onclick="location.reload()" style="margin-top:12px;padding:8px 16px;border:1px solid #2a2a4a;background:#1a1a2e;color:#e0e0e0;border-radius:6px;cursor:pointer">🔄 重试</button>'
                 + '</div>';
         }
         // 15s：fetchVFSDir 自身 10s 超时 + 前面 STS 取凭证的网络往返，
@@ -410,19 +444,20 @@
         // 顶层脚本抛错会让整块 <script> 中止执行 —— 立刻把砖换成可读提示
         window.addEventListener('error', function () { __showListFallback('页面脚本执行出错，请刷新重试'); });
 
-        let jwt = localStorage.getItem('feclaw_jwt');
         let currentPath = '';
-        let dirtyFile = false;        // 编辑器内容是否已修改
+        let dirtyFile = false;        // 编辑器内容是否已修改（只在「相对服务端已保存版本」有意义）
         let lsTimer = null;             // localStorage 自动保存定时器
         const LS_PREFIX = 'fclw_';      // localStorage key 前缀
         let editingFile = null;
         let editor = null;  // CodeMirror 实例
-        let cosClient = null;
-        let stsCredential = null;
-        let bucket = '';
-        let region = '';
-        let userPrefix = '';
-        let STORAGE_BACKEND = null;  // 'cos' | 'local'
+        // S6（§3.14）：后端身份与能力由服务端在 /api/files 响应里声明，
+        // 前端不再用「临时凭证接口是否 200」猜后端，也不再把探测失败当本地模式。
+        let STORAGE_BACKEND = null;  // 'cos' | 'local' —— 服务端字段，只读
+        let STORAGE_CAPABILITIES = {   // 服务端字段，只读
+            direct_upload: false,
+            signed_url: false,
+            server_proxy: false
+        };
         let currentMode = 'edit';  // 'edit' | 'preview'
         let currentFileType = 'text';  // 'text' | 'markdown' | 'image' | 'video' | 'audio' | 'binary'
         let fileListCache = [];  // 缓存当前文件列表，供三点菜单使用
@@ -453,64 +488,32 @@
         const agentHash = hashFromHost || (pathMatch ? pathMatch[1] : null);
         document.getElementById('agentHash').textContent = 'Agent: ' + agentHash;
 
-        if (!jwt) {
-            window.location.href = '/login';
-        } else {
-            // 检测存储后端（COS / 本地）并相应初始化
-            initBackend();
-        }
+        // 登录判据只有一个：服务端 cookie 会话（上面 checkAuthBeforeRender 已探测，
+        // 401 由 Auth.fetch 统一处理）。不再读 localStorage.feclaw_jwt ——
+        // T18a 起该键没有写入方，拿它做门禁会把 cookie-only 用户误踢回 /login。
+        // 首屏的唯一数据源：/api/files（后端身份随响应下发）
+        initBackend();
 
         // --- 存储后端初始化 ---
 
+        // S6（§3.14）：不探测 STS。后端与能力只从 /api/files 的响应里读；
+        // 探测失败不再被当成「另一种合法模式」，页面不会用错误的读写路径继续工作。
         async function initBackend() {
-            try {
-                const res = await fetch('/api/file/sts-credential', {
-                    headers: { 'Authorization': 'Bearer ' + jwt }
-                });
-
-                if (res.status === 401) {
-                    logout();
-                    return;
-                }
-
-                let data = null;
-                try { data = await res.json(); } catch (e) { /* 可能无 body */ }
-
-                // 没有任何 COS 配置 → 本地存储模式
-                // （Q3：后端此时返回 501/4xx，前端据此回退，不再视为异常）
-                const isCosReady = (res.status === 200) && data && data.credentials;
-                if (!isCosReady) {
-                    STORAGE_BACKEND = 'local';
-                    console.log('[File] 本地存储模式');
-                    updateBackendBadge();
-                    restorePathFromUrl();
-                    setTimeout(autoRestoreOnLoad, 100);
-                    return;
-                }
-
-                // COS 模式
-                STORAGE_BACKEND = 'cos';
-                stsCredential = data.credentials;
-                bucket = data.bucket;
-                region = data.region;
-                userPrefix = data.prefix;
-                cosClient = new COS({
-                    SecretId: stsCredential.secret_id,
-                    SecretKey: stsCredential.secret_key,
-                    XCosSecurityToken: stsCredential.session_token
-                });
-                console.log('[File] COS 客户端已初始化, prefix:', userPrefix);
-                updateBackendBadge();
-                restorePathFromUrl();
-            } catch (e) {
-                console.error('[File] 初始化失败:', e);
-                // 网络错误或解析失败 → 退化到本地模式
-                STORAGE_BACKEND = 'local';
-                updateBackendBadge();
-                restorePathFromUrl();
-            }
+            restorePathFromUrl();
             // 初始化完成后检查草稿
             setTimeout(autoRestoreOnLoad, 100);
+        }
+
+        // 消费服务端声明的存储契约（每次列目录都会带回来，幂等）。
+        function applyStorageContract(data) {
+            if (!data) return;
+            if (data.storage_backend) {
+                STORAGE_BACKEND = data.storage_backend;
+            }
+            if (data.capabilities) {
+                STORAGE_CAPABILITIES = data.capabilities;
+            }
+            updateBackendBadge();
         }
 
         function restorePathFromUrl() {
@@ -549,14 +552,15 @@
         }
 
         function updateBackendBadge() {
-            // 在 header 中显示后端类型
+            // 在 header 中显示后端类型（唯一来源：服务端 storage_backend）
             const el = document.getElementById('agentHash');
             if (!el) return;
-            const tag = STORAGE_BACKEND === 'local'
-                ? ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:#fff3cd;color:#856404;border-radius:4px;font-size:11px;">💾 本地存储</span>'
-                : ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:#d1ecf1;color:#0c5460;border-radius:4px;font-size:11px;">☁️ COS</span>';
             // T16：agentHash 来自 URL（不可信），只走 textContent；徽标是固定常量 HTML
             el.textContent = 'Agent: ' + (agentHash || '');
+            if (!STORAGE_BACKEND) return;  // 契约还没到：不臆造后端徽标
+            const tag = STORAGE_BACKEND === 'local'
+                ? ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:rgba(251,191,36,0.16);color:#fbbf24;border-radius:4px;font-size:11px;">💾 本地存储</span>'
+                : ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;background:rgba(34,211,238,0.16);color:#22d3ee;border-radius:4px;font-size:11px;">☁️ COS</span>';
             el.insertAdjacentHTML('beforeend', tag);
         }
 
@@ -565,7 +569,6 @@
             if (typeof Auth !== 'undefined') {
                 Auth.clearAuth().then(function() { window.location.href = '/login'; });
             } else {
-                localStorage.removeItem('feclaw_jwt');
                 window.location.href = '/login';
             }
         }
@@ -578,12 +581,12 @@
             try {
                 const hashParam = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
                 const res = await fetch('/api/files?path=' + encodeURIComponent(path) + hashParam, {
-                    headers: { 'Authorization': 'Bearer ' + jwt },
                     signal: controller.signal
                 });
                 clearTimeout(timeoutId);
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 const data = await res.json();
+                applyStorageContract(data);
                 return data.files || [];
             } catch (e) {
                 if (e.name === 'AbortError') throw new Error('请求超时');
@@ -592,9 +595,12 @@
         }
 
         async function fetchVFSFile(path) {
-            const res = await fetch('/api/file?path=' + encodeURIComponent(path), {
-                headers: { 'Authorization': 'Bearer ' + jwt }
-            });
+            // P0（D-2）：与删除修复同一模式 —— 单站点模式（/agent/{hash}/files）的 Host
+            // 没有子域 hash，get_authorized_agent_hash 只能从 query 解析；漏传 agent_hash
+            // ⇒ 400「Invalid agent hash from domain」，config/ 预览白屏但「保存」仍可点，
+            // 一键就把配置值清成空串。
+            const hashParam = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
+            const res = await fetch('/api/file?path=' + encodeURIComponent(path) + hashParam);
             if (!res.ok) throw new Error('HTTP ' + res.status);
             return await res.json();
         }
@@ -604,7 +610,6 @@
             const res = await fetch('/api/file?path=' + encodeURIComponent(path) + hp, {
                 method: 'PUT',
                 headers: {
-                    'Authorization': 'Bearer ' + jwt,
                     'Content-Type': 'application/json'
                 },
                 body: JSON.stringify({ content })
@@ -615,7 +620,8 @@
 
         // --- 草稿恢复：获取文件原始内容（含草稿检测） ---
         async function fetchVFSFileRaw(path) {
-            var url = STORAGE_BACKEND === 'local'
+            // 有签名 URL 能力的后端走 /api/file（JSON），否则由服务端代理原始字节
+            var url = !STORAGE_CAPABILITIES.signed_url
                 ? '/api/file/raw?path=' + encodeURIComponent(path) + (agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '')
                 : '/api/file?path=' + encodeURIComponent(path) + (agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '');
             var res = await fetch(url);
@@ -623,17 +629,17 @@
             return await res.text();
         }
 
-        // --- 后端无关的文件操作（根据 STORAGE_BACKEND 分派） ---
+        // --- 后端无关的文件操作（根据服务端下发的 capabilities 分派） ---
 
         async function getFilePreviewUrl(path) {
-            if (STORAGE_BACKEND === 'local') {
+            if (!STORAGE_CAPABILITIES.signed_url) {
                 const hp = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
                 return '/api/file/raw?path=' + encodeURIComponent(path) + hp;
             }
-            // COS 模式
+            // 支持预签名的后端：由服务端签发下载 URL
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ path: path, operation: 'download' })
             });
             if (!res.ok) throw new Error('获取签名 URL 失败');
@@ -643,13 +649,13 @@
 
         async function getFileDownloadUrl(path, expires) {
             // 返回用于触发下载的 URL
-            if (STORAGE_BACKEND === 'local') {
+            if (!STORAGE_CAPABILITIES.signed_url) {
                 const hp = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
                 return '/api/file/raw?path=' + encodeURIComponent(path) + hp;
             }
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ path: path, operation: 'download', expires: expires || 300 })
             });
             if (!res.ok) throw new Error('获取下载链接失败');
@@ -660,10 +666,10 @@
         async function saveContentFile(path, content) {
             var hp = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
             // 保存文本文件
-            if (STORAGE_BACKEND === 'local') {
+            if (!STORAGE_CAPABILITIES.signed_url) {
                 const res = await fetch('/api/file?path=' + encodeURIComponent(path) + hp, {
                     method: 'PUT',
-                    headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ content })
                 });
                 if (!res.ok) {
@@ -673,10 +679,10 @@
                 }
                 return await res.json();
             }
-            // COS 模式：原有签名 URL PUT 流程
+            // 支持预签名的后端：原有签名 URL PUT 流程
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ path: path, operation: 'upload' })
             });
             if (!res.ok) throw new Error('获取签名 URL 失败');
@@ -692,13 +698,12 @@
 
         async function uploadBinaryFile(file, path) {
             // 上传任意二进制文件
-            if (STORAGE_BACKEND === 'local') {
+            if (!STORAGE_CAPABILITIES.signed_url) {
                 const form = new FormData();
                 form.append('file', file);
                 const uploadHashP = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
                 const res = await fetch('/api/file/upload?path=' + encodeURIComponent(path) + uploadHashP, {
                     method: 'POST',
-                    headers: { 'Authorization': 'Bearer ' + jwt },
                     body: form
                 });
                 if (!res.ok) {
@@ -708,10 +713,10 @@
                 }
                 return await res.json();
             }
-            // COS 模式：原有签名 URL PUT
+            // 支持预签名的后端：原有签名 URL PUT
             const res = await fetch('/api/file/signed-url', {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ path: path, operation: 'upload' })
             });
             if (!res.ok) throw new Error('获取签名 URL 失败');
@@ -726,31 +731,22 @@
         }
 
         async function deleteFileByApi(path) {
-            // 删除文件
-            if (STORAGE_BACKEND === 'local') {
-                const res = await fetch('/api/file?path=' + encodeURIComponent(path), {
-                    method: 'DELETE',
-                    headers: { 'Authorization': 'Bearer ' + jwt }
-                });
-                if (!res.ok) {
-                    let err = 'HTTP ' + res.status;
-                    try { const j = await res.json(); err = j.detail || err; } catch (e) {}
-                    throw new Error(err);
-                }
-                return await res.json();
-            }
-            // COS 模式：原有 COS SDK
-            const key = userPrefix + path;
-            return new Promise((resolve, reject) => {
-                cosClient.deleteObject({
-                    Bucket: bucket,
-                    Region: region,
-                    Key: key
-                }, function(err, data) {
-                    if (err) reject(new Error(err.message));
-                    else resolve(data);
-                });
+            // S6：删除统一走服务端 DELETE /api/file（local / COS 同一实现）。
+            // 前端不再持有 COS SDK 与 STS 凭证，也就不存在「按猜出来的后端走错路径」。
+            // P0：DELETE 同样必须带 agent_hash —— 单站点模式（/agent/{hash}/files）
+            // 的 Host 里没有 hash，get_authorized_agent_hash 只能从 query 解析；
+            // 缺参即 400「Invalid agent hash from domain」，删除 100% 失败。
+            // 与列表/读取/写入保持一致：hash 只从页面已有的 agentHash 取。
+            const hashParam = agentHash ? '&agent_hash=' + encodeURIComponent(agentHash) : '';
+            const res = await fetch('/api/file?path=' + encodeURIComponent(path) + hashParam, {
+                method: 'DELETE'
             });
+            if (!res.ok) {
+                let err = 'HTTP ' + res.status;
+                try { const j = await res.json(); err = j.detail || err; } catch (e) {}
+                throw new Error(err);
+            }
+            return await res.json();
         }
 
         // --- 文件列表 ---
@@ -790,44 +786,40 @@
                 const htmlPath = escapeHtml(f.path);
                 const htmlName = escapeHtml(f.name);
                 if (f.type === 'dir') {
+                    // FIX-A11Y：目录项原为可点不可聚焦的 DIV（实测 H3：3 个 file-item DIV
+                    // 无 role/tabindex）。改 role=button + tabindex=0 + Enter/Space。
                     return `
-                <div class="file-item" data-path="${escapeAttr(f.path)}" onclick="navigate(this.dataset.path)" style="cursor:pointer">
-                    <span class="icon">📁</span>
+                <div class="file-item" data-path="${escapeAttr(f.path)}" role="button" tabindex="0"
+                     onclick="navigate(this.dataset.path)"
+                     onkeydown="handleFileItemKeydown(event, this.dataset.path, 'dir')"
+                     style="cursor:pointer">
+                    <span class="icon" aria-hidden="true">📁</span>
                     <span class="name">${htmlName}</span>
-                    <span class="size">${formatSize(f.size)}</span>
+                    <span class="size">${escapeHtml(f.size_text || '-')}</span>
                 </div>`;
                 }
                 // 文件：名称可点击 + 三点按钮
                 return `
                 <div class="file-item">
-                    <span class="icon">📄</span>
-                    <div class="file-item-wrap" data-path="${escapeAttr(f.path)}" onclick="openFile(this.dataset.path)">
+                    <span class="icon" aria-hidden="true">📄</span>
+                    <div class="file-item-wrap" data-path="${escapeAttr(f.path)}" role="button" tabindex="0"
+                         onclick="openFile(this.dataset.path)"
+                         onkeydown="handleFileItemKeydown(event, this.dataset.path, 'file')">
                         <span class="name">${htmlName}</span>
                     </div>
-                    <span class="size">${formatSize(f.size)}</span>
-                    <button class="three-dot-btn" data-path="${escapeAttr(f.path)}" onclick="event.stopPropagation();toggleDotMenu(event, this.dataset.path)" title="更多操作">⋯</button>
+                    <span class="size">${escapeHtml(f.size_text || '-')}</span>
+                    <button class="three-dot-btn" data-path="${escapeAttr(f.path)}" onclick="event.stopPropagation();toggleDotMenu(event, this.dataset.path)" title="更多操作" aria-label="更多操作：${htmlName}">⋯</button>
                 </div>`;
             }).join('');
         }
 
-        function formatSize(bytes) {
-            if (bytes === 0) return '-';
-            const k = 1024;
-            const sizes = ['B', 'KB', 'MB', 'GB'];
-            const i = Math.floor(Math.log(bytes) / Math.log(k));
-            return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-        }
-
-        function formatTime(isoStr) {
-            if (!isoStr) return '-';
-            try {
-                const d = new Date(isoStr);
-                if (isNaN(d.getTime())) return isoStr;
-                const pad = n => String(n).padStart(2, '0');
-                return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
-                    + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
-            } catch (e) {
-                return isoStr;
+        // FIX-A11Y：文件/目录项的键盘激活（与鼠标点击等价，Space 需阻止滚动）
+        function handleFileItemKeydown(event, path, action) {
+            if (event.target !== event.currentTarget) return;
+            if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                event.preventDefault();
+                if (action === 'dir') navigate(path);
+                else openFile(path);
             }
         }
 
@@ -960,6 +952,8 @@
                                 initEditor(saved || '', detectCodeMirrorMode(path));
                             }
                             dirtyFile = true;
+                            // 草稿内容已进入编辑器（用户可见、可改）⇒ 允许保存
+                            allowSave();
                         };
                         // 覆盖 discardDraft：清除草稿，加载服务器内容
                         window.__draftDiscardCallback = function() {
@@ -970,15 +964,19 @@
                             pendingDraftPath = null;
                             // 用服务器内容打开
                             if (category === 'markdown') {
-                                fetch(url).then(function(r) { return r.text(); }).then(function(content) {
-                                    initEditor(content, 'markdown');
-                                    showMarkdownPreview(content);
+                                fetchPreviewText(url).then(function(preview) {
+                                    if (preview.binary) { blockSave('文件不是可安全编辑的 UTF-8 文本'); showUnsupportedPreview(); return; }
+                                    initEditor(preview.text, 'markdown');
+                                    showMarkdownPreview(preview.text);
+                                    allowSave();
                                 }).catch(function() {});
                             } else {
-                                fetch(url).then(function(r) { return r.text(); }).then(function(content) {
+                                fetchPreviewText(url).then(function(preview) {
+                                    if (preview.binary) { blockSave('文件不是可安全编辑的 UTF-8 文本'); showUnsupportedPreview(); return; }
                                     document.getElementById('editorContainer').style.display = 'block';
                                     document.getElementById('modeToggleBtn').style.display = 'none';
-                                    initEditor(content || '', detectCodeMirrorMode(path));
+                                    initEditor(preview.text || '', detectCodeMirrorMode(path));
+                                    allowSave();
                                 }).catch(function() {});
                             }
                         };
@@ -1015,25 +1013,34 @@
         }
 
         function saveAndClose() {
-            // 保持 overlay 在保存期间可见，右上角显示"保存中…"
-            var btns = document.querySelectorAll('.unsaved-actions button');
+            // P0：只锁「未保存确认框」里的按钮。`.unsaved-actions` 同时属于草稿恢复框
+            // （继续编辑/放弃草稿）与本框（保存/不保存/取消），全局选择器会把两框共
+            // 5 个按钮一起 disable，并把草稿框第一个 .btn-save-close 当成保存按钮改文案。
+            // 保持 overlay 在保存期间可见，保存按钮显示"保存中…"
+            var btns = document.querySelectorAll('#unsavedOverlay .unsaved-actions button');
+            var saveBtn = document.querySelector('#unsavedOverlay .unsaved-actions .btn-save-close');
+            function resetUnsavedButtons() {
+                btns.forEach(function(b) { b.disabled = false; });
+                if (saveBtn) saveBtn.textContent = '保存';
+            }
             btns.forEach(function(b) { b.disabled = true; });
-            var saveBtn = document.querySelector('.unsaved-actions .btn-save-close');
             if (saveBtn) saveBtn.textContent = '保存中…';
-            saveFile().then(function() {
+            // S5：saveFile 现在**返回是否真的保存成功**（它内部会 alert 失败原因，
+            // 不再把异常吞成成功），据此决定关闭还是留在弹窗重试。
+            // P0：无论成功/失败（含意外异常）都必须在 finally 复位按钮与文案 ——
+            // 旧实现只有失败分支复位，一次成功保存后弹窗永久卡死，只能刷新页面。
+            saveFile().then(function(ok) {
+                if (!ok) {
+                    var p = document.querySelector('#unsavedOverlay .unsaved-dialog p');
+                    // T16：错误文本只用 textContent
+                    if (p) p.textContent = '保存失败，请重试或选择不保存';
+                    return;
+                }
                 dirtyFile = false;
                 editingFile = null;
                 document.getElementById('unsavedOverlay').classList.remove('active');
                 closeModalDirect();
-            }).catch(function(err) {
-                // 保存失败 - 恢复按钮 + 显示错误提示
-                btns.forEach(function(b) { b.disabled = false; });
-                if (saveBtn) saveBtn.textContent = '保存';
-                var msg = '保存失败' + (err && err.message ? ': ' + err.message : '');
-                var p = document.querySelector('.unsaved-dialog p');
-                // T16：错误文本只用 textContent
-                if (p) p.textContent = msg + '，请重试或选择不保存';
-            });
+            }).finally(resetUnsavedButtons);
         }
 
         function closeModalDirect() {
@@ -1056,6 +1063,8 @@
             document.getElementById('editorPaneHeader').style.display = '';
             currentMode = 'edit';
             currentFileType = 'text';
+            configBaseline = null;
+            allowSave();
         }
 
         function updateFileHistory() {
@@ -1086,9 +1095,10 @@
             document.getElementById('dotMenuFileName').textContent = '📄 ' + fileInfo.name;
             // T16：文件元信息用 textContent + 固定 <br>，不拼接 innerHTML
             const metaEl = document.getElementById('dotMenuMeta');
-            metaEl.textContent = '修改时间: ' + formatTime(fileInfo.updated_at);
+            // S6：时间/大小都是服务端算好的可显示文本（含时区），前端不再本地格式化
+            metaEl.textContent = '修改时间: ' + (fileInfo.updated_at_text || fileInfo.created_at_text || '-');
             metaEl.appendChild(document.createElement('br'));
-            metaEl.appendChild(document.createTextNode('文件大小: ' + formatSize(fileInfo.size)));
+            metaEl.appendChild(document.createTextNode('文件大小: ' + (fileInfo.size_text || '-')));
 
             // 定位面板
             const btn = event.currentTarget;
@@ -1157,13 +1167,41 @@
 
         // --- 文件类型检测 ---
 
+        // P0（D-1）：二进制扩展名清单 —— 这些文件**禁止文本预览与文本保存**。
+        // PDF 之前落在默认 'text' 分支：/api/file/raw 的原始字节被 response.text()
+        // 按 UTF-8 解码成含 U+FFFD 的乱码串塞进编辑器；不改内容点「保存」就会把
+        // 乱码重新编码写回（632B → 640B，sha 变了），文件静默损坏。
+        const BINARY_EXTENSIONS = [
+            // 文档 / 电子书
+            'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+            'odt', 'ods', 'odp', 'rtf', 'epub', 'mobi',
+            // 压缩包 / 归档
+            'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'jar',
+            // 可执行 / 字节码 / 固件
+            'exe', 'dll', 'so', 'dylib', 'bin', 'msi', 'pyc', 'class', 'wasm', 'o', 'a',
+            // 字体
+            'ttf', 'otf', 'woff', 'woff2', 'eot',
+            // 数据库 / 列存 / 模型权重
+            'sqlite', 'sqlite3', 'db', 'parquet', 'pkl', 'pickle', 'npy', 'npz',
+            'h5', 'onnx', 'pt', 'pth', 'safetensors',
+            // 列表之外的媒体容器（同样不能进文本编辑器回写）
+            'mkv', 'avi', 'flv', 'wmv', 'm4v', 'aac', 'wma', 'opus'
+        ];
+
         function getFileCategory(path) {
-            const ext = path.split('.').pop().toLowerCase();
+            const base = String(path || '').split('/').pop();
+            const ext = base.split('.').pop().toLowerCase();
             if (['md', 'markdown'].includes(ext)) return 'markdown';
             if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico'].includes(ext)) return 'image';
             if (['mp4', 'webm', 'ogg', 'mov'].includes(ext)) return 'video';
             if (['mp3', 'wav', 'flac', 'm4a'].includes(ext)) return 'audio';
+            // 二进制：只读预览 + 下载，绝不进文本编辑器、绝不做文本回写
+            if (BINARY_EXTENSIONS.includes(ext)) return 'binary';
             return 'text';
+        }
+
+        function isBinaryCategory(category) {
+            return category === 'binary';
         }
 
         function detectCodeMirrorMode(path) {
@@ -1196,7 +1234,39 @@
 
         function isBinaryContent(text) {
             // 检查字符串是否包含 null 字节（二进制特征）
-            return text.indexOf('\0') !== -1;
+            return String(text == null ? '' : text).indexOf('\0') !== -1;
+        }
+
+        // 字节级二进制嗅探：NUL 或非常见控制字符 ⇒ 不是可安全回写的文本
+        function looksBinaryBytes(bytes) {
+            const n = Math.min(bytes.length, 8192);
+            for (let i = 0; i < n; i++) {
+                const b = bytes[i];
+                if (b === 0) return true;
+                // 允许 \t(9) \n(10) \v(11) \f(12) \r(13) 与可打印字符
+                if (b < 9 || (b > 13 && b < 32) || b === 127) return true;
+            }
+            return false;
+        }
+
+        // P0（D-1）：文本预览统一走字节级读取 + 严格 UTF-8 解码。
+        // 字节级二进制或非法 UTF-8 ⇒ 判定为 binary，**绝不**把解码后的乱码放进编辑器：
+        // 否则「不改内容点保存」就会用 U+FFFD 重新编码写回，文件静默损坏。
+        async function fetchPreviewText(url) {
+            const res = await fetch(url);
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            if (typeof TextDecoder === 'undefined') {
+                // 极老浏览器没有严格解码能力：退回 .text()（TextDecoder 是 ES2015+ 标准）
+                return { binary: false, text: await res.text() };
+            }
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            if (looksBinaryBytes(bytes)) return { binary: true, text: '' };
+            try {
+                return { binary: false, text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
+            } catch (e) {
+                // 非 UTF-8 编码的文本同样不可能被安全回写（回写必然改变字节）
+                return { binary: true, text: '' };
+            }
         }
 
         // --- 隐藏所有预览/编辑区域 ---
@@ -1213,6 +1283,31 @@
             document.getElementById('editorPaneHeader').style.display = '';
         }
 
+        // --- 保存守卫（P0 D-1 / D-2）---
+        // 任何「内容不可信」的时刻（加载中、加载失败、二进制只读预览）都必须禁用
+        // 「保存」，并让 saveFile() 自己再拒绝一次：空白编辑器写回等于把原文件清空。
+        let saveBlockReason = '';
+        // 打开 config 时的「原值 + 控件初始值」快照：用户没改动时原样回写，
+        // 避免把 "False" 归一化成 "false"、或把 JSON 重排格式（往返不改值）。
+        let configBaseline = null;
+
+        function setSaveButtonState(enabled) {
+            const btn = document.getElementById('btnSave');
+            if (!btn) return;
+            btn.disabled = !enabled;
+            btn.title = enabled ? '' : (saveBlockReason || '');
+        }
+
+        function blockSave(reason) {
+            saveBlockReason = reason || '文件内容未能安全加载';
+            setSaveButtonState(false);
+        }
+
+        function allowSave() {
+            saveBlockReason = '';
+            setSaveButtonState(true);
+        }
+
         // --- 打开文件（按类型分发）---
 
         async function openFile(path) {
@@ -1223,6 +1318,13 @@
                 pendingDraftPath = null;
             }
             editingFile = path;
+            // S5：刚打开（或刚新建）的文件没有「相对服务端版本」的未保存编辑
+            dirtyFile = false;
+            // P0：打开即封锁「保存」，只有内容确认加载成功（showCodeEditor / config
+            // 成功分支 / 新建文件）才解锁 —— 否则「加载失败 → 空白编辑器」时点保存
+            // 就会清空原文件（D-1 的 PDF 静默损坏、D-2 的 config 清空都是这条路）。
+            configBaseline = null;
+            blockSave('文件内容尚未加载完成');
             document.getElementById('editFileName').textContent = path;
             document.getElementById('editModal').classList.add('active');
 
@@ -1236,7 +1338,16 @@
 
             // config/ 虚拟目录走独立配置编辑器（不使用 CodeMirror）
             if (path === 'config' || path.startsWith('config/')) {
-                openConfigFile(path);
+                // await：让「加载成功/失败 → 保存可用性」在 openFile 返回前落定
+                await openConfigFile(path);
+                return;
+            }
+
+            // P0（D-1）：二进制文件（PDF / Office / 压缩包…）禁止文本预览与文本保存，
+            // 只走只读预览；下载走三点菜单（/api/file/raw 或签名 URL，字节原样）。
+            if (isBinaryCategory(category)) {
+                blockSave('二进制文件（如 PDF / Office）不支持在线文本编辑');
+                showUnsupportedPreview();
                 return;
             }
 
@@ -1266,7 +1377,11 @@
                         await openTextFile(url, path);
                         break;
                 }
+                // S5：initEditor 里 editor.setValue() 会触发 change 事件把 dirtyFile 置真；
+                // 那是**加载**而不是用户编辑，内容已在服务端，故加载完成后复位。
+                dirtyFile = false;
             } catch (e) {
+                blockSave('文件内容加载失败：' + ((e && e.message) || e));
                 alert('加载失败: ' + e.message);
             }
         }
@@ -1290,9 +1405,14 @@
 
         async function openMarkdownFile(url, path) {
             try {
-                const contentRes = await fetch(url);
-                if (!contentRes.ok) throw new Error('HTTP ' + contentRes.status);
-                var content = await contentRes.text();
+                // P0（D-1）：与文本预览同一字节级判定，非 UTF-8 / 二进制不进编辑器
+                const preview = await fetchPreviewText(url);
+                if (preview.binary) {
+                    blockSave('文件不是可安全编辑的 UTF-8 文本');
+                    showUnsupportedPreview();
+                    return;
+                }
+                var content = preview.text;
                 // 检查草稿，延迟弹窗询问（由 openFile 统一处理）
                 // （草稿恢复逻辑在 draftConfirm 流程中处理）
 
@@ -1302,6 +1422,7 @@
                 // 显示预览
                 showMarkdownPreview(content);
             } catch (e) {
+                blockSave('Markdown 加载失败：' + ((e && e.message) || e));
                 alert('加载 Markdown 失败: ' + e.message);
             }
         }
@@ -1325,21 +1446,27 @@
         }
 
         async function openTextFile(url, path) {
+            // P0（D-1）二次守卫：即使调用方漏判类别，二进制也绝不进文本编辑器。
+            if (isBinaryCategory(getFileCategory(path))) {
+                blockSave('该文件是二进制文件，不支持文本编辑');
+                showUnsupportedPreview();
+                return;
+            }
             try {
-                const contentRes = await fetch(url);
-                if (!contentRes.ok) throw new Error('HTTP ' + contentRes.status);
-                var content = await contentRes.text();
+                const preview = await fetchPreviewText(url);
 
                 // 草稿恢复逻辑统一在 openFile → draftConfirm 中处理
 
-                // 检查是否为二进制内容
-                if (isBinaryContent(content)) {
+                // 字节级判定为二进制，或解码后仍含 NUL 字节 ⇒ 只读预览
+                if (preview.binary || isBinaryContent(preview.text)) {
+                    blockSave('文件不是可安全编辑的 UTF-8 文本（二进制或非 UTF-8 编码）');
                     showUnsupportedPreview();
                     return;
                 }
 
-                showCodeEditor(content, path);
+                showCodeEditor(preview.text, path);
             } catch (e) {
+                blockSave('文件内容加载失败：' + ((e && e.message) || e));
                 alert('加载文件失败: ' + e.message);
             }
         }
@@ -1359,6 +1486,8 @@
             document.getElementById('modeToggleBtn').style.display = 'none';
             initEditor(content || '', detectCodeMirrorMode(path));
             currentMode = 'edit';
+            // 内容已确认是合法 UTF-8 文本并写入编辑器 ⇒ 允许保存
+            allowSave();
         }
 
         // --- 预览/编辑切换（Markdown）---
@@ -1376,6 +1505,8 @@
                 document.getElementById('modeToggleBtn').classList.remove('active');
                 if (editor) editor.refresh();
                 currentMode = 'edit';
+                // 回到编辑器模式时内容已加载 ⇒ 恢复保存能力
+                allowSave();
             } else {
                 // 切换到预览模式
                 const mdContent = editor ? editor.getValue() : '';
@@ -1395,10 +1526,17 @@
             document.getElementById('modalActions').style.display = 'flex';
             document.getElementById('btnSave').style.display = '';
 
+            // P0（D-2）：值加载成功前「保存」必须不可用（成功分支才 allowSave）。
+            // 预览 400 时弹窗是空白的，允许点保存就会把空白写回 ——
+            // config/deep_thinking 就是这样从 False 被清成 ""。
+            configBaseline = null;
+            blockSave('配置值尚未加载完成');
+            const metaEl = document.getElementById('configMeta');
+            if (metaEl) metaEl.textContent = '加载中…';
+
             try {
                 const data = await fetchVFSFile(path);
                 document.getElementById('configKeyDisplay').textContent = '📋 ' + path;
-                document.getElementById('configMeta').textContent = '大小: ' + data.size + ' bytes';
 
                 const rawVal = data.content || '';
                 const keyName = path.split('/').pop();
@@ -1439,19 +1577,57 @@
                     textareaEl.value = JSON.stringify(JSON.parse(rawVal), null, 2) || rawVal;
                     textareaEl.style.minHeight = '200px';
                     widgetEl.style.display = 'none';
+                    widgetEl.innerHTML = '';   // 清掉上一个 bool/number 控件，避免读到残留值
                 } else if (type === 'longtext') {
                     textareaEl.style.display = 'block';
                     textareaEl.value = rawVal;
                     textareaEl.style.minHeight = '300px';
                     widgetEl.style.display = 'none';
+                    widgetEl.innerHTML = '';
                 } else {
                     textareaEl.style.display = 'block';
                     textareaEl.value = rawVal;
                     textareaEl.style.minHeight = '80px';
                     widgetEl.style.display = 'none';
+                    widgetEl.innerHTML = '';
                 }
+
+                // 记录「原值 + 控件初始值」：用户未改动时原样回写（"False" 不会被
+                // 归一化成 "false"、JSON 不会被重排格式）—— 往返不改值。
+                configBaseline = {
+                    path: path,
+                    raw: rawVal,
+                    widget: readConfigWidgetValue(path)
+                };
+                if (metaEl) metaEl.textContent = '大小: ' + data.size + ' bytes';
+                // 值已确认加载成功 ⇒ 这时才允许保存
+                allowSave();
             } catch (e) {
+                resetConfigWidgets();
+                if (metaEl) metaEl.textContent = '⚠️ 加载失败: ' + ((e && e.message) || e) + '（已禁用保存）';
+                blockSave('配置值加载失败，空白内容不会写回');
                 alert('加载配置失败: ' + e.message);
+            }
+        }
+
+        // 读取 config 控件当前值（saveFile 回写与「是否改动过」判定共用同一口径）
+        function readConfigWidgetValue(path) {
+            const toggle = document.getElementById('configBoolToggle');
+            const numberInput = document.getElementById('configNumberInput');
+            if (toggle) return toggle.checked ? 'true' : 'false';
+            if (numberInput) return String(numberInput.value);
+            const textareaEl = document.getElementById('configValueEdit');
+            return textareaEl ? String(textareaEl.value) : '';
+        }
+
+        // 加载失败时清掉上一次打开残留的控件值，避免把 A 配置的值存到 B 上
+        function resetConfigWidgets() {
+            const widgetEl = document.getElementById('configTypeWidget');
+            if (widgetEl) widgetEl.innerHTML = '';
+            const textareaEl = document.getElementById('configValueEdit');
+            if (textareaEl) {
+                textareaEl.value = '';
+                textareaEl.style.display = 'block';
             }
         }
 
@@ -1523,6 +1699,9 @@
             editingFile = null;
             currentMode = 'edit';
             currentFileType = 'text';
+            // 关闭后复位保存守卫，避免下一次打开被上一次的失败态卡住
+            configBaseline = null;
+            allowSave();
         }
 
         // FIX-D：Esc 关闭各对话框（编辑/新建/草稿/未保存确认）
@@ -1542,31 +1721,142 @@
             }
         });
 
+        // ===== FIX-A11Y：弹窗焦点圈定（复用聊天页搜索弹窗的 Tab 循环模型） =====
+        // 之前这些 role="dialog" aria-modal="true" 只有视觉遮罩：Tab 两次就跑到
+        // 背景的 BODY / 退出 / 返回链接上（实测 H1 / 移动端 D10）。下面把 Tab /
+        // Shift+Tab 限制在当前最上层弹窗内，离开弹窗时拉回第一个可聚焦元素。
+        // A11Y-DIALOG-TRAP-BEGIN
+        function _a11yFocusables(root) {
+            if (!root || !root.querySelectorAll) return [];
+            var nodes = root.querySelectorAll(
+                'a[href], button:not([disabled]), input:not([disabled]), ' +
+                'select:not([disabled]), textarea:not([disabled]), ' +
+                '[tabindex]:not([tabindex="-1"])'
+            );
+            return Array.prototype.slice.call(nodes).filter(function (el) {
+                if (el.getClientRects && el.getClientRects().length > 0) return true;
+                return el.offsetParent !== null;
+            });
+        }
+
+        function _a11yTrapTab(event, dialog, active) {
+            var focusables = _a11yFocusables(dialog);
+            if (!focusables.length) { event.preventDefault(); return; }
+            var first = focusables[0];
+            var last = focusables[focusables.length - 1];
+            var inside = !!(dialog.contains && active && dialog.contains(active));
+            if (event.shiftKey) {
+                if (!inside || active === first) { event.preventDefault(); last.focus(); }
+            } else if (!inside || active === last) {
+                event.preventDefault(); first.focus();
+            }
+        }
+        // A11Y-DIALOG-TRAP-END
+
+        function _a11yTopActiveDialog() {
+            var overlays = document.querySelectorAll('.unsaved-overlay.active');
+            if (overlays.length) return overlays[overlays.length - 1];
+            var editModal = document.getElementById('editModal');
+            if (editModal && editModal.classList.contains('active')) return editModal;
+            return null;
+        }
+
+        // capture 阶段拦截 Tab：即使焦点已在背景元素上也能拉回弹窗
+        document.addEventListener('keydown', function(e) {
+            if (e.key !== 'Tab') return;
+            var dialog = _a11yTopActiveDialog();
+            if (!dialog) return;
+            _a11yTrapTab(e, dialog, document.activeElement);
+        }, true);
+
+        // 弹窗打开时记住来源焦点并移入弹窗，关闭时恢复（MutationObserver 覆盖
+        // 所有 open/close 调用点，避免逐个改 newFile/closeModal/...）。
+        // 注意：本 <script> 在弹窗 DOM 之前，必须等 DOMContentLoaded 再安装。
+        document.addEventListener('DOMContentLoaded', installDialogFocusRestore);
+        function installDialogFocusRestore() {
+            var ids = ['editModal', 'newFileOverlay', 'draftOverlay', 'unsavedOverlay'];
+            var lastFocus = {};
+            ids.forEach(function (id) {
+                var el = document.getElementById(id);
+                if (!el) return;
+                new MutationObserver(function () {
+                    var open = el.classList.contains('active');
+                    if (open) {
+                        if (!lastFocus[id]) lastFocus[id] = document.activeElement;
+                        if (!el.contains(document.activeElement)) {
+                            var f = _a11yFocusables(el);
+                            if (f.length) f[0].focus();
+                        }
+                        return;
+                    }
+                    if (!lastFocus[id]) return;
+                    var prev = lastFocus[id];
+                    lastFocus[id] = null;
+                    // 另一层弹窗接管焦点时不抢（如「新建」确认后直接开编辑器）
+                    if (prev && prev.focus && document.contains(prev) && !_a11yTopActiveDialog()) {
+                        prev.focus();
+                    }
+                }).observe(el, { attributes: true, attributeFilter: ['class'] });
+            });
+        }
+
         // --- 保存文件 ---
 
+        /**
+         * S5：保存成功后复位「未保存」状态。
+         * 服务端已持久化 ⇒ dirty 必须清零，并清掉崩溃恢复草稿；
+         * 否则关闭编辑器时 closeModal() 仍按 dirtyFile 弹「检测到未保存的编辑」。
+         */
+        function markFileSaved(path) {
+            dirtyFile = false;
+            if (lsTimer) { clearTimeout(lsTimer); lsTimer = null; }
+            try {
+                if (path) {
+                    localStorage.removeItem(LS_PREFIX + 'unsaved_' + path);
+                    if (localStorage.getItem(LS_PREFIX + 'draft_path') === path) {
+                        localStorage.removeItem(LS_PREFIX + 'draft_path');
+                    }
+                }
+            } catch (e) { /* localStorage 不可用不影响保存结果 */ }
+        }
+
+        /** @returns {Promise<boolean>} 是否真的保存成功（失败时已 alert 原因） */
         async function saveFile() {
-            if (!editingFile) return;
+            if (!editingFile) return false;
+
+            // P0（D-1）：保存前按路径重新判定类别 —— 二进制文件（PDF / Office /
+            // 压缩包…）无论从哪条路径进的编辑器，都拒绝文本回写。
+            if (isBinaryCategory(getFileCategory(editingFile))) {
+                alert('该文件是二进制文件（如 PDF / Office / 压缩包），不支持在线文本编辑保存；'
+                    + '请下载后修改，再上传覆盖');
+                return false;
+            }
+
+            // P0（D-1/D-2）：内容未成功加载（空白编辑器 / 只读预览）时拒绝写回。
+            // 这是「预览 400 后一键把 config 清成空串」与「PDF 乱码回写」的共同闸门。
+            if (saveBlockReason) {
+                alert('已阻止保存：' + saveBlockReason);
+                return false;
+            }
 
             // config/ 虚拟目录走独立配置编辑器
             if (editingFile === 'config' || editingFile.startsWith('config/')) {
-                let content;
-                const toggle = document.getElementById('configBoolToggle');
-                const numberInput = document.getElementById('configNumberInput');
-                if (toggle) {
-                    content = toggle.checked ? 'true' : 'false';
-                } else if (numberInput) {
-                    content = String(numberInput.value);
-                } else {
-                    content = document.getElementById('configValueEdit').value;
+                let content = readConfigWidgetValue(editingFile);
+                if (configBaseline && configBaseline.path === editingFile
+                    && content === configBaseline.widget) {
+                    // 控件值没变 ⇒ 原样回写打开时的字符串（往返不改值）
+                    content = configBaseline.raw;
                 }
                 try {
                     await saveVFSFile(editingFile, content);
+                    markFileSaved(editingFile);
                     closeModal();
                     loadFiles();
+                    return true;
                 } catch (e) {
                     alert('保存失败: ' + e.message);
+                    return false;
                 }
-                return;
             }
 
             let content;
@@ -1578,10 +1868,13 @@
 
             try {
                 await saveContentFile(editingFile, content);
+                markFileSaved(editingFile);
                 closeModal();
                 loadFiles();
+                return true;
             } catch (e) {
                 alert('保存失败: ' + e.message);
+                return false;
             }
         }
 
@@ -1649,6 +1942,9 @@
             initEditor('', cmode);
             currentMode = 'edit';
             currentFileType = 'text';
+            // 新建文件：空内容就是用户要写的初始内容（不是「加载失败」）⇒ 允许保存
+            configBaseline = null;
+            allowSave();
         }
 
         // --- 上传文件 ---
@@ -1718,9 +2014,9 @@
     <!-- 新建文件/目录对话框 -->
     <div class="unsaved-overlay" id="newFileOverlay" role="dialog" aria-modal="true" aria-label="新建文件">
         <div class="unsaved-dialog" style="text-align:left;max-width:380px;">
-            <h3 style="margin:0 0 12px;color:#1a1a2e;font-size:16px;font-weight:600;" id="newFileDialogTitle">新建文件</h3>
-            <p style="margin:0 0 4px;color:#5f5f6b;font-size:13px;">文件名</p>
-            <input type="text" id="newFileNameInput" placeholder="example.md" aria-label="文件名" style="width:100%;padding:10px 14px;border:1px solid #ddd;border-radius:8px;font-size:14px;outline:none;box-sizing:border-box;margin-bottom:16px;" autofocus>
+            <h3 style="margin:0 0 12px;color:#e0e0e0;font-size:16px;font-weight:600;" id="newFileDialogTitle">新建文件</h3>
+            <p style="margin:0 0 4px;color:#9a9aab;font-size:13px;">文件名</p>
+            <input type="text" id="newFileNameInput" placeholder="example.md" aria-label="文件名" style="width:100%;padding:10px 14px;border:1px solid #2a2a4a;background:#12122a;color:#e0e0e0;border-radius:8px;font-size:16px;outline:none;box-sizing:border-box;margin-bottom:16px;" autofocus>
             <div style="display:flex;gap:12px;justify-content:flex-end;">
                 <button class="btn-discard" onclick="document.getElementById('newFileOverlay').classList.remove('active')">取消</button>
                 <button class="btn-save-close" id="btnNewFileConfirm" onclick="newFileConfirm()">创建</button>
@@ -1738,16 +2034,16 @@
     <div class="unsaved-overlay" id="draftOverlay" role="dialog" aria-modal="true" aria-label="检测到未保存的编辑">
         <div class="unsaved-dialog">
             <div style="text-align:center;margin-bottom:16px;">
-                <div style="width:48px;height:48px;border-radius:50%;background:#e8f5e9;display:inline-flex;align-items:center;justify-content:center;">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#2e7d32" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <div style="width:48px;height:48px;border-radius:50%;background:rgba(74,222,128,0.14);display:inline-flex;align-items:center;justify-content:center;">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
                         <polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/>
                         <line x1="16" y1="17" x2="8" y2="17"/>
                     </svg>
                 </div>
             </div>
-            <h3 style="margin:0 0 4px;color:#1a1a2e;font-size:16px;font-weight:600;">检测到未保存的编辑</h3>
-            <p style="margin:0 0 20px;color:#5f5f6b;font-size:13px;" id="draftOverlayMsg">上次编辑的内容尚未保存，是否继续编辑？</p>
+            <h3 style="margin:0 0 4px;color:#e0e0e0;font-size:16px;font-weight:600;">检测到未保存的编辑</h3>
+            <p style="margin:0 0 20px;color:#9a9aab;font-size:13px;" id="draftOverlayMsg">上次编辑的内容尚未保存，是否继续编辑？</p>
             <div class="unsaved-actions">
                 <button class="btn-save-close" onclick="restoreDraft()" style="order:1">继续编辑</button>
                 <button class="btn-discard" onclick="discardDraft()" style="order:2">放弃草稿</button>
@@ -1757,15 +2053,15 @@
     <div class="unsaved-overlay" id="unsavedOverlay" role="dialog" aria-modal="true" aria-label="要保存对此文件的更改吗">
         <div class="unsaved-dialog">
             <div style="text-align:center;margin-bottom:16px;">
-                <div style="width:48px;height:48px;border-radius:50%;background:#fff3e0;display:inline-flex;align-items:center;justify-content:center;">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f57c00" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <div style="width:48px;height:48px;border-radius:50%;background:rgba(251,191,36,0.14);display:inline-flex;align-items:center;justify-content:center;">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
                         <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
                     </svg>
                 </div>
             </div>
-            <h3 style="margin:0 0 4px;color:#1a1a2e;font-size:16px;font-weight:600;">要保存对此文件的更改吗？</h3>
-            <p style="margin:0 0 20px;color:#5f5f6b;font-size:13px;">如果关闭而不保存，此文件的更改将丢失。</p>
+            <h3 style="margin:0 0 4px;color:#e0e0e0;font-size:16px;font-weight:600;">要保存对此文件的更改吗？</h3>
+            <p style="margin:0 0 20px;color:#9a9aab;font-size:13px;">如果关闭而不保存，此文件的更改将丢失。</p>
             <div class="unsaved-actions">
                 <button class="btn-save-close" onclick="saveAndClose()" style="order:1">保存</button>
                 <button class="btn-discard" onclick="discardAndClose()" style="order:2">不保存</button>

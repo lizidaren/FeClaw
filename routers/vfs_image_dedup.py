@@ -16,6 +16,7 @@ from services.vfs_image_dedup import VFSImageDeduplicationService
 from services.storage_service import get_storage_service
 from models.database import User
 from utils.auth import get_current_user
+from utils.csrf import csrf_protect
 
 
 router = APIRouter(prefix="/api/vfs-images", tags=["VFS 图片去重"])
@@ -143,7 +144,8 @@ async def get_detailed_stats(
 @router.post("/cleanup", response_model=CleanupResponse, summary="清理过期记录")
 async def cleanup_stale_records(
     request: CleanupRequest,
-    dedup: VFSImageDeduplicationService = Depends(get_image_dedup_service)
+    dedup: VFSImageDeduplicationService = Depends(get_image_dedup_service),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     清理指向不存在文件的过期记录
@@ -215,7 +217,8 @@ async def get_manifest_list(
 @router.delete("/record", summary="删除指定图片记录")
 async def delete_image_record(
     vfs_path: str = Query(..., description="VFS 路径"),
-    dedup: VFSImageDeduplicationService = Depends(get_image_dedup_service)
+    dedup: VFSImageDeduplicationService = Depends(get_image_dedup_service),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """
     从去重清单中删除指定图片记录

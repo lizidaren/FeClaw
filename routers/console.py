@@ -11,12 +11,15 @@ from datetime import datetime
 import asyncio
 import json
 import logging
+import contextvars
 
 from models.database import get_db, User, AgentProfile
+from models.agent_profile import status_label_for, status_tone_for
 from services.agent_jwt_service import agent_jwt_service
 from services.agent_init_service import agent_init_service
 from utils.auth import get_current_user
 from utils.agent_access import agent_belongs_to_user
+from utils.csrf import csrf_protect
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -48,6 +51,21 @@ def _get_owned_agent(
     return agent
 
 
+def _derived_status_fields(agent: AgentProfile) -> dict:
+    """S3：Agent 状态的展示值由服务端唯一派生。
+
+    只**新增**字段（``status_label`` / ``status_tone``），既有 ``status`` 语义不动；
+    映射规则收敛在 ``models.agent_profile``，绝不用 ``configured_at`` 反推「运行中」。
+    """
+    # 不直接取 `agent.status_label` 属性：单测会用 SimpleNamespace/MagicMock 当
+    # Agent 替身，属性不一定存在；函数式映射对两者都安全，且仍然是唯一来源。
+    raw_status = getattr(agent, "status", None)
+    return {
+        "status_label": status_label_for(raw_status),
+        "status_tone": status_tone_for(raw_status),
+    }
+
+
 # ==========================================
 # Agent 管理
 # ==========================================
@@ -74,6 +92,7 @@ async def list_agents(
                 "name": agent.name,
                 "description": agent.description or "",
                 "status": agent.status,
+                **_derived_status_fields(agent),
                 "is_default": agent.is_default,
                 "created_at": agent.created_at.isoformat() if agent.created_at else None,
                 "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None,
@@ -117,7 +136,9 @@ async def agent_status(
         "conversations": conversations,
         "agents": agents,
         "files": files,
-        "storage": "--"
+        # S5：占位字符串 "--" 会被消费者当成真实值。存储用量尚未实现 ⇒ null（未知），
+        # 而不是一个看起来像数据的短横线；需要显示时由服务端算好再给（见契约 §5.2）。
+        "storage": None,
     })
 
 
@@ -125,7 +146,8 @@ async def agent_status(
 async def create_agent(
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     创建新的 Agent
@@ -171,6 +193,7 @@ async def create_agent(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None
         },
         "template": template_info
@@ -199,6 +222,7 @@ async def get_agent_by_hash(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None,
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         }
@@ -210,7 +234,8 @@ async def initialize_agent_by_hash(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     通过 agent_hash 初始化 Agent
@@ -227,16 +252,31 @@ async def initialize_agent_by_hash(
         })
 
     # 获取可选的自定义配置
-    body = await request.json() if request.headers.get("content-length") else {}
+    # 修复（2026-12-06，实机发现）：POST 无 body 时是 `Content-Length: 0`，
+    # 字符串 "0" 为真值，原先会去 `await request.json()` 解析空 body 并抛
+    # JSONDecodeError → 500。改为「长度非空且非 0 才尝试解析，解析失败按空字典」。
+    _cl = (request.headers.get("content-length") or "").strip()
+    body: dict = {}
+    if _cl and _cl != "0":
+        try:
+            _parsed = await request.json()
+            if isinstance(_parsed, dict):
+                body = _parsed
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            body = {}
     persona = body.get("persona", None)
     tools_config = body.get("tools", None)
     agent_config = body.get("config", None)
     template_id = body.get("template_id", None)
 
     # 初始化 Agent（放到线程池执行，避免阻塞 uvicorn event loop）
+    # B3: 裸 run_in_executor 不复制 contextvars；用 copy_context().run 把调用方
+    # context（含 Runtime ContextVar）带进线程，initialize_agent 内的
+    # SessionLocal() 写 AgentConfig 才会命中正确 runtime（等价 asyncio.to_thread）。
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(
         None,
+        contextvars.copy_context().run,
         agent_init_service.initialize_agent,
         db,
         agent,
@@ -254,6 +294,7 @@ async def initialize_agent_by_hash(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         },
         "details": result
@@ -282,6 +323,7 @@ async def get_agent_status_by_hash(
             "hash": agent.hash,
             "name": agent.name,
             "db_status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None,
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         },
@@ -347,6 +389,7 @@ async def get_agent(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None,
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         }
@@ -358,7 +401,8 @@ async def update_agent_settings_by_hash(
     agent_hash: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """按 hash 更新 Agent 显示设置（重命名的唯一 HTTP 契约在 console 侧的实现）。
 
@@ -373,7 +417,18 @@ async def update_agent_settings_by_hash(
     """
     agent = _get_owned_agent(db, agent_hash=agent_hash, user_id=user.id)
 
-    body = await request.json() if request.headers.get("content-length") else {}
+    # 修复（2026-12-06，实机发现）：POST 无 body 时是 `Content-Length: 0`，
+    # 字符串 "0" 为真值，原先会去 `await request.json()` 解析空 body 并抛
+    # JSONDecodeError → 500。改为「长度非空且非 0 才尝试解析，解析失败按空字典」。
+    _cl = (request.headers.get("content-length") or "").strip()
+    body: dict = {}
+    if _cl and _cl != "0":
+        try:
+            _parsed = await request.json()
+            if isinstance(_parsed, dict):
+                body = _parsed
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            body = {}
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="body 必须是 JSON object")
 
@@ -402,6 +457,7 @@ async def update_agent_settings_by_hash(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "updated_at": agent.updated_at.isoformat() if agent.updated_at else None,
         },
         "updated": ["alias"],
@@ -414,7 +470,8 @@ async def update_agent(
     agent_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     更新 Agent 配置
@@ -452,6 +509,7 @@ async def update_agent(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "updated_at": agent.updated_at.isoformat() if agent.updated_at else None
         }
     })
@@ -462,7 +520,8 @@ async def delete_agent(
     agent_id: int,
     delete_chat: bool = Query(False, description="是否同时清理 ChatHistory（私聊记录）"),
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     删除 Agent
@@ -504,7 +563,12 @@ async def delete_agent(
 
     try:
         # 1. 清理所有资源（数据库记录、VFS、本地文件）
-        cleanup_results = agent_cleanup_service.cleanup_agent(db, agent, delete_chat=delete_chat)
+        # L-2：同步清理（含 SQL DELETE / COS 列举删除）必须离开事件循环线程，
+        # 否则一次 DB/网络抖动冻结整个 asyncio（实测 MainThread 停在
+        # Query.delete、build_system_prompt 7.4s/12.7s）。
+        cleanup_results = await agent_cleanup_service.cleanup_agent_async(
+            db, agent, delete_chat=delete_chat,
+        )
 
         # 2. 删除 Agent 记录本身
         db.delete(agent)
@@ -550,7 +614,8 @@ async def delete_agent(
 async def issue_agent_token(
     agent_id: int,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     为 Agent 签发 JWT token
@@ -579,7 +644,8 @@ async def initialize_agent(
     agent_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     初始化 Agent
@@ -596,16 +662,29 @@ async def initialize_agent(
         })
 
     # 获取可选的自定义配置
-    body = await request.json() if request.headers.get("content-length") else {}
+    # 修复（2026-12-06，实机发现）：POST 无 body 时是 `Content-Length: 0`，
+    # 字符串 "0" 为真值，原先会去 `await request.json()` 解析空 body 并抛
+    # JSONDecodeError → 500。改为「长度非空且非 0 才尝试解析，解析失败按空字典」。
+    _cl = (request.headers.get("content-length") or "").strip()
+    body: dict = {}
+    if _cl and _cl != "0":
+        try:
+            _parsed = await request.json()
+            if isinstance(_parsed, dict):
+                body = _parsed
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            body = {}
     persona = body.get("persona", None)
     tools_config = body.get("tools", None)
     agent_config = body.get("config", None)
     template_id = body.get("template_id", None)
 
     # 初始化 Agent（放到线程池执行，避免阻塞 uvicorn event loop）
+    # B3: 同上——把调用方 context 带进线程池，避免回落默认生产 runtime。
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(
         None,
+        contextvars.copy_context().run,
         agent_init_service.initialize_agent,
         db,
         agent,
@@ -623,6 +702,7 @@ async def initialize_agent(
             "hash": agent.hash,
             "name": agent.name,
             "status": agent.status,
+            **_derived_status_fields(agent),
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         },
         "details": result
@@ -651,6 +731,7 @@ async def get_agent_status(
             "hash": agent.hash,
             "name": agent.name,
             "db_status": agent.status,
+            **_derived_status_fields(agent),
             "created_at": agent.created_at.isoformat() if agent.created_at else None,
             "initialized_at": agent.initialized_at.isoformat() if agent.initialized_at else None
         },
@@ -741,7 +822,8 @@ async def update_agent_config(
     agent_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user)
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     更新 Agent 配置（persona, style, tools）

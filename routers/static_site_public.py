@@ -26,7 +26,7 @@ from models.database import SessionLocal, StaticSite
 from services.storage_service import StorageService
 from services.static_site_service import StaticSiteService
 from config import settings
-from routers.feclaw_domain import _get_domain, extract_hash_from_host
+from routers.feclaw_domain import _get_domain, extract_hash_from_host, wants_html
 
 
 router = APIRouter(tags=["静态网站公开访问"])
@@ -134,13 +134,16 @@ NOT_FOUND_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
-# FeClaw 品牌 404 页面模板（当访问 feclaw 域名的未知路径时使用）
-FECLAW_NOT_FOUND_TEMPLATE = """<!DOCTYPE html>
+# FeClaw 品牌 404/403 页面模板（当访问 feclaw 域名的未知路径时使用）
+# P1-1（E2E-8 G1）：根域名的未知路径此前直接 raise HTTPException → 浏览器看到
+# 裸 JSON。模板改为可复用的「状态码 + 标题 + 文案」渲染器，供本模块与
+# routers/feclaw_domain.py 的页面路由共用（不新增路由）。
+FECLAW_ERROR_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>404 - 页面未找到 - FeClaw</title>
+    <title>__FECLAW_TITLE__</title>
     <style>
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -193,13 +196,40 @@ FECLAW_NOT_FOUND_TEMPLATE = """<!DOCTYPE html>
 <body>
     <div class="container">
         <div class="logo-icon">🌊</div>
-        <h1>404</h1>
-        <p>页面未找到 — 您访问的页面不存在或已被移除</p>
+        <h1>__FECLAW_HEADING__</h1>
+        <p>__FECLAW_MESSAGE__</p>
         <a href="/">返回首页</a>
     </div>
 </body>
 </html>
 """
+
+
+def render_feclaw_error(status_code: int, heading: str = "", message: str = "") -> str:
+    """渲染 FeClaw 品牌错误页（404 / 403 共用；纯字符串替换，避免 CSS 花括号被 format）。
+
+    页面文案统一为「页面不存在 / 无权访问」，不再向用户暴露
+    ``Not a static site domain`` 这类内部路由细节（E2E-8 G1）。
+    """
+    heading = heading or str(status_code)
+    if not message:
+        message = (
+            "页面未找到 — 您访问的页面不存在或已被移除"
+            if status_code == 404
+            else "无权访问 — 您没有权限查看此页面"
+        )
+    summary = "页面未找到" if status_code == 404 else "无权访问"
+    return (
+        FECLAW_ERROR_TEMPLATE
+        .replace("__FECLAW_STATUS__", str(status_code))
+        .replace("__FECLAW_TITLE__", f"{status_code} - {summary} - FeClaw")
+        .replace("__FECLAW_HEADING__", heading)
+        .replace("__FECLAW_MESSAGE__", message)
+    )
+
+
+# 向后兼容：既有调用点仍使用这个常量（内容与 render_feclaw_error(404) 一致）
+FECLAW_NOT_FOUND_TEMPLATE = render_feclaw_error(404)
 
 # 站点暂停页面模板
 SUSPENDED_TEMPLATE = """<!DOCTYPE html>
@@ -359,6 +389,14 @@ async def serve_static_file(request: Request, file_path: str = ""):
             return HTMLResponse(
                 content=FECLAW_NOT_FOUND_TEMPLATE,
                 status_code=404
+            )
+        # P1-1（E2E-8 G1）：根域名的未知路径是浏览器导航时返回品牌 404 页面
+        # （/no-such-page-xyz、/agent/<hash>/no-such-subpage 都落在这里）；
+        # API / fetch（Accept 不含 text/html）仍保持 JSON，避免改变接口契约。
+        if wants_html(request):
+            return HTMLResponse(
+                content=render_feclaw_error(404),
+                status_code=404,
             )
         # 不是静态站点域名，返回 404
         raise HTTPException(status_code=404, detail="Not a static site domain")

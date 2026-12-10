@@ -10,6 +10,8 @@ DELETE /api/chat/sessions/{session_id} - 删除会话
 import json
 import asyncio
 import logging
+import hashlib
+import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,6 +27,7 @@ from services.web_channel_service import (
     AgentOwnershipError,
     SessionNotFoundError,
     WebChannelService,
+    subscribe_run_events,
 )
 from utils.agent_access import (
     get_agent_scoped_user_id,
@@ -46,6 +49,9 @@ router = APIRouter(tags=["FeClaw Chat"])
 # - 所有 classic / IM 路径都要求显式 `channel`，`wechat` 由 routers/wechat.py 接管，与 SSE 路由隔离
 ALLOWED_STREAM_CHANNELS = {"web", "mobile"}
 
+# R5b/T06：client_request_id 是**客户端可重试的稳定意图 ID**（最长 64，无空白）。
+_CLIENT_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
 
 class ChatRequest(BaseModel):
     """聊天请求"""
@@ -60,6 +66,8 @@ class ChatRequest(BaseModel):
     group_id: Optional[str] = None  # 群聊 ID（P0-2 fix：非空时走群聊逻辑）
     channel: str = Field(..., min_length=1)  # 白名单 {web, mobile}
     agent_hash: str = Field(..., min_length=1)  # body 优先于同名 query 参数
+    # R5b/T06：可选幂等键。缺省=None **完整保留旧客户端行为**（无自动重试去重保障）。
+    client_request_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class SessionResponse(BaseModel):
@@ -69,6 +77,9 @@ class SessionResponse(BaseModel):
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     topic: Optional[str] = None
+    # S6（§3.16 / §5.2）：渠道与正文由服务端拆好，前端不再把 `[web]/[mobile]` 当前正文。
+    channel: Optional[str] = None
+    topic_display: Optional[str] = None
     last_message: Optional[str] = None
     agent_id: Optional[str] = None
     agent_name: Optional[str] = None
@@ -110,6 +121,9 @@ class SessionDetailResponse(BaseModel):
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     topic: Optional[str] = None
+    # S6（§3.16 / §5.2）：同列表项，渠道与正文由服务端派生。
+    channel: Optional[str] = None
+    topic_display: Optional[str] = None
     agent_id: Optional[str] = None
     agent_name: Optional[str] = None
     type: str = "private"
@@ -138,6 +152,471 @@ def _parse_session_messages(session) -> List[Dict[str, Any]]:
         return []
 
 
+# ── R5b/T06：接受幂等预订（必须先于下载 / OCR / VFS / 模型）───────────────
+
+def _execution_store():
+    """按 §A.7 规则用**模块级 ``SessionLocal`` 的当前绑定**构造 ExecutionStore。
+
+    绝不直接取 ``runtime.db.session_factory``：这样 ``tests/conftest.py::real_db``
+    对模块级名字的 patch 仍然生效（否则会出现两库分裂），无 runtime 时回落默认适配。
+    """
+    from models import database as _database
+    from services.execution_store import ExecutionStore
+
+    return ExecutionStore(lambda: _database.SessionLocal())
+
+
+def request_fingerprint_payload(request: "ChatRequest") -> Dict[str, Any]:
+    """请求的**稳定规范描述符**（交给 ExecutionStore 做 sha256 指纹）。
+
+    刻意**不含** ``session_id``：C4 明确要求「重试检索身份键不包含客户端尚未获知的
+    session_id」，否则首次建会话后重试就永远命不中。原图 data URL 只算 hash，不落原串。
+    """
+    def _digest(value: Optional[str]) -> Optional[str]:
+        if not value:
+            return None
+        return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+
+    return {
+        "v": 1,
+        "agent_hash": request.agent_hash,
+        "channel": request.channel,
+        "group_id": request.group_id,
+        "content": request.content,
+        "image_sha256": _digest(request.image_url),
+        "file_path": request.file_path,
+        "file_name": request.file_name,
+    }
+
+
+def _sse(event: str, payload: Dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def accept_chat_request(
+    *,
+    user_id: int,
+    agent_hash: str,
+    channel: str,
+    client_request_id: str,
+    request: "ChatRequest",
+    resolve_session,
+    budget_limit: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """接受事务：幂等预订先于任何下载 / OCR / VFS / 模型 / 积分。
+
+    * 同 ID 同 payload → 返回已有 run（``deduplicated=True``），**不建会话、不下载、
+      不调模型**。
+    * 同 ID 异 payload → :class:`HTTPException` 409，**在返回 StreamingResponse 之前**。
+    * 新建 → 先解析/创建会话并把它绑定到 run，然后原子保留 run（唯一键）。
+
+    ``resolve_session`` 是「找/建会话」的注入点（返回 session_id）；它只做 DB 写入，
+    不含任何外部副作用。本函数**不**调用 ChatService / 模型 / 下载。
+    """
+    from services.execution_store import RequestConflict
+    from services.execution_store import _fingerprint as _payload_fingerprint
+
+    payload = request_fingerprint_payload(request)
+    store = _execution_store()
+
+    # ① 只读预检：同 ID 已有 run 时绝不产生任何会话/下载/模型副作用。
+    existing = store.get_by_request(
+        user_id=user_id, agent_hash=agent_hash, channel=channel,
+        client_request_id=client_request_id,
+    )
+    if existing is not None:
+        if existing.request_hash != _payload_fingerprint(payload):
+            raise HTTPException(
+                status_code=409,
+                detail="client_request_id 已用于不同 payload 的请求（同 ID 异 payload）",
+            )
+        return {
+            "run_id": existing.run_id,
+            "state": existing.state,
+            # 重连/恢复用：claim 需要 expected_version（created 的 run 初始为 1）。
+            "version": existing.version,
+            "session_id": existing.session_id,
+            "outcome": existing.outcome,
+            "error_code": existing.error_code,
+            "history_persisted": existing.history_persisted,
+            "client_request_id": client_request_id,
+            "deduplicated": True,
+        }
+
+    # ② 新建：先「找/建会话并绑定 run」，再原子保留 run（唯一键）→ commit。
+    session_id = resolve_session()
+    try:
+        accepted = store.accept_run(
+            user_id=user_id, agent_hash=agent_hash, channel=channel,
+            client_request_id=client_request_id,
+            request_payload=payload,
+            session_id=session_id,
+            budget_limit=budget_limit,
+        )
+    except RequestConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="client_request_id 已用于不同 payload 的请求（同 ID 异 payload）",
+        ) from exc
+
+    return {
+        "run_id": accepted.run_id,
+        "state": accepted.state,
+        "version": 1,          # accept_run 新建行的初始 version
+        "session_id": session_id,
+        "outcome": None,
+        "error_code": None,
+        "history_persisted": None,
+        "client_request_id": client_request_id,
+        # 并发下别人先建好：本次按幂等命中处理，不再执行第二次。
+        "deduplicated": not accepted.created,
+    }
+
+
+def idempotent_hit_stream(run: Dict[str, Any]):
+    """幂等命中的 SSE：只报告已有 run 状态，**不执行第二次模型/下载**。"""
+    async def _gen():
+        yield _sse("accepted", {
+            "run_id": run.get("run_id"),
+            "session_id": run.get("session_id"),
+            "state": run.get("state"),
+            "deduplicated": True,
+        })
+        yield _sse("done", {
+            "run_id": run.get("run_id"),
+            "session_id": run.get("session_id"),
+            "state": run.get("state"),
+            "outcome": run.get("outcome") or run.get("state"),
+            "history_persisted": run.get("history_persisted"),
+            "deduplicated": True,
+            "usage": {},
+        })
+
+    return _gen()
+
+
+# ── R5c：单进程 Runner 的路由 seam（flag 缺省关闭 → 下面的旧路径逐字不变）──
+
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+def _runner_enabled() -> bool:
+    from services.run_supervisor import runner_enabled
+
+    return runner_enabled()
+
+
+def _get_run_supervisor():
+    """从**本 app 的** Runtime 取 supervisor（per-app；无则 None）。"""
+    from services.run_supervisor import get_supervisor
+
+    return get_supervisor()
+
+
+def _budget_limit_summary() -> Optional[Dict[str, Any]]:
+    """接受事务里持久化的预算摘要（只存上限，不存花费/正文）。"""
+    if not getattr(settings, "RUN_BUDGET_ENABLED", True):
+        return None
+    return {
+        "max_tool_calls": getattr(settings, "RUN_BUDGET_MAX_TOOL_CALLS", None),
+        "max_input_tokens": getattr(settings, "RUN_BUDGET_MAX_INPUT_TOKENS", None),
+        "max_output_tokens": getattr(settings, "RUN_BUDGET_MAX_OUTPUT_TOKENS", None),
+        "max_child_runs": getattr(settings, "RUN_BUDGET_MAX_CHILD_RUNS", None),
+        "max_seconds": getattr(settings, "RUN_BUDGET_MAX_SECONDS", None),
+        "max_cost_cny": getattr(settings, "RUN_BUDGET_MAX_COST_CNY", None),
+    }
+
+
+def _new_run_ledger(run_id: str):
+    """Runner 的 RunBudgetLedger（与 ChatService._begin_run_budget 同一口径）。"""
+    try:
+        from services.chat_service import build_run_budget_ledger
+
+        return build_run_budget_ledger(run_id, label="chat")
+    except Exception:  # noqa: BLE001 - 预算构造失败不阻断执行（账本为 None 即旧行为）
+        import logging
+
+        logging.getLogger(__name__).error(
+            "[Runner] build_run_budget_ledger failed run=%s", run_id, exc_info=True,
+        )
+        return None
+
+
+def _build_runner_factory(
+    *,
+    user_id: int,
+    agent_hash: str,
+    channel: str,
+    content: str,
+    session_id: Optional[str],
+    image_url: Optional[str],
+    file_path: Optional[str],
+    file_name: Optional[str],
+    message_store_flag: Optional[str],
+    accepted: Dict[str, Any],
+    budget_ledger: Any = None,
+):
+    """构造 run task 的执行入口：**自己开会话**，绝不复用请求作用域 session。
+
+    接受事务已把 run 绑定到 ``session_id``；这里只按同一 ``session_id`` 重新解析
+    会话并驱动既有 ``WebChannelService.chat_stream``（不复制第二个执行循环）。
+    下载/OCR/附件 staging 因此都归属 run，而不是藏在 HTTP 响应生成器里。
+    """
+
+    def _factory():
+        async def _gen():
+            # §A.7：走模块级 ``SessionLocal`` 的当前绑定（real_db / runtime 委托都生效）。
+            from models import database as _database
+
+            db = _database.SessionLocal()
+            try:
+                service = WebChannelService(
+                    db,
+                    user_id=user_id,
+                    agent_hash=agent_hash,
+                    channel=channel,
+                    message_store=message_store_flag,
+                )
+                async for chunk in service.chat_stream(
+                    content,
+                    session_id=session_id,
+                    image_url=image_url,
+                    file_path=file_path,
+                    file_name=file_name,
+                    channel=channel,
+                    accepted=accepted,
+                    budget_ledger=budget_ledger,
+                ):
+                    yield chunk
+            finally:
+                db.close()
+
+        return _gen()
+
+    return _factory
+
+
+# ── R5c commit2：断连恢复（复用本端点 + client_request_id，不新增路由）────────
+
+_TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "partial", "unknown"})
+_SNAPSHOT_MAX_MESSAGES = 200
+_SNAPSHOT_MAX_CONTENT = 8000
+
+
+def _load_message_snapshot(
+    db: Session, *, user_id: int, session_id: Optional[str]
+) -> Dict[str, Any]:
+    """读取**已持久化**消息快照（重连恢复的权威来源，不是本地 draft）。
+
+    只取最近的文本快照：``role/content/timestamp/tool_calls/message_id``；附件
+    仍由既有会话详情接口提供（这里不把 data URL 塞进 SSE 事件）。截断时显式
+    标记 ``truncated``，不假装是完整历史。
+    """
+    if not session_id:
+        return {"session_id": None, "messages": [], "message_count": 0,
+                "truncated": False, "available": False}
+    from models.database import ConversationSession
+
+    try:
+        session = db.query(ConversationSession).filter(
+            ConversationSession.session_id == session_id,
+            ConversationSession.user_id == int(user_id),
+        ).first()
+    except Exception:  # noqa: BLE001 - 快照失败不能把重连变成 500
+        return {"session_id": session_id, "messages": [], "message_count": 0,
+                "truncated": False, "available": False}
+    if session is None:
+        return {"session_id": session_id, "messages": [], "message_count": 0,
+                "truncated": False, "available": False}
+
+    messages = _parse_session_messages(session)
+    total = len(messages)
+    trimmed = (
+        messages[-_SNAPSHOT_MAX_MESSAGES:]
+        if total > _SNAPSHOT_MAX_MESSAGES else messages
+    )
+    projection: List[Dict[str, Any]] = []
+    for msg in trimmed:
+        if not isinstance(msg, dict):
+            continue
+        projection.append({
+            "role": msg.get("role", "user"),
+            "content": _message_content_as_text(msg.get("content"))[:_SNAPSHOT_MAX_CONTENT],
+            "timestamp": msg.get("timestamp"),
+            "tool_calls": msg.get("tool_calls"),
+            "message_id": msg.get("message_id"),
+        })
+    return {
+        "session_id": session_id,
+        "messages": projection,
+        "message_count": int(session.message_count or total),
+        "truncated": total > _SNAPSHOT_MAX_MESSAGES,
+        "available": True,
+    }
+
+
+def _resume_run_stream(
+    accepted_run: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    supervisor,
+    *,
+    after_seq: int = 0,
+):
+    """重连的 SSE：先给 run 状态 + 消息快照，再跟随后续事件（不逐 token 重放）。
+
+    已终态：直接发终态 DONE 并结束，**绝不重新执行**。
+    本地仍有执行者：从当前事件末端继续订阅（不重放已看过的 token）。
+    本地没有执行者且未终态：只报告状态，明确 ``run_not_running``，不双跑。
+    """
+
+    async def _gen():
+        run_id = accepted_run.get("run_id")
+        state = (accepted_run.get("state") or "").strip()
+        outcome = (accepted_run.get("outcome") or "").strip()
+        base = {
+            "run_id": run_id,
+            "session_id": accepted_run.get("session_id"),
+            "state": state,
+            "client_request_id": accepted_run.get("client_request_id"),
+            "deduplicated": True,
+            "resumed": True,
+        }
+        yield _sse("run_state", {**base, "snapshot": snapshot})
+
+        if state in _TERMINAL_STATES:
+            yield _sse("done", {
+                **base,
+                "outcome": outcome or state,
+                "error_code": accepted_run.get("error_code"),
+                "history_persisted": accepted_run.get("history_persisted"),
+                "usage": {},
+            })
+            return
+
+        if supervisor is not None and supervisor.has_run(run_id):
+            # 只订阅后续事件：首版不承诺逐 token 重放（方案 §5.4 #3）。
+            async for chunk in supervisor.subscribe(run_id, after_seq=after_seq):
+                yield chunk
+            return
+
+        # 没有本地执行者且不是终态：明确报告，不重新执行也不挂着不结束。
+        yield _sse("done", {
+            **base,
+            "outcome": "unknown",
+            "error_code": (
+                "cancel_requested" if state == "cancel_requested"
+                else "run_not_running"
+            ),
+            "history_persisted": accepted_run.get("history_persisted"),
+            "usage": {},
+        })
+
+    return _gen()
+
+
+def _runner_reconnect_response(
+    *,
+    accepted_run: Dict[str, Any],
+    supervisor,
+    db: Session,
+    user_id: int,
+    target_hash: str,
+    request: "ChatRequest",
+    message_store_flag: Optional[str],
+):
+    """幂等命中（同 ID 重试/重连）的 runner 分支：不新增路由、不重复执行。"""
+    run_id = accepted_run["run_id"]
+    state = (accepted_run.get("state") or "").strip()
+    snapshot = _load_message_snapshot(
+        db, user_id=user_id, session_id=accepted_run.get("session_id"),
+    )
+    # 在**构造响应时**固定订阅起点：只投递这之后的新事件（不逐 token 重放）。
+    # 若放进生成器里惰性计算，恢复期间新发布的事件会被一起跳过。
+    after_seq = supervisor.last_seq(run_id) if supervisor is not None else 0
+
+    # 进程重启留下的 queued run：没有执行者，可以安全 claim 一次（仍由 DB 单写者裁决）。
+    if state == "queued" and supervisor is not None:
+        budget_ledger = _new_run_ledger(run_id)
+        factory = _build_runner_factory(
+            user_id=user_id,
+            agent_hash=target_hash,
+            channel=request.channel,
+            content=request.content,
+            session_id=accepted_run.get("session_id"),
+            image_url=request.image_url,
+            file_path=request.file_path,
+            file_name=request.file_name,
+            message_store_flag=message_store_flag,
+            accepted=accepted_run,
+            budget_ledger=budget_ledger,
+        )
+        started = supervisor.start(
+            run_id,
+            factory=factory,
+            expected_version=int(accepted_run.get("version") or 1),
+            ledger=budget_ledger,
+        )
+        if started.started:
+            return StreamingResponse(
+                subscribe_run_events(run_id), media_type="text/event-stream",
+                headers=_SSE_HEADERS,
+            )
+        if budget_ledger is not None:
+            try:
+                budget_ledger.close(outcome="unknown", error_code="claim_conflict")
+            except Exception:  # noqa: BLE001
+                pass
+
+    if supervisor is not None and supervisor.has_run(run_id):
+        return StreamingResponse(
+            _resume_run_stream(
+                accepted_run, snapshot, supervisor, after_seq=after_seq,
+            ),
+            media_type="text/event-stream", headers=_SSE_HEADERS,
+        )
+
+    if state in {"running", "waiting_approval"}:
+        # 别的执行者/进程持有 run：绝不启动第二个执行者。
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "该运行正在由其他执行者处理，本次重连不会重复执行；"
+                "请稍后用同一 client_request_id 查询状态"
+            ),
+        )
+
+    # 终态 / cancel_requested：只给状态与快照，绝不重新执行。
+    return StreamingResponse(
+        _resume_run_stream(accepted_run, snapshot, supervisor, after_seq=after_seq),
+        media_type="text/event-stream", headers=_SSE_HEADERS,
+    )
+
+
+# S6（§3.16 / §5.2）：classic 会话把渠道标记写成 `topic` 前缀（`[web]` / `[mobile]`）。
+# 前缀**不是**话题正文：展示值必须由服务端拆分，前端不再自己截/猜。
+# 注意：只读 `topic`，不碰 `session.channel` 列（IM 专用），也不改 R5b 的
+# accept / 幂等 / web_channel_service 的 `f"[{channel}]"` 写入契约。
+_TOPIC_CHANNEL_PREFIX = re.compile(r"^\s*\[(web|mobile)\]\s*", re.IGNORECASE)
+
+
+def split_topic_channel(topic: Optional[str]):
+    """``topic`` → ``(channel, topic_display)``。
+
+    - 有前缀：``channel`` 为 ``web`` / ``mobile``，``topic_display`` 为去掉前缀
+      并 trim 后的正文；
+    - 无前缀：``channel`` 为 ``None``，``topic_display`` 为原文（原样，不截断）。
+    """
+    raw = topic or ""
+    match = _TOPIC_CHANNEL_PREFIX.match(raw)
+    if match:
+        return match.group(1).lower(), raw[match.end():].strip()
+    return None, raw
+
+
 def serialize_session(session, agent=None) -> SessionResponse:
     """序列化会话列表项，并携带 Agent 绑定元数据。"""
     messages = _parse_session_messages(session)
@@ -146,12 +625,15 @@ def serialize_session(session, agent=None) -> SessionResponse:
         last = messages[-1] if isinstance(messages[-1], dict) else {}
         last_message = _message_content_as_text(last.get("content"))[:50]
     agent_hash = session.agent_hash
+    channel, topic_display = split_topic_channel(session.topic)
     return SessionResponse(
         session_id=session.session_id,
         message_count=session.message_count or 0,
         created_at=session.created_at,
         updated_at=session.updated_at,
         topic=session.topic or "[web]",
+        channel=channel,
+        topic_display=topic_display,
         last_message=last_message,
         agent_id=agent_hash,
         agent_name=(agent.name if agent else None),
@@ -166,12 +648,15 @@ def serialize_session_detail(session, agent=None) -> SessionDetailResponse:
     """序列化会话详情，保留附件和工具调用字段。"""
     messages = _parse_session_messages(session)
     agent_hash = session.agent_hash
+    channel, topic_display = split_topic_channel(session.topic)
     return SessionDetailResponse(
         session_id=session.session_id,
         message_count=session.message_count or 0,
         created_at=session.created_at,
         updated_at=session.updated_at,
         topic=session.topic or "[web]",
+        channel=channel,
+        topic_display=topic_display,
         agent_id=agent_hash,
         agent_name=(agent.name if agent else None),
         type="private",
@@ -247,6 +732,9 @@ async def chat_stream(
         db,
         user_id=user_id,
         channel=request.channel,
+        # R5b：按请求 flag（缺省读环境默认；两边都缺省时保持旧路径，行为不变）。
+        # 只是可选请求头，不改请求体/路由/鉴权，也不改变缺省语义。
+        message_store=req.headers.get("x-feclaw-message-store"),
     )
     try:
         target_agent = await chat_service.resolve_agent(
@@ -302,8 +790,66 @@ async def chat_stream(
 
     logger.info(f"[chat_stream] user_id={user_id}, content={request.content[:50]}..., image_url={request.image_url[:50] if request.image_url else None}...")
 
+    # R5b/T06：接受幂等预订必须**先于**下载 / OCR / VFS / 模型，且同 ID 异 payload
+    # 必须在返回 StreamingResponse 之前以 409 结束（不能变成 200 后的流错误）。
+    accepted_run: Optional[Dict[str, Any]] = None
+    # R5c：runner 开启时把本次 RunBudget 上限摘要写进接受事务（只存上限，不存花费）。
+    # flag 关闭时不传，旧路径写入的 run 行逐字不变。
+    budget_limit = _budget_limit_summary() if _runner_enabled() else None
+    if request.client_request_id:
+        if not _CLIENT_REQUEST_ID_RE.match(request.client_request_id):
+            raise HTTPException(
+                status_code=422,
+                detail="client_request_id 格式非法（1-64 位字母/数字/._:-）",
+            )
+
+        def _resolve_session_id() -> str:
+            return chat_service.get_or_create_session(
+                request.session_id, channel=request.channel,
+            ).session_id
+
+        try:
+            accepted_run = accept_chat_request(
+                user_id=user_id,
+                agent_hash=target_hash,
+                channel=request.channel,
+                client_request_id=request.client_request_id,
+                request=request,
+                resolve_session=_resolve_session_id,
+                budget_limit=budget_limit,
+            )
+        except SessionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Session not found") from exc
+
+        if accepted_run["deduplicated"]:
+            # R5c：runner 开启时，幂等命中走「状态 + 消息快照 + 继续订阅」的恢复
+            # 语义（终态不重跑、running 不双跑）；flag 关闭时保持 R5b 的旧形为。
+            if _runner_enabled():
+                supervisor = _get_run_supervisor()
+                if supervisor is not None:
+                    return _runner_reconnect_response(
+                        accepted_run=accepted_run,
+                        supervisor=supervisor,
+                        db=db,
+                        user_id=user_id,
+                        target_hash=target_hash,
+                        request=request,
+                        message_store_flag=req.headers.get("x-feclaw-message-store"),
+                    )
+            # 幂等命中：不建会话、不下载、不调模型，只报告已有 run 状态。
+            return StreamingResponse(
+                idempotent_hit_stream(accepted_run),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
     # 在 StreamingResponse 启动前校验 session 绑定，让 mismatch 返回明确 404，
-    # 而不是先返回 200 再在生成器内部失败。
+    # 而不是先返回 200 再在生成器内部失败。（旧客户端无 client_request_id：保留此
+    # 校验并保持原行为，**明确无自动重试去重保障**。）
     if request.session_id:
         try:
             chat_service.get_or_create_session(
@@ -313,14 +859,75 @@ async def chat_stream(
         except SessionNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Session not found") from exc
 
+    # 接受事务已解析/创建并绑定了会话：流里必须复用**同一个** session_id，
+    # 否则 run 绑定 A 会话而消息写进 B 会话（首次请求 session_id=None 时必现）。
+    effective_session_id = (
+        accepted_run["session_id"] if accepted_run and accepted_run.get("session_id")
+        else request.session_id
+    )
+
+    # ── R5c：runner flag 打开且本次已接受出持久 run → 执行权交给 supervisor ──
+    # 只有 accept_chat_request 真正建了 run（client_request_id 路径）才有可 claim
+    # 的 run；旧客户端无 ID 时继续走下面的旧路径（明确无自动重试去重保障）。
+    if accepted_run is not None and _runner_enabled():
+        supervisor = _get_run_supervisor()
+        if supervisor is None:
+            # 已接受但本进程没有执行者：明确失败，不留孤儿 run（§A.10 守卫）。
+            raise HTTPException(
+                status_code=503,
+                detail="本次请求已接受但执行器未就绪；请稍后用同一 client_request_id 重试",
+            )
+        # R5c commit3：本次 run 的预算账本由 supervisor 持有；ChatService 复用
+        # 同一本账（模型/工具/child/后台任务花费都归到本次 run）。
+        budget_ledger = _new_run_ledger(accepted_run["run_id"])
+        factory = _build_runner_factory(
+            user_id=user_id,
+            agent_hash=target_hash,
+            channel=request.channel,
+            content=request.content,
+            session_id=effective_session_id,
+            image_url=request.image_url,
+            file_path=request.file_path,
+            file_name=request.file_name,
+            message_store_flag=req.headers.get("x-feclaw-message-store"),
+            accepted=accepted_run,
+            budget_ledger=budget_ledger,
+        )
+        started = supervisor.start(
+            accepted_run["run_id"], factory=factory, expected_version=1,
+            ledger=budget_ledger,
+        )
+        if not started.started:
+            # 已有执行者（并发/重放）：明确冲突，绝不双跑。
+            if budget_ledger is not None:
+                try:
+                    budget_ledger.close(
+                        outcome="unknown", error_code="claim_conflict")
+                except Exception:  # noqa: BLE001
+                    pass
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "该请求的运行已被认领，未重复执行；可凭 client_request_id 查询状态"
+                ),
+            )
+        # SSE 只订阅：断开=退订，不会取消上面的 run task。
+        return StreamingResponse(
+            subscribe_run_events(accepted_run["run_id"]),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
+
+    # 旧路径（runner 关闭 / 无 client_request_id）：逐字不变。
     return StreamingResponse(
         chat_service.chat_stream(
             request.content,
-            session_id=request.session_id,
+            session_id=effective_session_id,
             image_url=request.image_url,
             file_path=request.file_path,
             file_name=request.file_name,
             channel=request.channel,
+            accepted=accepted_run,
         ),
         media_type="text/event-stream",
         headers={
@@ -859,7 +1466,8 @@ async def create_chat_session(
     request: CreateSessionRequest,
     req: Request,
     user_id: int = Depends(get_agent_scoped_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ) -> CreateSessionResponse:
     """
     创建一个新会话（Mobile 一对一场景）。
@@ -1063,7 +1671,8 @@ async def archive_session(
     session_id: str,
     req: Request,
     user_id: int = Depends(get_agent_scoped_user_id),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """
     归档会话

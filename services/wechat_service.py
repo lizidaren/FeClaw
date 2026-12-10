@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import time
+import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import threading
@@ -38,6 +39,10 @@ from .wechat.sdk_adapter import (
 )
 
 logger = logging.getLogger(__name__)
+
+# R9：``_begin_delivery`` 的哨兵值 —— 表示「同幂等键已投递，本次抑制发送」。
+# 用独立对象而不是 None，避免与「flag 关闭 / 账本不可用」的 None 混淆。
+_DELIVERY_SUPPRESSED = object()
 
 
 class WeChatService:
@@ -720,7 +725,14 @@ class WeChatService:
                     logger.debug("[WeChat] sdk_loop calling client.start() for user {}".format(user_id))
                     # Run bot.start() in a separate daemon thread with its own event loop
                     # This prevents blocking the main event loop
-                    bot_thread = threading.Thread(target=run_bot, daemon=True)
+                    # B3: run_bot 线程内 SDK adapter 读写主库；sdk_loop 本身已在
+                    # copy_context().run 中（见下方 run_in_executor），此处再包一层
+                    # 让其继承同一份调用方 context。
+                    bot_thread = threading.Thread(
+                        target=contextvars.copy_context().run,
+                        args=(run_bot,),
+                        daemon=True,
+                    )
                     bot_thread.start()
 
                     # Wait for thread with timeout so we can check _polling_running
@@ -760,7 +772,9 @@ class WeChatService:
             # Ensure _polling_running is False when loop exits (in case of other exit paths)
             self._polling_running[user_id] = False
 
-        task = loop.run_in_executor(executor, sdk_loop)
+        # B3: run_in_executor(自定义 executor) 不复制 contextvars；把调用方
+        # context 带进 sdk_loop，其内部再派生的 run_bot 线程才能继承。
+        task = loop.run_in_executor(executor, contextvars.copy_context().run, sdk_loop)
         self._polling_tasks[user_id] = task
         logger.info("[WeChat] Started SDK polling loop for user {} in executor".format(user_id))
 
@@ -872,6 +886,9 @@ class WeChatService:
 
         # Schedule the async handler in the main event loop (not the SDK's loop)
         # 带上 agent 上下文（轮询会话的 user_id + bot id），路由才不会命中旧绑定（§AH）
+        # B3 登记（不改语义）：run_coroutine_threadsafe 从 SDK 线程回主循环所建
+        # Task 的 context 取自主循环回调线程当时的上下文，静态无法判定是否继承
+        # 请求 runtime；此为 B3 之后的实测项，不在本次改语义范围内。
         future = asyncio.run_coroutine_threadsafe(
             self._handle_message(msg_dict, user_id=user_id, ilink_bot_id=session_bot_id),
             main_loop
@@ -1578,14 +1595,117 @@ class WeChatService:
         text: str,
         context_token: str = None,
         base_info: Dict[str, Any] = None,
-        agent_hash: str = None
+        agent_hash: str = None,
+        delivery_key: str = None,
+        delivery_meta: Dict[str, Any] = None,
     ) -> bool:
         """发送消息，超过 2000 字符时分片发送
 
         Args:
             agent_hash: agent 上下文（B 节）。调用方知道是哪个 Agent 在发就必须传，
                 否则 DB 兜底查询只能按 ilink_user_id 猜，可能用错 bot_token（§AC）。
+            delivery_key: R9 稳定幂等键（可选）。给出且 flag（``FECLAW_REPLY_DELIVERY``）
+                开启时，**发送前**先落 ``reply_deliveries.pending``、发送后落终态；
+                同 key 已投递则直接抑制（返回 True，不再真正发送）。缺省 None =
+                现有行为逐字不变（不写库、不多一次 DB 往返）。
+            delivery_meta: 仅白名单键会落库（正文/凭证一律丢弃）。
         """
+        store = None
+        delivery_id = None
+        if delivery_key:
+            store, delivery_id = self._begin_delivery(
+                to_user_id=to_user_id, text=text, agent_hash=agent_hash,
+                delivery_key=delivery_key, delivery_meta=delivery_meta,
+            )
+            if store is _DELIVERY_SUPPRESSED:
+                return True  # 幂等命中：这条消息此前已投递，不再重复发送
+
+        try:
+            ok = await self._send_message_impl(
+                to_user_id=to_user_id,
+                text=text,
+                context_token=context_token,
+                base_info=base_info,
+                agent_hash=agent_hash,
+            )
+        except Exception as exc:  # noqa: BLE001 - 先落 failed 再向上抛
+            self._finish_delivery(store, delivery_id, ok=False,
+                                  error_code=type(exc).__name__)
+            raise
+
+        self._finish_delivery(
+            store, delivery_id, ok=bool(ok),
+            error_code=None if ok else "wechat_send_false",
+        )
+        return ok
+
+    # ── R9 投递账本接线（仅发送边界；不改变无 key 的调用方行为）────────────
+    def _begin_delivery(self, *, to_user_id: str, text: str,
+                        agent_hash: str = None, delivery_key: str = None,
+                        delivery_meta: Dict[str, Any] = None):
+        """发送前落 pending；返回 (store, delivery_id)，幂等命中返回哨兵。
+
+        账本自身故障（表缺失 / 库不可用）只记 warning 并返回 (None, None)：宁可
+        退回旧路径发出去，也不让投递账本变成新的「发不出消息」单点。
+        """
+        try:
+            from services.reply_delivery import (
+                ReplyDeliveryStore,
+                canonical_payload_digest,
+                reply_delivery_enabled,
+            )
+        except Exception as exc:  # pragma: no cover - 模块不可用时走旧路径
+            logger.warning("[WeChat] ReplyDelivery 不可用，跳过投递账本: %s", exc)
+            return None, None
+        if not reply_delivery_enabled():
+            return None, None
+        try:
+            store = ReplyDeliveryStore()
+            meta = dict(delivery_meta or {})
+            meta.setdefault("channel", "wechat")
+            meta.setdefault("agent_hash", agent_hash)
+            meta.setdefault("content_len", len(text or ""))
+            result = store.enqueue(
+                channel="wechat",
+                target_ref=f"wechat:{to_user_id}",
+                payload_digest=canonical_payload_digest(text, None),
+                idempotency_key=delivery_key,
+                payload_meta=meta,
+            )
+        except Exception as exc:  # noqa: BLE001 - 账本失败不阻塞发送
+            logger.warning("[WeChat] 投递账本写入失败，退化直接发送: %s", exc)
+            return None, None
+        if not result.should_send:
+            logger.info(
+                "[WeChat] delivery 幂等命中，抑制重复发送 key=%s state=%s",
+                delivery_key, result.state,
+            )
+            return _DELIVERY_SUPPRESSED, result.delivery_id
+        return store, result.delivery_id
+
+    def _finish_delivery(self, store, delivery_id, *, ok: bool,
+                         error_code: str = None) -> None:
+        """发送后落终态（delivered / failed）。账本错误只记 warning。"""
+        if not store or not delivery_id or store is _DELIVERY_SUPPRESSED:
+            return
+        try:
+            if ok:
+                store.mark_delivered(delivery_id)
+            else:
+                store.mark_failed(delivery_id,
+                                  error_code=error_code or "wechat_send_failed")
+        except Exception as exc:  # pragma: no cover - 账本失败不影响返回值
+            logger.warning("[WeChat] 投递终态写入失败 delivery=%s: %s", delivery_id, exc)
+
+    async def _send_message_impl(
+        self,
+        to_user_id: str,
+        text: str,
+        context_token: str = None,
+        base_info: Dict[str, Any] = None,
+        agent_hash: str = None
+    ) -> bool:
+        """实际发送（分片 + 单条），不含投递账本。"""
         text = text or ""
         # 微信 Markdown 渲染器会将 {…} 识别为 LaTeX 公式起止符
         # 使用零宽空格断开大括号序列，防止渲染异常但视觉不变

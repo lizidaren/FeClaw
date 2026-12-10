@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import logging
 import traceback
+import contextvars
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from concurrent.futures import ThreadPoolExecutor
@@ -417,6 +418,38 @@ class AIToolsMixin(AgentToolsServiceBase):
 
         actual_timeout = timeout_seconds if timeout_seconds else 600
 
+        # T07：子助手必须继承父 run 的预算与 deadline（child 只能缩小，不能放大）。
+        # 父账本经 contextvar 从 AgentExecutor.execute_tool 传入；没有父账本时
+        # 保持旧行为（不凭空造一个“免费”账本）。
+        from services.execution_policy import (
+            BudgetExceeded,
+            bind_budget_ledger,
+            current_budget_ledger,
+        )
+        _parent_ledger = current_budget_ledger()
+        _child_ledger = None
+        _child_budget = None
+        if _parent_ledger is not None:
+            if _parent_ledger.compute_cancel_outcome() is not None:
+                # 父任务已请求取消：不再启动新的可写 child（取消不得扩散成新工作）。
+                return "Error: 父任务已请求取消，子助手未启动"
+            try:
+                _parent_ledger.reserve_child_run()
+            except BudgetExceeded as exc:
+                return f"Error: 子助手预算已耗尽（{exc.dimension}），已拒绝启动"
+            _child_budget = _parent_ledger.child_remaining_budget(
+                max_tool_calls=getattr(settings, "RUN_BUDGET_SUBAGENT_MAX_TOOL_CALLS", 8),
+                max_output_tokens=getattr(settings, "RUN_BUDGET_SUBAGENT_MAX_OUTPUT_TOKENS", 4096),
+                max_seconds=actual_timeout,
+                max_child_runs=0,
+            )
+            try:
+                _child_ledger = _parent_ledger.child(
+                    budget=_child_budget, label=f"subagent:{call_id}",
+                )
+            except Exception as exc:  # PolicyError：父预算更紧/不可派生
+                return f"Error: 子助手预算无法派生（{exc}），已拒绝启动"
+
         start_time = time.time()
         call_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{self.agent_hash}"
 
@@ -519,6 +552,7 @@ class AIToolsMixin(AgentToolsServiceBase):
 
             # T04：子助手只能用**只读子上下文**（父上下文的子集；不能继承代码执行/
             # 发布/发送能力）。身份仍绑定同一 user/agent，范围收窄到 agent。
+            # T07：预算/deadline 来自父 run 的账本（只能更窄），不再新建不限预算上下文。
             def _subagent_context():
                 from services.execution_context import build_context
                 from services.execution_policy import POLICY_MODE_READONLY
@@ -529,6 +563,9 @@ class AIToolsMixin(AgentToolsServiceBase):
                     "subagent",
                     policy_mode=POLICY_MODE_READONLY,
                     allowed_resource_scopes={"agent"},
+                    deadline=(_parent_ledger.deadline if _parent_ledger is not None else None),
+                    budget=_child_budget,
+                    budget_ledger=_child_ledger,
                 )
 
             executor = AgentExecutor(
@@ -548,12 +585,14 @@ class AIToolsMixin(AgentToolsServiceBase):
                 ):
                     if step.step_type == "token":
                         result += step.content
-                    elif step.step_type == "error":
+                    elif step.step_type in ("error", "terminal"):
                         raise Exception(step.content)
                 return result
 
             try:
-                content = asyncio.run(_run())
+                # T07：子线程内的模型调用/工具调用都记在 child 账本上（父预算的子集）。
+                with bind_budget_ledger(_child_ledger):
+                    content = asyncio.run(_run())
                 logger.info(f"[SPAWN_SUBAGENT] SUCCESS - response length={len(content)}")
                 return content
             except Exception as e:
@@ -564,29 +603,39 @@ class AIToolsMixin(AgentToolsServiceBase):
         result_content = None
         for attempt in range(max_retries + 1):
             try:
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(_run_subagent_in_thread)
+                # T07：不用 `with ThreadPoolExecutor(...)`。future timeout ≠ 停止，
+                # 而 `__exit__` 会 shutdown(wait=True) 把超时变成“一直等线程跑完”，
+                # 既掩盖了不可取消，又可能在取消后继续阻塞。这里 wait=False，
+                # 超时由外层记 unknown，绝不宣称 cancelled。
+                executor = ThreadPoolExecutor(max_workers=1)
+                try:
+                    # B3: 子线程内 asyncio.run(_run()) → AgentExecutor →
+                    # SessionLocal()；submit 不复制 contextvars，需显式带调用方 context。
+                    future = executor.submit(
+                        contextvars.copy_context().run, _run_subagent_in_thread
+                    )
                     result_content = future.result(timeout=actual_timeout + 10).strip()
+                finally:
+                    executor.shutdown(wait=False)
+                elapsed_time = time.time() - start_time
+                logger.info(f"[spawn_subagent] SUCCESS - call_id={call_id}, elapsed={elapsed_time:.2f}s, output_len={len(result_content)}, attempts={attempt + 1}")
 
-                    elapsed_time = time.time() - start_time
-                    logger.info(f"[spawn_subagent] SUCCESS - call_id={call_id}, elapsed={elapsed_time:.2f}s, output_len={len(result_content)}, attempts={attempt + 1}")
+                MAX_OUTPUT_LENGTH = 2000
+                if summarize_output and len(result_content) > MAX_OUTPUT_LENGTH:
+                    logger.info(f"[spawn_subagent] Output exceeds {MAX_OUTPUT_LENGTH} chars, generating summary...")
 
-                    MAX_OUTPUT_LENGTH = 2000
-                    if summarize_output and len(result_content) > MAX_OUTPUT_LENGTH:
-                        logger.info(f"[spawn_subagent] Output exceeds {MAX_OUTPUT_LENGTH} chars, generating summary...")
+                    summary = self._summarize_subagent_output(
+                        task=task,
+                        output=result_content,
+                    )
 
-                        summary = self._summarize_subagent_output(
-                            task=task,
-                            output=result_content,
-                        )
+                    log_path = None
+                    try:
+                        today = datetime.now().strftime("%Y-%m-%d")
+                        log_dir = f"{TOOL_LOG_ROOT}/{today}/subagent"
+                        log_path = f"{log_dir}/{call_id}.log"
 
-                        log_path = None
-                        try:
-                            today = datetime.now().strftime("%Y-%m-%d")
-                            log_dir = f"{TOOL_LOG_ROOT}/{today}/subagent"
-                            log_path = f"{log_dir}/{call_id}.log"
-
-                            log_content = f"""# Sub-agent 执行日志
+                        log_content = f"""# Sub-agent 执行日志
 
 **执行时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 **Call ID**: {call_id}
@@ -603,36 +652,61 @@ class AIToolsMixin(AgentToolsServiceBase):
 
 {result_content}
 """
-                            write_result = self._vfs.write_tool_log(log_path, log_content)
-                            if write_result.startswith("OK"):
-                                logger.info(f"[spawn_subagent] Full output saved to VFS: {log_path}")
-                            else:
-                                logger.warning(f"[spawn_subagent] Failed to save full output: {write_result}")
-                                log_path = None
-                        except Exception as e:
-                            logger.error(f"[spawn_subagent] Error saving full output to VFS: {e}")
+                        write_result = self._vfs.write_tool_log(log_path, log_content)
+                        if write_result.startswith("OK"):
+                            logger.info(f"[spawn_subagent] Full output saved to VFS: {log_path}")
+                        else:
+                            logger.warning(f"[spawn_subagent] Failed to save full output: {write_result}")
                             log_path = None
+                    except Exception as e:
+                        logger.error(f"[spawn_subagent] Error saving full output to VFS: {e}")
+                        log_path = None
 
-                        formatted_summary = self._format_summary_output(summary, len(result_content), log_path)
-
-                        if include_stats:
-                            stats_prefix = f"📊 执行统计: 耗时 {elapsed_time:.1f}s | 模型 {model} | 输出 {len(result_content)} 字符\n"
-                            if model_recommendation_reason:
-                                stats_prefix += f"💡 模型推荐: {model_recommendation_reason}\n"
-                            stats_prefix += "\n"
-                            return stats_prefix + formatted_summary
-                        return formatted_summary
+                    formatted_summary = self._format_summary_output(summary, len(result_content), log_path)
 
                     if include_stats:
                         stats_prefix = f"📊 执行统计: 耗时 {elapsed_time:.1f}s | 模型 {model} | 输出 {len(result_content)} 字符\n"
                         if model_recommendation_reason:
                             stats_prefix += f"💡 模型推荐: {model_recommendation_reason}\n"
                         stats_prefix += "\n"
-                        return stats_prefix + result_content
-                    return result_content
+                        return stats_prefix + formatted_summary
+                    return formatted_summary
+
+                if include_stats:
+                    stats_prefix = f"📊 执行统计: 耗时 {elapsed_time:.1f}s | 模型 {model} | 输出 {len(result_content)} 字符\n"
+                    if model_recommendation_reason:
+                        stats_prefix += f"💡 模型推荐: {model_recommendation_reason}\n"
+                    stats_prefix += "\n"
+                    return stats_prefix + result_content
+                return result_content
             except Exception as e:
                 last_error = e
                 error_type = type(e).__name__
+
+                # T07：超时/预算耗尽都不重试 —— 线程可能仍在写；重试只会放大副作用。
+                if "Timeout" in error_type or "timeout" in str(e).lower():
+                    if _child_ledger is not None:
+                        _child_ledger.mark_cancel_unconfirmed(
+                            "subagent_thread_not_stoppable")
+                    elapsed_time = time.time() - start_time
+                    logger.error(
+                        f"[SPAWN_SUBAGENT] TIMEOUT - call_id={call_id}, "
+                        f"elapsed={elapsed_time:.2f}s, thread not stoppable")
+                    return (
+                        f"Error: 子助手执行超时（{actual_timeout}秒）。执行线程无法确认"
+                        f"停止，状态 unknown（不是 cancelled，也不代表没有副作用）。"
+                        f"请勿对同一写操作直接重试。"
+                    )
+                if _child_ledger is not None and _child_ledger.state == "exhausted":
+                    elapsed_time = time.time() - start_time
+                    logger.error(
+                        f"[SPAWN_SUBAGENT] BUDGET EXHAUSTED - call_id={call_id}, "
+                        f"dim={_child_ledger.exhausted_dimension}")
+                    return (
+                        f"Error: 子助手预算已耗尽"
+                        f"（{_child_ledger.exhausted_dimension}），已停止；"
+                        f"不是成功结果。"
+                    )
 
                 should_retry = (
                     max_retries > 0 and

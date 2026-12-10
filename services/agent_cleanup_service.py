@@ -1,10 +1,26 @@
 """
 Agent 清理服务
 处理 Agent 删除时的资源清理
+
+L-2（P1）事件循环上的同步 DB 写
+-------------------------------
+``routers/console.delete_agent`` 是 ``async def``，旧代码直接同步调
+``cleanup_agent``；其中 ``_cleanup_local_files`` 又在 loop 线程上**另开**
+一条 ``SessionLocal()`` 连接去 ``DELETE FROM agent_config``，而调用方会话此时
+已经删过一批行、持有 SQLite 写锁却还没 commit ⇒ 自锁，等满 busy timeout
+（5s），日志刷 ``database is locked``，整个 asyncio 世界一起冻结（py-spy 抓到
+MainThread 正停在 ``Query.delete``；``build_system_prompt`` 因此 7.4s/12.7s）。
+
+修法：
+1. ``_cleanup_local_files`` 在**调用方给了会话时复用该会话**（同事务内的
+   ``SAVEPOINT``，失败只回滚这一步，不污染前面已删的行），不再开第二条连接；
+2. 新增 ``cleanup_agent_async``：整段同步清理走 ``asyncio.to_thread``，async
+   调用方 ``await`` 它 —— 事件循环线程不再执行任何同步 SQL。
 """
 
+import asyncio
 import logging
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from sqlalchemy.orm import Session
 
 from config import settings
@@ -93,7 +109,7 @@ class AgentCleanupService:
 
         # 3. 清理本地配置文件
         try:
-            local_results = self._cleanup_local_files(agent_hash)
+            local_results = self._cleanup_local_files(agent_hash, db=db)
             results["local_files"] = local_results
         except Exception as e:
             error_msg = f"Local files cleanup failed: {str(e)}"
@@ -102,6 +118,23 @@ class AgentCleanupService:
 
         logger.info(f"Agent {agent_hash} cleanup completed: {results}")
         return results
+
+    async def cleanup_agent_async(
+        self,
+        db: Session,
+        agent: AgentProfile,
+        delete_chat: bool = False,
+    ) -> Dict[str, Any]:
+        """``cleanup_agent`` 的 async 入口：同步清理整体放进线程池。
+
+        L-2：async 路由必须 ``await`` 这个，而不是直接调同步版 —— 后者会把
+        整段同步 SQL（含 COS 列举/删除）压在事件循环线程上。会话/实体只在
+        这一个工作线程里使用（同一时刻只有一个使用者），与 FastAPI 对同步
+        端点依赖注入会话的用法一致；``cleanup_agent`` 内部不再自建第二条连接。
+        """
+        return await asyncio.to_thread(
+            self.cleanup_agent, db, agent, delete_chat,
+        )
 
     def _cleanup_database_records(
         self,
@@ -308,12 +341,17 @@ class AgentCleanupService:
 
         return results
 
-    def _cleanup_local_files(self, agent_hash: str) -> Dict[str, Any]:
+    def _cleanup_local_files(self, agent_hash: str,
+                             db: Optional[Session] = None) -> Dict[str, Any]:
         """
         清理 Agent 配置文件（从 AgentConfig 数据库表删除）
 
         Args:
             agent_hash: Agent hash
+            db: 调用方会话。**给了就复用**（同一个 SQLite 写事务里做
+                ``SAVEPOINT``，不再开第二条连接与调用方自己抢锁 —— 那正是
+                旧实现 ``database is locked`` + 5s 冻结的来源）；不给则自建
+                短会话并自行 commit/close（脚本/后台调用路径）。
 
         Returns:
             清理结果
@@ -324,13 +362,25 @@ class AgentCleanupService:
             "errors": []
         }
 
-        db = SessionLocal()
+        own_session = db is None
+        session = SessionLocal() if own_session else db
         try:
-            # 从 AgentConfig 表删除该 agent 的所有配置
-            deleted_count = db.query(AgentConfigModel).filter(
-                AgentConfigModel.agent_hash == agent_hash
-            ).delete()
-            db.commit()
+            if own_session:
+                deleted_count = session.query(AgentConfigModel).filter(
+                    AgentConfigModel.agent_hash == agent_hash
+                ).delete()
+                session.commit()
+            else:
+                # 只回滚这一步；调用方此前删掉的行保持在它自己的事务里。
+                savepoint = session.begin_nested()
+                try:
+                    deleted_count = session.query(AgentConfigModel).filter(
+                        AgentConfigModel.agent_hash == agent_hash
+                    ).delete()
+                    savepoint.commit()
+                except BaseException:
+                    savepoint.rollback()
+                    raise
 
             results["deleted_files"] = [f"agent_config:{agent_hash}"]
             results["removed_dir"] = True
@@ -339,9 +389,11 @@ class AgentCleanupService:
             error_msg = f"Failed to clean AgentConfig for {agent_hash}: {str(e)}"
             logger.error(error_msg)
             results["errors"].append(error_msg)
-            db.rollback()
+            if own_session:
+                session.rollback()
         finally:
-            db.close()
+            if own_session:
+                session.close()
 
         return results
 
