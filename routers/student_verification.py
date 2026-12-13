@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from models.database import SessionLocal, User, get_db
@@ -160,7 +161,22 @@ async def create_student_verification(
         sv.status = "verified"
         sv.verified_at = now2
         attempt.result = "verified"
-        db.commit()
+        try:
+            # 第 5 步 SELECT 与这里 commit 之间存在竞争窗口：另一个账号可能已抢先
+            # 把同一学号写入 users.student_no，唯一索引在 commit 时抛 IntegrityError。
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            # 回滚后本次尝试不算成功：落一条 rejected 审计（消息与既有 409 相同，
+            # 不泄露占用该学号账号的任何信息）。
+            sv.status = "rejected"
+            sv.last_error = "student_no_taken"
+            attempt.result = "rejected"
+            db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail={"status": "student_no_taken", "message": _STUDENT_NO_TAKEN_MESSAGE},
+            )
         return {"status": "verified"}
 
     if result.ok is False:
