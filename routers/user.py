@@ -798,9 +798,12 @@ async def register_user(
         email = str(body.get("email", "") or "").strip() or None
         invite_code = str(body.get("invite_code", "") or "").strip()
 
-        # 邀请码校验（常量时间比较；失败不透露「码格式对不对」）
+        # 邀请码校验（Part 1：改用表驱动 + 原子消费；表未命中回落旧环境变量。
+        # 失败不透露「码格式对不对」）
         if mode == "invite":
-            if not _invite_code_ok(invite_code):
+            from services.invite_code_service import validate_and_consume
+            invite_ok, _invite_reason = validate_and_consume(invite_code)
+            if not invite_ok:
                 _audit("register", ip=client_ip, username=username, result="bad_invite")
                 # 与门禁响应同一形状（顶层 status/error/message），不要混用
                 # HTTPException 的 {"detail": {...}} —— 前端/测试只需一套解析。
@@ -903,6 +906,8 @@ async def register_user(
             "csrf_token": csrf_token,
             # 兼容字段：未升级的移动端/桌面端仍可从这里取 token（一次性过渡）
             "token": token,
+            # 学生认证（Part 1）：注册成功后前端跳转到认证页（页面 Part 2 用）
+            "redirect": "/verify-student",
         })
         set_session_cookie(resp, token, request)
         set_csrf_cookie(resp, csrf_token, request)
