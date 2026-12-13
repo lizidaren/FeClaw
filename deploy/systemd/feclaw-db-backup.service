@@ -1,0 +1,13 @@
+[Unit]
+Description=FeClaw MySQL daily backup to COS
+After=mysql.service
+Wants=mysql.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/home/ubuntu/FeClaw
+ExecStart=/home/ubuntu/FeClaw/venv/bin/python /home/ubuntu/FeClaw/scripts/backup_feclaw_db.py
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
