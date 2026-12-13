@@ -310,6 +310,9 @@ class SessionMemoryService:
                 tools=get_tool_schemas(),
                 request_type="session_memory",
                 tool_filter=_session_memory_tool_filter,
+                # F2：这是后台非流式调用（30s 级），必须用独立 http2=False client，
+                # 不与前台流共享连接池（前台超时 discard 不波及后台，反之亦然）。
+                background=True,
             )
 
             tool_calls = response.get("tool_calls")
@@ -453,6 +456,8 @@ class SessionMemoryService:
                             tools=get_tool_schemas(),
                             request_type="session_memory_distill",
                             tool_filter=_distill_tool_filter,
+                            # F2：蒸馏同理，后台非流式走独立 client。
+                            background=True,
                         )
 
                         tool_calls = response.get("tool_calls")

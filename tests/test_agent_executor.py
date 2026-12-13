@@ -488,50 +488,111 @@ class TestAgentExecutorEstimateTokens:
 # ─────────────────────────────────────────────
 
 
-class TestAgentExecutorGetToolDefinitions:
-    """_get_tool_definitions() 测试"""
+class _FakeToolsConfigRow:
+    """模拟 models.database.AgentConfig 的一行（_get_enabled_tools 只用到 .value）。"""
 
-    def test_returns_all_when_no_blocked_tools(self):
-        """无禁用工具时应返回全部工具定义"""
+    def __init__(self, value):
+        self.value = value
+
+
+def _patch_tools_config(row_value):
+    """返回 patch 上下文，让 _get_enabled_tools() 读到受控的 AgentConfig 行。
+
+    row_value is None  → 「无配置行」：db.query(...).filter(...).first() 返回 None。
+    row_value 是字符串 → 写入 row.value（用于显式 enabled=[] / 配置损坏）。
+
+    旧夹具不解耦 AgentConfig DB：本环境无 MySQL，_get_enabled_tools() 走异常
+    fail-closed 返回空集，于是「返回全部 / 过滤 blocked_tools」两条断言恒为
+    0 / []。用受控行替换 DB 后，三种配置语义可分别验证，且不依赖真实数据库。
+    """
+    fake_db = MagicMock()
+    fake_db.query.return_value.filter.return_value.first.return_value = (
+        None if row_value is None else _FakeToolsConfigRow(row_value)
+    )
+    return patch("models.database.SessionLocal", return_value=fake_db)
+
+
+class TestAgentExecutorGetToolDefinitions:
+    """_get_tool_definitions() 测试
+
+    用受控 AgentConfig 行把三种配置语义分别钉死：
+      无配置=None     → 不过滤，返回全部（仍受 blocked_tools 约束）
+      显式 enabled=[] → 空集，没有任何工具
+      配置损坏        → fail-closed 空集，绝不回退成「全工具」
+    blocked_tools 的旧断言保持不变，绝不为变绿放宽权限；生产 fail-closed 行为不改。
+    """
+
+    SCHEMAS = [
+        {"function": {"name": "tool_a"}},
+        {"function": {"name": "tool_b"}},
+        {"function": {"name": "tool_c"}},
+    ]
+
+    def test_no_config_means_none_returns_all(self):
+        """无配置行 ⇒ _get_enabled_tools() 返回 None ⇒ 不过滤，返回全部工具。"""
         tools = _make_mock_tools()
         executor = AgentExecutor(agent_hash="abcd", tools=tools)
-
-        mock_schemas = [
-            {"function": {"name": "tool_a"}},
-            {"function": {"name": "tool_b"}},
-            {"function": {"name": "tool_c"}},
-        ]
-        with patch("services.tool_registry.get_tool_schemas", return_value=mock_schemas):
+        with _patch_tools_config(None), \
+             patch("services.tool_registry.get_tool_schemas", return_value=self.SCHEMAS):
+            assert executor._get_enabled_tools() is None
             result = executor._get_tool_definitions()
-            assert len(result) == 3
+        assert [s["function"]["name"] for s in result] == ["tool_a", "tool_b", "tool_c"]
+
+    def test_explicit_empty_enabled_returns_no_tools(self):
+        """显式 enabled: [] ⇒ 空集 ⇒ 没有任何工具（不是「全工具」）。"""
+        tools = _make_mock_tools()
+        executor = AgentExecutor(agent_hash="abcd", tools=tools)
+        cfg = json.dumps({"enabled": []})
+        with _patch_tools_config(cfg), \
+             patch("services.tool_registry.get_tool_schemas", return_value=self.SCHEMAS):
+            assert executor._get_enabled_tools() == set()
+            result = executor._get_tool_definitions()
+        assert result == []
+
+    def test_corrupted_config_fails_closed(self):
+        """配置损坏（非 JSON / 顶层非 object / enabled 非 list）⇒ fail-closed 空集。
+
+        关键：绝不回退成「全工具」——这正是生产 fail-closed 的目标语义。
+        """
+        tools = _make_mock_tools()
+        executor = AgentExecutor(agent_hash="abcd", tools=tools)
+        bad_configs = (
+            "not-json-at-all",
+            json.dumps([1, 2, 3]),               # 顶层不是 object
+            json.dumps({"enabled": "oops"}),     # enabled 不是 list
+        )
+        for cfg in bad_configs:
+            with _patch_tools_config(cfg), \
+                 patch("services.tool_registry.get_tool_schemas", return_value=self.SCHEMAS):
+                assert executor._get_enabled_tools() == set(), cfg
+                result = executor._get_tool_definitions()
+            assert result == [], cfg
 
     def test_filters_blocked_tools(self):
-        """应过滤掉 blocked_tools 中的工具"""
+        """blocked_tools 仍按旧断言过滤（无配置=None 的受控状态下）。
+
+        旧断言不放宽：tool_a/tool_c 保留、tool_b 被禁、总数 2。
+        """
         tools = _make_mock_tools()
         blocked = ["tool_b", "tool_d"]
         executor = AgentExecutor(agent_hash="abcd", tools=tools, blocked_tools=blocked)
-
-        mock_schemas = [
-            {"function": {"name": "tool_a"}},
-            {"function": {"name": "tool_b"}},
-            {"function": {"name": "tool_c"}},
-        ]
-        with patch("services.tool_registry.get_tool_schemas", return_value=mock_schemas):
+        with _patch_tools_config(None), \
+             patch("services.tool_registry.get_tool_schemas", return_value=self.SCHEMAS):
             result = executor._get_tool_definitions()
-            names = [s["function"]["name"] for s in result]
-            assert "tool_a" in names
-            assert "tool_b" not in names
-            assert "tool_c" in names
-            assert len(result) == 2
+        names = [s["function"]["name"] for s in result]
+        assert "tool_a" in names
+        assert "tool_b" not in names
+        assert "tool_c" in names
+        assert len(result) == 2
 
     def test_empty_schemas_returns_empty_list(self):
         """空 schemas 应返回空列表"""
         tools = _make_mock_tools()
         executor = AgentExecutor(agent_hash="abcd", tools=tools)
-
-        with patch("services.tool_registry.get_tool_schemas", return_value=[]):
+        with _patch_tools_config(None), \
+             patch("services.tool_registry.get_tool_schemas", return_value=[]):
             result = executor._get_tool_definitions()
-            assert result == []
+        assert result == []
 
 
 # ─────────────────────────────────────────────

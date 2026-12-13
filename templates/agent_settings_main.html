@@ -16,10 +16,8 @@
             }
         })();
     </script>
+    <link rel="stylesheet" href="/static/css/ui-base.css">
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        /* FIX-D：键盘导航可见焦点环 */
-        :focus-visible { outline: 2px solid #667eea !important; outline-offset: 2px !important; }
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
             background: #0f0f23;
@@ -201,6 +199,7 @@
             <option value="profile">Agent 信息</option>
             <option value="config">配置管理</option>
             <option value="wechat">微信绑定</option>
+            <option value="share">分享 Agent</option>
             <option value="totp">TOTP 权限码</option>
             <option value="sessions">会话管理</option>
         </select>
@@ -211,6 +210,7 @@
             <div class="sidebar-item active" data-section="profile" onclick="switchSection('profile')">👤 Agent 信息</div>
             <div class="sidebar-item" data-section="config" onclick="switchSection('config')">⚙️ 配置管理</div>
             <div class="sidebar-item" data-section="wechat" onclick="switchSection('wechat')">💬 微信绑定</div>
+            <div class="sidebar-item" data-section="share" onclick="switchSection('share')">🔗 分享 Agent</div>
             <div class="sidebar-item" data-section="totp" onclick="switchSection('totp')">🔑 TOTP 权限码</div>
             <div class="sidebar-item" data-section="sessions" onclick="switchSection('sessions')">💬 会话管理</div>
         </div>
@@ -262,14 +262,14 @@
                 <div class="card">
                     <h3>🌐 Web 渠道</h3>
                     <div class="form-group" style="display:flex;justify-content:space-between;align-items:center;">
-                        <label style="margin:0;">流式输出</label>
+                        <label style="margin:0;">流式输出（仅记录）</label>
                         <label class="toggle-switch">
                             <input type="checkbox" id="web_streaming" checked aria-label="Web 流式输出">
                             <span class="toggle-slider"></span>
                         </label>
                     </div>
                     <div class="form-group" style="display:flex;justify-content:space-between;align-items:center;">
-                        <label style="margin:0;">显示工具调用</label>
+                        <label style="margin:0;">显示工具调用（仅记录）</label>
                         <label class="toggle-switch">
                             <input type="checkbox" id="web_show_tool_calls" aria-label="Web 显示工具调用">
                             <span class="toggle-slider"></span>
@@ -286,7 +286,7 @@
                 <div class="card">
                     <h3>💬 微信渠道</h3>
                     <div class="form-group" style="display:flex;justify-content:space-between;align-items:center;">
-                        <label style="margin:0;">显示工具调用</label>
+                        <label style="margin:0;">显示工具调用（仅记录）</label>
                         <label class="toggle-switch">
                             <input type="checkbox" id="wechat_show_tool_calls" aria-label="微信 显示工具调用">
                             <span class="toggle-slider"></span>
@@ -341,14 +341,15 @@
                 </div>
             </div>
 
-            <!-- ===== Section: TOTP ===== -->
-            <div class="section" id="section-totp">
-                <h2>🔑 TOTP 权限码</h2>
-                <!-- ===== TOTP 分享链接 ===== -->
-                <div style="margin-bottom:24px;">
-                    <h3 style="display:flex;align-items:center;gap:8px;margin-bottom:16px;font-size:16px;">🔗 分享此 Agent</h3>
+            <!-- ===== Section: Share ===== -->
+            <!-- T-3：分享链接不是 TOTP，独立成 section（此前错放在 TOTP 里） -->
+            <div class="section" id="section-share">
+                <h2>🔗 分享此 Agent</h2>
+                <div class="card">
+                    <h3>生成分享链接</h3>
                     <p style="color:#888;font-size:13px;margin-bottom:12px;">
-                        生成一个分享链接，发送给对方即可授权访问此 Agent 控制台，无需共享账号密码。
+                        生成该 Agent 的子域登录链接，发送给对方后，对方用你在 Authenticator 中看到的 6 位验证码登录，
+                        无需共享账号密码。
                     </p>
                     <button class="btn btn-primary" onclick="generateShareLink()" id="genShareBtn">生成分享链接</button>
                     <div id="shareLinkResult" style="display:none;margin-top:10px;padding:12px;background:#0f0f1a;border-radius:8px;">
@@ -356,10 +357,15 @@
                             <input type="text" id="shareLinkInput" readonly aria-label="分享链接" style="flex:1;padding:8px 10px;background:#1a1a2e;border:1px solid #2a2a4a;border-radius:6px;color:#667eea;font-size:13px;">
                             <button class="btn btn-sm btn-outline" onclick="copyShareLink()" style="white-space:nowrap;">复制</button>
                         </div>
-                        <p style="color:#888;font-size:12px;">扫码登录 <span id="shareCode" style="color:#e0e0e0;font-weight:600;"></span> · 5 分钟内有效</p>
+                        <p style="color:#888;font-size:12px;">二维码为 Authenticator 绑定码，请勿转发给他人；验证码 5 分钟内有效</p>
+                        <div style="text-align:center;"><span id="shareCode"></span></div>
                     </div>
                 </div>
+            </div>
 
+            <!-- ===== Section: TOTP ===== -->
+            <div class="section" id="section-totp">
+                <h2>🔑 TOTP 权限码</h2>
                 <!-- ===== TOTP 登录 ===== -->
                 <div>
                     <h3 style="display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:16px;">🔑 TOTP 权限码登录</h3>
@@ -439,29 +445,22 @@
     </div>
 
     <script>
-        let jwt = localStorage.getItem('feclaw_jwt');
         let agentHash = null;
         let wechatPollTimer = null;
         let wechatDialogOpen = false;
         let sessionsData = [];
 
-        // Parse agent hash from host（4–8 位 hex，统一走 Auth.parseAgentHash）
+        // Parse agent hash：子域名模式从 host（4–8 位 hex，统一走 Auth.parseAgentHash）；
+        // C-1：根路径 /agent/<hash>/settings 下 host 不带 hash，回退到 location.pathname。
+        // 缺了回退——页面能打开但 agentHash=null，设置/会话接口全部查不到数据。
         const host = window.location.host;
-        agentHash = Auth.parseAgentHash(host);
+        const pathMatch = window.location.pathname.match(/^\/agent\/([a-f0-9]{4,8})(?:\/|$)/i);
+        agentHash = Auth.parseAgentHash(host) || (pathMatch ? pathMatch[1].toLowerCase() : null);
         document.getElementById('agentHash').textContent = 'Agent: ' + agentHash;
-        // 显示登录方式
-        if (jwt) {
-            try {
-                var payload = JSON.parse(atob(jwt.split('.')[1]));
-                var authMethod = payload.auth_method || '未知';
-                var label = {'platform': 'Platform', 'totp': 'TOTP', 'local': '本地账号'}[authMethod] || authMethod;
-                document.getElementById('authMethodLabel').textContent = '当前登录: ' + label;
-            } catch(e) {}
-        }
-
-        if (!jwt) {
-            window.location.href = '/login';
-        }
+        // S1：登录判据只有服务端 cookie 会话（页头 <head> 里 checkAuthBeforeRender 已探测，
+        // 401 统一由 Auth.fetch 处理）。本地不再持有 JWT ⇒ 也不能再解码 auth_method；
+        // 显示「当前登录方式」需要服务端返回（/api/oauth/me 暂无该字段，留给 S3），
+        // 这里宁可留空也不显示一个由死键推导出来的假值。
 
         // ===== Section switching =====
         function switchSection(name) {
@@ -489,13 +488,24 @@
         }
 
         // ===== Profile =====
+        // S3：服务端 status_label/status_tone 缺失时的兼容回退（只按 status 三值
+        // 映射，不再用 configured_at 推断「运行中」）。
+        function agentStatusFallbackLabel(status) {
+            if (status === 'suspended') return '已暂停';
+            if (status === 'initialized') return '运行中';
+            if (status === 'pending') return '待初始化';
+            return '未知状态';
+        }
+
         async function loadProfile() {
             try {
                 const res = await Auth.fetch('/api/agent/info?agent_hash=' + agentHash);
                 if (!res.ok) throw new Error('Failed to load');
                 const data = await res.json();
                 document.getElementById('statHash').textContent = data.hash;
-                document.getElementById('statStatus').textContent = data.status === 'initialized' ? '已初始化' : '待初始化';
+                // S3：只渲染服务端派生文案；缺失时按 status 三值回退。
+                document.getElementById('statStatus').textContent =
+                    data.status_label || agentStatusFallbackLabel(data.status);
                 document.getElementById('statCreated').textContent = data.created_at || '-';
                 document.getElementById('agentName').value = data.name || '';
             } catch (e) {
@@ -534,51 +544,110 @@
         }
 
         // ===== Config =====
+        // S4（FRONTEND-CONTRACT §3.4/§5.1）：配置读写走服务端契约端点
+        // GET/PUT /api/ui/settings/agent —— 一次读取带 revision，一次保存只发一个请求，
+        // 返回逐项 saved/failed；不再由前端拼默认值，也不再逐键 PUT /api/settings。
+        // 保存映射只包含页面上真正存在的控件；wechat streaming 过去由前端写死
+        // 'false' 覆盖用户配置（§3.4），现已删除，前端不再写该键。
+        const CONFIG_FIELD_MAP = [
+            { key: 'heartbeat.interval', channel: null, id: 'heartbeat_interval', type: 'int' },
+            { key: 'session.auto_load', channel: null, id: 'session_auto_load', type: 'bool' },
+            { key: 'session.summary_trigger_count', channel: null, id: 'session_summary_trigger_count', type: 'int' },
+            { key: 'streaming', channel: 'web', id: 'web_streaming', type: 'bool' },
+            { key: 'show_tool_calls', channel: 'web', id: 'web_show_tool_calls', type: 'bool' },
+            { key: 'deep_thinking', channel: 'web', id: 'web_deep_thinking', type: 'bool' },
+            { key: 'show_tool_calls', channel: 'wechat', id: 'wechat_show_tool_calls', type: 'bool' },
+            { key: 'deep_thinking', channel: 'wechat', id: 'wechat_deep_thinking', type: 'bool' },
+            { key: 'sr_enabled', channel: null, id: 'sr_enabled', type: 'bool' }
+        ];
+        // 服务端返回的配置版本（草稿 base_revision）；null = 配置未成功加载。
+        let configRevision = null;
+
+        function _configField(fields, spec) {
+            return fields.find(function (f) {
+                return f.key === spec.key && (f.channel || null) === spec.channel;
+            }) || null;
+        }
+
+        function _applyConfigField(spec, field) {
+            const el = document.getElementById(spec.id);
+            if (!el || !field) return;
+            if (spec.type === 'bool') el.checked = field.value === true;
+            else el.value = field.value;
+        }
+
+        function _configFailureText(data) {
+            if (data && data.conflict) return '未保存：配置已被其他会话修改，请刷新后重试';
+            const failed = (data && data.failed) || [];
+            if (!failed.length) return '未保存：' + ((data && data.message) || '未知错误');
+            const names = failed.map(function (item) {
+                return (item.channel ? item.channel + '.' : '') + item.key +
+                    (item.error ? '（' + item.error + '）' : '');
+            });
+            return '未保存（' + failed.length + ' 项失败）：' + names.join('；');
+        }
+
         async function loadConfig() {
             try {
-                const res = await Auth.fetch('/api/settings');
-                if (!res.ok) { if (res.status === 401) logout(); return; }
+                const url = '/api/ui/settings/agent?agent_hash=' + encodeURIComponent(agentHash || '');
+                const res = await Auth.fetch(url);
+                // 401 由 Auth.fetch 统一处理（清本地状态 + 跳登录并抛错），
+                // 这里不再自己写第二套 401 分支；其它错误走下面的 catch 显示原因。
+                if (!res.ok) throw new Error('HTTP ' + res.status);
                 const data = await res.json();
-                document.getElementById('heartbeat_interval').value = data.global['heartbeat.interval'] || 900;
-                document.getElementById('session_auto_load').checked = data.global['session.auto_load'] !== false;
-                document.getElementById('session_summary_trigger_count').value = data.global['session.summary_trigger_count'] || 50;
-                document.getElementById('web_streaming').checked = data.web['streaming'] !== false;
-                document.getElementById('web_show_tool_calls').checked = data.web['show_tool_calls'] === true;
-                document.getElementById('web_deep_thinking').checked = data.web['deep_thinking'] === true;
-                document.getElementById('wechat_show_tool_calls').checked = data.wechat['show_tool_calls'] === true;
-                document.getElementById('wechat_deep_thinking').checked = data.wechat['deep_thinking'] === true;
-                document.getElementById('sr_enabled').checked = data.sr_enabled === true;
-            } catch (e) { showToast('加载配置失败: ' + e.message, true); }
+                if (data.ok !== true || !data.fields) {
+                    configRevision = null;
+                    showToast('加载配置失败：' + (data.message || '服务端未返回配置'), true);
+                    return;
+                }
+                CONFIG_FIELD_MAP.forEach(function (spec) {
+                    _applyConfigField(spec, _configField(data.fields, spec));
+                });
+                configRevision = data.revision || null;
+            } catch (e) {
+                configRevision = null;
+                showToast('加载配置失败: ' + e.message, true);
+            }
         }
 
         async function saveConfig() {
             const btn = event.target;
+            if (configRevision === null) {
+                showToast('未保存：配置尚未加载完成，请刷新重试', true);
+                return;
+            }
             btn.disabled = true; btn.textContent = '保存中...';
-            const updates = [
-                { key: 'heartbeat.interval', value: document.getElementById('heartbeat_interval').value },
-                { key: 'session.auto_load', value: document.getElementById('session_auto_load').checked.toString() },
-                { key: 'session.summary_trigger_count', value: document.getElementById('session_summary_trigger_count').value },
-                { key: 'streaming', value: document.getElementById('web_streaming').checked.toString(), channel: 'web' },
-                { key: 'show_tool_calls', value: document.getElementById('web_show_tool_calls').checked.toString(), channel: 'web' },
-                { key: 'deep_thinking', value: document.getElementById('web_deep_thinking').checked.toString(), channel: 'web' },
-                { key: 'streaming', value: 'false', channel: 'wechat' },
-                { key: 'show_tool_calls', value: document.getElementById('wechat_show_tool_calls').checked.toString(), channel: 'wechat' },
-                { key: 'deep_thinking', value: document.getElementById('wechat_deep_thinking').checked.toString(), channel: 'wechat' },
-                { key: 'sr_enabled', value: document.getElementById('sr_enabled').checked.toString() }
-            ];
-            let errors = [];
-            for (const u of updates) {
-                try {
-                    const res = await Auth.fetch('/api/settings', {
-                        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(u)
-                    });
-                    if (!res.ok) { const e = await res.json(); errors.push(e.detail || '?'); }
-                } catch (e) { errors.push(e.message); }
+            const updates = CONFIG_FIELD_MAP.map(function (spec) {
+                const el = document.getElementById(spec.id);
+                const value = spec.type === 'bool' ? el.checked.toString() : el.value;
+                return { key: spec.key, channel: spec.channel, value: value };
+            });
+            try {
+                const res = await Auth.fetch('/api/ui/settings/agent', {
+                    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        agent_hash: agentHash,
+                        updates: updates,
+                        base_revision: configRevision
+                    })
+                });
+                let data = null;
+                try { data = await res.json(); } catch (e) { data = null; }
+                if (res.status === 409 || (data && data.conflict)) {
+                    showToast(_configFailureText(data), true);
+                } else if (!res.ok) {
+                    showToast('未保存: HTTP ' + res.status, true);
+                } else if (data && data.ok === true && !(data.failed && data.failed.length)) {
+                    if (data.revision) configRevision = data.revision;
+                    showToast('配置已保存');
+                } else {
+                    if (data && data.revision) configRevision = data.revision;
+                    showToast(_configFailureText(data), true);
+                }
+            } catch (e) {
+                showToast('未保存: ' + e.message, true);
             }
             btn.disabled = false; btn.textContent = '💾 保存配置';
-            if (errors.length) showToast('部分配置保存失败', true);
-            else showToast('配置已保存');
         }
 
         // ===== WeChat =====
@@ -718,23 +787,7 @@
             else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
         });
 
-        // ===== TOTP =====
-        async function loadTotp() {
-            try {
-                const res = await Auth.fetch('/api/agent/info?agent_hash=' + agentHash);
-                if (res.ok) {
-                    const data = await res.json();
-                    if (data.totp_secret) {
-                        // 使用服务端生成的 QR data URL
-                        if (data.totp_qr_data_url) {
-                            document.getElementById('totpQRContainer').innerHTML = '<img src="' + data.totp_qr_data_url + '" style="width:180px;height:180px;border-radius:8px;" alt="TOTP QR Code">';
-                        }
-                        document.getElementById('totpQRHash').textContent = 'Agent: ' + agentHash;
-                    }
-                }
-            } catch(e) { console.error('Failed to load TOTP info:', e); }
-        }
-
+        // ===== Share =====
         // F5：复制分享链接 —— clipboard API 不可用/失败时降级 execCommand('copy')，并给出可见反馈
         function copyShareLink() {
             const input = document.getElementById('shareLinkInput');
@@ -773,10 +826,10 @@
             const btn = document.getElementById('genShareBtn');
             btn.disabled = true; btn.textContent = '生成中...';
             try {
-                const fetcher = window._originalFetch || fetch;
-                const res = await fetcher('/api/totp/generate', {
+                // 只靠 cookie 会话（Auth.fetch 负责同源凭据 + 401）；不再手拼 Bearer
+                const res = await fetch('/api/totp/generate', {
                     method: 'POST',
-                    headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ agent_hash: agentHash, code: '' })
                 });
                 const data = await res.json();
@@ -786,7 +839,7 @@
                     if (data.qr_data_url) {
                         codeEl.innerHTML = '<img src="' + data.qr_data_url + '" style="width:120px;height:120px;border-radius:8px;vertical-align:middle;" alt="TOTP QR">';
                     } else {
-                        codeEl.textContent = '(扫码登录)';
+                        codeEl.textContent = '（未生成绑定二维码）';
                     }
                     document.getElementById('shareLinkResult').style.display = 'block';
                     showToast('分享链接已生成');
@@ -797,6 +850,23 @@
                 showToast('生成失败: ' + e.message, true);
             }
             btn.disabled = false; btn.textContent = '生成分享链接';
+        }
+
+        // ===== TOTP =====
+        async function loadTotp() {
+            try {
+                const res = await Auth.fetch('/api/agent/info?agent_hash=' + agentHash);
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.totp_secret) {
+                        // 使用服务端生成的 QR data URL
+                        if (data.totp_qr_data_url) {
+                            document.getElementById('totpQRContainer').innerHTML = '<img src="' + data.totp_qr_data_url + '" style="width:180px;height:180px;border-radius:8px;" alt="TOTP QR Code">';
+                        }
+                        document.getElementById('totpQRHash').textContent = 'Agent: ' + agentHash;
+                    }
+                }
+            } catch(e) { console.error('Failed to load TOTP info:', e); }
         }
 
         async function testTotp() {
@@ -815,6 +885,28 @@
             } catch(e) { document.getElementById('totpTestResult').textContent = '❌ 请求失败'; }
         }
 
+        // U-2：服务端时间是无时区的 UTC（"2026-12-06T04:32:25"），
+        // `new Date(str)` 会按本地时区解析 ⇒ 东八区整体早 8 小时。
+        // 只在显示层把无时区串补成 UTC 再解析（不改后端字段）。
+        function parseServerTime(value) {
+            if (value === null || value === undefined || value === '') return null;
+            if (value instanceof Date) return isNaN(value.getTime()) ? null : value;
+            let s = String(value).trim();
+            if (!s) return null;
+            if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+                const dOnly = new Date(s + 'T00:00:00');
+                return isNaN(dOnly.getTime()) ? null : dOnly;
+            }
+            if (/[zZ]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(s) || /\b(?:GMT|UTC)\b/.test(s)) {
+                const aware = new Date(s);
+                return isNaN(aware.getTime()) ? null : aware;
+            }
+            s = s.replace(/^(\d{4}-\d{2}-\d{2})[ ]+/, '$1T');
+            if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) s += 'Z';
+            const date = new Date(s);
+            return isNaN(date.getTime()) ? null : date;
+        }
+
         // ===== Sessions =====
         async function loadSessions() {
             const list = document.getElementById('sessionList');
@@ -828,15 +920,36 @@
                     list.innerHTML = '<div class="empty-state"><div class="icon">💬</div><p>暂无活跃会话</p></div>';
                     return;
                 }
-                list.innerHTML = sessionsData.map(s => {
-                    const created = s.created_at ? new Date(s.created_at).toLocaleString('zh-CN') : '-';
-                    const topic = s.topic || '[web]';
+                // S8（§3.9 / §3.22）：渠道前缀（[web] / [mobile]）不是正文 ——
+                // 标题只渲染 S6 服务端拆好的 topic_display；文本一律走 textContent，
+                // 不再把字段拼进 innerHTML（旧实现 `s.topic || '[web]'` 既是前缀当正文，
+                // 又是未转义插值），归档按钮也改 addEventListener（session_id 不再拼进属性）。
+                list.innerHTML = '';
+                sessionsData.forEach(s => {
+                    const createdDate = parseServerTime(s.created_at);
+                    const created = createdDate ? createdDate.toLocaleString('zh-CN') : '-';
                     const msgCount = s.message_count || 0;
-                    return '<div class="session-item">' +
-                        '<div class="info"><div class="topic">' + topic + '</div><div class="meta">' + msgCount + ' 条消息 · ' + created + '</div></div>' +
-                        '<button class="btn btn-danger btn-sm" onclick="archiveSession(\'' + s.session_id + '\')">归档</button>' +
-                    '</div>';
-                }).join('');
+
+                    const item = document.createElement('div');
+                    item.className = 'session-item';
+                    const info = document.createElement('div');
+                    info.className = 'info';
+                    const topicEl = document.createElement('div');
+                    topicEl.className = 'topic';
+                    topicEl.textContent = s.topic_display || '对话';
+                    const metaEl = document.createElement('div');
+                    metaEl.className = 'meta';
+                    metaEl.textContent = msgCount + ' 条消息 · ' + created;
+                    info.appendChild(topicEl);
+                    info.appendChild(metaEl);
+                    const btn = document.createElement('button');
+                    btn.className = 'btn btn-danger btn-sm';
+                    btn.textContent = '归档';
+                    btn.addEventListener('click', () => archiveSession(s.session_id));
+                    item.appendChild(info);
+                    item.appendChild(btn);
+                    list.appendChild(item);
+                });
             } catch (e) {
                 list.innerHTML = '<div class="empty-state"><div class="icon">❌</div><p>加载失败: ' + e.message + '</p></div>';
             }
@@ -853,34 +966,16 @@
 
         // ===== Logout =====
         function logout() {
-            var authMethod = 'local';
-            try {
-                var payload = JSON.parse(atob(jwt.split('.')[1]));
-                authMethod = payload.auth_method || 'local';
-            } catch(e) {}
-
+            // S1：登录方式（platform / totp / local）来自服务端 JWT payload，
+            // 浏览器已不持有 JWT（T18a 后只在 HttpOnly cookie 里）⇒ 前端无法可靠解码。
+            // 这里退回**确定的**「退出」行为；按登录方式定制文案需要服务端字段（留给 S3）。
             // 统一使用自定义弹窗
             var msgEl = document.getElementById('logoutDialogMsg');
             var extraEl = document.getElementById('logoutDialogExtra');
-
-            if (authMethod === 'totp') {
-                msgEl.textContent = '退出后需要用新的 TOTP 权限码才能再次登录。确定退出吗？';
-                extraEl.style.display = '';
-                document.getElementById('logoutPlatformBtn').style.display = 'none';
-                document.getElementById('logoutFeclawBtn').textContent = '退出';
-            } else if (authMethod === 'platform') {
-                msgEl.textContent = '此操作会退出 FeClaw。请选择：';
-                extraEl.style.display = '';
-                // Platform 用户：显示「同时退出 Platform」和「仅退出 FeClaw」
-                document.getElementById('logoutPlatformBtn').style.display = '';
-                document.getElementById('logoutFeclawBtn').textContent = '仅退出 FeClaw';
-            } else {
-                msgEl.textContent = '此操作会退出整个 FeClaw 平台。确定退出吗？';
-                extraEl.style.display = '';
-                // 本地用户只显示「退出」
-                document.getElementById('logoutPlatformBtn').style.display = 'none';
-                document.getElementById('logoutFeclawBtn').textContent = '退出';
-            }
+            msgEl.textContent = '此操作会退出整个 FeClaw 平台。确定退出吗？';
+            extraEl.style.display = '';
+            document.getElementById('logoutPlatformBtn').style.display = 'none';
+            document.getElementById('logoutFeclawBtn').textContent = '退出';
             document.getElementById('logoutDialog').style.display = 'flex';
         }
 

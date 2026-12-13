@@ -9,6 +9,7 @@ import fnmatch
 import hashlib
 import asyncio
 import logging
+import contextvars
 from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Dict, Optional, Tuple
@@ -1321,6 +1322,21 @@ class VirtualFileSystem:
             if lock_acquired:
                 locker.release(self.user_id or "", cos_key, lock_owner)
 
+            # M-1：写路径必须立即失效 ChatService 的 system prompt 读缓存。
+            # memory.md / user.md 等文件写完若只等 60s TTL，用户切到新会话会
+            # 「刚记住却答不知道」。这里以 cos_key 反推 VFS 路径，覆盖 file_write、
+            # 用户画像、会话笔记蒸馏、bash 重定向等所有经 VFS 的写入。
+            try:
+                from services.chat_service import invalidate_vfs_cache
+                if cos_key.startswith(self.base_path):
+                    rel_path = cos_key[len(self.base_path):]
+                else:
+                    rel_path = path
+                invalidate_vfs_cache(self.agent_id, "/" + rel_path.lstrip("/"))
+            except Exception as cache_err:
+                # 缓存失效失败不能影响已经成功的写入
+                logger.debug(f"[VFS] VFS 读缓存失效失败: {cache_err}")
+
             # 写入成功后注册新版本
             try:
                 self.versioning.register_version(path, content.encode("utf-8"), 
@@ -1330,16 +1346,53 @@ class VirtualFileSystem:
                 logger.warning(f"[VFS] 版本注册失败: {ve}")
 
             # 同步上下文（echo 在线程池中运行），使用线程 fallback
+            index_receipt = ""
+            index_failed = False
             if self._should_vectorize(path, append):
-                import threading
+                from services.vector_search_service import embedding_configured_reason
+                from services.vfs_indexer import schedule_index, wait_for_index
+
                 _agent = self.agent_id or ""
                 _path = path
-                def _run_index():
-                    from services.vfs_indexer import VfsIndexer
-                    asyncio.run(VfsIndexer(agent_hash=_agent, file_path=_path).run())
-                threading.Thread(target=_run_index, daemon=True).start()
+                # P0-1：索引失败不能再被静默吞掉、让回执只说「OK: 已写入」。
+                # embedding 不可用是同步可知的（无需等线程）；可配置时短暂等待
+                # 后台索引的即时结果，仍在跑就如实说「后台进行中」。
+                schedule_index(_agent, _path)
+                _status = wait_for_index(_agent, _path, timeout=1.0) or {}
+                _state = _status.get("status")
+                if _state == "running":
+                    # 后台还没跑完：再区分「已知没配 embedding」与「还在进行」。
+                    _reason = embedding_configured_reason()
+                    if _reason:
+                        index_failed = True
+                        index_receipt = (
+                            f"；但向量索引不可用（语义检索未配置：{_reason}），"
+                            "该文件内容无法被语义检索"
+                        )
+                        logger.error(
+                            "[VFS] 索引不可用（embedding 未配置）: %s - %s",
+                            _path, _reason,
+                        )
+                    else:
+                        index_receipt = "；向量索引后台进行中"
+                elif _status.get("ok"):
+                    index_receipt = f"；已索引 {_status.get('indexed', 0)} 块"
+                else:
+                    index_failed = True
+                    index_receipt = (
+                        "；但向量索引失败（{status}: {error}）"
+                    ).format(
+                        status=_state or "error",
+                        error=_status.get("error") or "未知原因",
+                    )
+                    logger.error(
+                        "[VFS] 索引失败: %s - %s",
+                        _path, _status.get("error") or "未知原因",
+                    )
 
-            return f"OK: 已写入 {len(content)} 字符到 {path}"
+            if index_failed:
+                return f"部分成功: 已写入 {len(content)} 字符到 {path}{index_receipt}"
+            return f"OK: 已写入 {len(content)} 字符到 {path}{index_receipt}"
 
         except Exception as e:
             logger.error(f"[VFS] 写入失败: {e}")
@@ -1854,7 +1907,12 @@ class VirtualFileSystem:
                     def _run_index_cp():
                         from services.vfs_indexer import VfsIndexer
                         asyncio.run(VfsIndexer(agent_hash=_agent, file_path=_path).run())
-                    threading.Thread(target=_run_index_cp, daemon=True).start()
+                    # B3: 同 _run_index——asyncio.run 子线程需继承调用方 context。
+                    threading.Thread(
+                        target=contextvars.copy_context().run,
+                        args=(_run_index_cp,),
+                        daemon=True,
+                    ).start()
 
             # 检测图片文件，提供更详细的输出
             img_extensions = ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg')

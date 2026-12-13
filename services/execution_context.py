@@ -29,6 +29,7 @@ from services.execution_policy import (
     SCOPE_USER,
     ExecutionContext,
     RunBudget,
+    RunBudgetLedger,
 )
 from services.tool_registry import (
     ALL_CAPABILITIES,
@@ -133,6 +134,7 @@ def build_context(
     allowed_resource_scopes: Optional[Iterable[str]] = None,
     deadline: Optional[float] = None,
     budget: Optional[RunBudget] = None,
+    budget_ledger: Optional[RunBudgetLedger] = None,
 ) -> ExecutionContext:
     """构造一个执行上下文（服务端身份，不接受模型输入）。
 
@@ -140,6 +142,8 @@ def build_context(
       或显式传 `restricted`/`readonly`。
     * `enabled_tools` 给了就按这些工具的能力**交集**收敛（只缩小，不放大）。
     * `capabilities` 显式传入时以它为准（测试/特殊入口用），但仍会被 `enabled_tools` 截断。
+    * `budget_ledger` 给了就以账本预算为准（T07：预算贯穿整次任务）；`budget`
+      只作为账本缺省时的静态上限。
     """
     if policy_mode not in POLICY_MODES:
         raise ValueError(f"未知 policy_mode: {policy_mode!r}")
@@ -171,6 +175,7 @@ def build_context(
         allowed_resource_scopes=scopes,
         deadline=deadline,
         budget=budget,
+        budget_ledger=budget_ledger,
     )
 
 

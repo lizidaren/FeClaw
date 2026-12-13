@@ -1,0 +1,7 @@
+# DOMPurify 是自托管的 vendored 压缩产物；哈希锁定测试按二进制字节读取
+# (open(path, "rb") + sha256，见 tests/browser/test_safe_render.py)。
+# 若被当作 text 且 core.autocrlf=true，checkout 会把 LF 改成 CRLF，字节变化
+# 导致 sha256 与上游 3.2.4 不一致（曾出现 d34c024f… 与 8eb41b65… 不符）。
+# -text 让 git 对该文件不做任何行尾转换，保证工作区字节 == 仓库 blob 字节，
+# 从而保持哈希测试的二进制字节语义。
+static/vendor/dompurify.min.js -text

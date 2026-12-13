@@ -23,6 +23,7 @@ from models.database import get_db
 from models.organization import Organization
 from models.group import Group
 from utils.auth import get_current_user_id
+from utils.csrf import csrf_protect
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,7 @@ async def create_organization(
     body: CreateOrganizationRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """创建组织（创建者自动成为 owner）。"""
     name = (body.name or "").strip()
@@ -122,6 +124,7 @@ async def delete_organization(
     organization_id: int,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """软删除组织（owner only）。关联群的 organization_id 自动解除。"""
     org = db.query(Organization).filter(
@@ -161,6 +164,7 @@ async def bind_group_to_org(
     body: BindOrgRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """把群绑定到组织（群主操作）。"""
     group = db.query(Group).filter(
@@ -196,6 +200,7 @@ async def unbind_group_from_org(
     group_id: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """群解除与组织的绑定（群主操作）。"""
     group = db.query(Group).filter(

@@ -3,7 +3,7 @@ Group Chat Models - Phase 4 Engine
 """
 
 from sqlalchemy import Column, String, Boolean, DateTime, JSON, Text, Integer, Index, ForeignKey
-from models.database import Base
+from models.orm import Base
 import uuid
 from datetime import datetime
 

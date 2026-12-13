@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from routers.feclaw_domain import extract_hash_from_host, get_user_for_page
 from utils.agent_access import get_authorized_agent_hash
+from utils.csrf import csrf_protect
 from services.apps_service import (
     handle_static, handle_ai, handle_code, handle_data,
     get_app_config, list_registered_apps, check_rate_limit,
@@ -84,6 +85,7 @@ async def api_register_app(
     body: RegisterRequest,
     request: Request,
     agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
 ):
     """注册 App（Route Register Tool 的后端接口）。
 
@@ -108,6 +110,7 @@ async def api_unregister_app(
     app_id: str,
     request: Request,
     agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
 ):
     """注销 App（Q19/H1：加鉴权 + 归属校验）"""
     if not _validate_id(agent_hash, "agent_hash"):
@@ -301,7 +304,13 @@ async def _route_request(app_id: str, path: str, request: Request, body: Optiona
     if route_type in ("ai", "code"):
         from services.apps_service import check_rate_limit
         if not check_rate_limit(agent_hash):
-            raise HTTPException(status_code=429, detail="Rate limit exceeded (30 req/min)")
+            # L-2：429 带 Retry-After —— check_rate_limit 是固定 60s / 30 次的窗口，
+            # 精确剩余时间不可得（helper 只回 bool），保守给整个窗口。
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded (30 req/min)",
+                headers={"Retry-After": "60"},
+            )
 
     if route_type == "static":
         file_path = matched_route.get("file", "index.html")

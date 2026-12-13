@@ -5,7 +5,7 @@
  *
  * 鉴权：
  * - 冷启动：URL ?token=<SETUP_TOKEN>（由 main.py 启动时打印到终端）
- * - 正常启动：localStorage.feclaw_jwt（与 utils/auth_dependencies 约定的 cookie 同源）
+ * - 正常启动：管理员 HttpOnly cookie 会话（前端不读 token，同源 fetch 自动携带）
  *
  * 6 步：
  *   1) MySQL 配置 → POST /setup/database（仅测试连接）
@@ -25,20 +25,13 @@
     const SETUP_TOKEN = (window.__FECLAW_SETUP_TOKEN__ || '').trim();
     const IS_COLD_START = !!SETUP_TOKEN;
 
-    function getJwt() {
-        try {
-            return localStorage.getItem('feclaw_jwt') || '';
-        } catch (e) {
-            return '';
-        }
-    }
-
     function authHeaders() {
         if (IS_COLD_START) {
             return { 'X-Setup-Token': SETUP_TOKEN };
         }
-        const t = getJwt();
-        return t ? { 'Authorization': 'Bearer ' + t } : {};
+        // 正常启动：管理员会话只在 HttpOnly cookie 里（localStorage.feclaw_jwt
+        // 自 T18a 起无写入方），fetch 同源请求自动携带，不再手拼 Bearer。
+        return {};
     }
 
     function tokenQuery() {
@@ -988,11 +981,8 @@ python -m uvicorn main:app --host 0.0.0.0 --port 8080</code></pre>
 
     function renderSetupDoneView() {
         // 调用公开 API 拿配置摘要
-        const headers = {};
-        const t = (localStorage.getItem('feclaw_jwt') || '').trim();
-        if (t) headers['Authorization'] = 'Bearer ' + t;
-
-        fetch('/setup/api/summary', { headers })
+        // S8：鉴权只在 HttpOnly cookie 里（同源 fetch 自动携带），不再手拼 Bearer
+        fetch('/setup/api/summary')
             .then(res => {
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 return res.json();

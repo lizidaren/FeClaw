@@ -25,7 +25,7 @@ from sqlalchemy import (
 )
 from datetime import datetime
 
-from models.database import Base
+from models.orm import Base
 
 logger = logging.getLogger(__name__)
 

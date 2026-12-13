@@ -118,18 +118,72 @@ class TestSandboxHonestMessage:
 # ======================================================================
 
 class TestBwrapClearenv:
+    # 测试侧**独立**维护的精确批准集合：逐个人工审阅过、确认为非秘密且是沙箱
+    # 运行所必需的变量名。生产策略（_build_sandbox_env）保持单一来源；这里绝不
+    # import 生产白名单再拿结果与它自身比较 —— 那样生产里新增任何变量（含秘密）
+    # 都会自动「通过」，门禁等于没有牙齿。
+    APPROVED_KEYS = frozenset({
+        "PATH", "HOME",
+        "PYTHONDONTWRITEBYTECODE", "PYTHONWARNINGS",
+        "LANG", "LC_ALL",
+        "FECLAW_USE_FUSE",          # 条件注入：仅 FUSE 就绪时出现
+        # Q25：数值型 BLAS/OpenMP/MKL 单线程上限，纯性能调优，不是秘密值。
+        "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+    })
+    # 名字命中这些片段的变量一律视为潜在凭证/秘密，不得进入沙箱环境。
+    SECRET_MARKERS = ("SECRET", "PASSWORD", "PASSWD", "TOKEN", "KEY",
+                      "CREDENTIAL", "DATABASE_URL", "DSN")
+
     def test_sandbox_env_whitelist_excludes_secrets(self):
         from services.sandbox_manager import SandboxManager
         mgr = object.__new__(SandboxManager)
         mgr._is_fuse_ready = MagicMock(return_value=False)
         envs = mgr._build_sandbox_env()
         keys = {e.split("=", 1)[0] for e in envs}
-        # 只注入白名单变量，绝不透传 JWT_SECRET/DB 口令/API Key
-        assert keys <= {"PATH", "HOME", "PYTHONDONTWRITEBYTECODE",
-                        "PYTHONWARNINGS", "LANG", "LC_ALL", "FECLAW_USE_FUSE"}
-        assert "JWT_SECRET" not in keys
-        assert "DATABASE_URL" not in keys
+
+        # 默认拒绝：生产只准注入独立批准集合内的变量，任何额外变量（尤其秘密）
+        # 都会让这条断言变红。这是门禁的牙齿，不能换成「与自身比较」。
+        assert keys <= self.APPROVED_KEYS, (
+            "沙箱 env 出现未经批准的变量：%s" % sorted(keys - self.APPROVED_KEYS)
+        )
+        # 无秘密不变量：显式点名 + 名字片段启发式双保险，即便有人误把秘密名
+        # 加进批准集合，这两条仍会把它拦下。
+        for forbidden in ("JWT_SECRET", "DATABASE_URL", "TENCENT_COS_SECRET_KEY",
+                          "TENCENT_COS_SECRET_ID", "OPENAI_API_KEY",
+                          "AWS_SECRET_ACCESS_KEY"):
+            assert forbidden not in keys
+        assert not any(m in k.upper() for k in keys for m in self.SECRET_MARKERS)
+        # 行为断言：运行必需的最小变量仍在（丢了 PATH/HOME 沙箱找不到二进制）。
         assert "PATH" in keys
+        assert "HOME" in keys
+
+    def test_sandbox_env_does_not_inherit_host_secrets(self, monkeypatch):
+        """默认拒绝的行为证明：宿主进程即使挂满秘密，env -i 白名单也不继承。
+
+        把若干秘密写进 os.environ 再让生产构建沙箱环境；断言这些键名和对应的
+        秘密值都不出现在结果里。若把 _build_sandbox_env 改成遍历 os.environ，
+        这条会立刻变红（而不是靠静态存在性断言蒙混过关）。
+        """
+        from services.sandbox_manager import SandboxManager
+        injected = {
+            "JWT_SECRET": "unit-jwt-secret-DO-NOT-LEAK",
+            "DATABASE_URL": "mysql://u:p@db/secret",
+            "OPENAI_API_KEY": "sk-unit-secret",
+            "TENCENT_COS_SECRET_KEY": "unit-cos-secret",
+            "FECLAW_LEAK_CANARY": "canary-value",
+        }
+        for name, value in injected.items():
+            monkeypatch.setenv(name, value)
+
+        mgr = object.__new__(SandboxManager)
+        mgr._is_fuse_ready = MagicMock(return_value=False)
+        envs = mgr._build_sandbox_env()
+        pairs = dict(e.split("=", 1) for e in envs)
+        for name in injected:
+            assert name not in pairs
+        for value in pairs.values():
+            for secret in injected.values():
+                assert secret not in value
 
     def test_bwrap_entry_uses_env_minus_i_clearenv(self):
         from services.sandbox_manager import SandboxManager
@@ -430,7 +484,12 @@ class TestShareSlugEntropy:
         s = _generate_slug()
         # 3 词 + CSPRNG token_urlsafe(16)（≥128 bit）后缀
         assert s.count("-") >= 3
-        assert len(s) >= 40
+        # 修正 flaky（2026-12-06，主 agent）：原断言 len>=40 假定三个单词足够长，
+        # 但词表含 ash/elm/oak/owl 等 3 字母词，3 短词 + 3 连字符 + 22 字符后缀 = 34，
+        # 会周期性假失败（实测出现过 39）。安全属性是「3 词 + CSPRNG 后缀熵」，
+        # 不是总长度；最短合法形状 = 3×3 + 3 + 22 = 34。
+        # 后缀仍是 secrets.token_urlsafe(16) → 22 字符 / ≥128 bit，未放宽。
+        assert len(s) >= 34
 
     def test_share_hash_unique_constraint(self):
         from models.database import ShareMapping

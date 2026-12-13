@@ -476,6 +476,11 @@ def _build_sqlite_db(tmpdir, schema_version=None, drop_tables=(), drop_columns=(
                  "models.fehub", "models.zentrim", "models.organization"):
         _load(name)
 
+    # R5b：单独跑本文件时也要建出**全部**模型表（含 R4 的 agent_runs /
+    # tool_invocations）；否则 /ready 的账本表检查会以「表不存在」误红。
+    # 只补 helper 的模型注册，不改任何断言。
+    models_db.load_all_models(strict=True)
+
     engine = create_engine(f"sqlite:///{tmpdir}/feclaw.db")
     models_db.Base.metadata.create_all(bind=engine)
     for table in drop_tables:
@@ -679,7 +684,14 @@ def test_health_is_lightweight_and_never_collects_readiness():
         main.collect_readiness = original
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"status": "healthy"}
+    payload = response.json()
+    assert payload.get("status") == "healthy", response.text
+    # O-1：/health 增加了轻量只读的 `llm` 诊断段（services/llm_diag.py，
+    # 实测 2~3ms、不触碰 DB/存储）。本测试的原意是「/health 不触发
+    # readiness 采集」，因此允许 `status` 之外的 `llm` 段，但不允许再出现
+    # 其它字段——否则就说明有人在 /health 里塞了重活。
+    extra = set(payload) - {"status", "llm"}
+    assert not extra, f"/health 不应包含额外字段: {extra}"
 
 
 MANUAL_TESTS = [

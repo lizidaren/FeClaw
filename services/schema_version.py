@@ -26,7 +26,10 @@ from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
 # 当前代码期望的 schema 版本。迁移脚本每加一批 expand 步骤时 +1。
-SCHEMA_VERSION = 1
+# R11b c2：常量本体已下移到 ``models/schema_version.py``（消除 models → services
+# 反向依赖）；此处**再导出**，所有既有调用方（含 ``from services.schema_version
+# import SCHEMA_VERSION``）无需改动，值仍为 1（不递增版本号）。
+from models.schema_version import SCHEMA_VERSION  # noqa: F401  (re-export)
 
 # 版本表 /ready 也会读（main.py: READY_SCHEMA_VERSION_TABLE）。
 SCHEMA_VERSION_TABLE = "schema_version"
@@ -146,6 +149,19 @@ SCHEMA_STEPS: Tuple[Step, ...] = (
     Step(name="groups.idx_organization_id", table="groups", kind="add_index",
          index_name="idx_groups_organization_id", index_columns=("organization_id",),
          unique=False, column="organization_id"),
+    # P0（MySQL TEXT 64KB 上限）：会话权威 ``messages`` 是整段消息 JSON、投影单条
+    # ``chat_history.content`` 是单条正文/工具结果；两列在 MySQL 上原本都是 TEXT
+    # （上限 64KB，utf8mb4 下约 21.8k 汉字），超过即 ``1406 Data too long`` 且整笔
+    # 事务回滚。SQLite 的 TEXT 没有上限，所以单元测试/预发都不漏。这里 MODIFY 到
+    # MEDIUMTEXT（16MB）——只放宽列宽，不 DROP、不改数据、不回填；模型侧见
+    # ``models/orm.py::_large_text``（``with_variant`` 让 SQLite 仍是 TEXT）。
+    # MySQL 的 MODIFY COLUMN 可能触发表重建（不是 instant DDL），生产窗口需单独评估。
+    _modify("conversation_sessions.messages_mediumtext", "conversation_sessions",
+            "messages", "MEDIUMTEXT NOT NULL",
+            "P0：单会话 messages JSON 超过 TEXT 64KB 上限（1406 整笔回滚）"),
+    _modify("chat_history.content_mediumtext", "chat_history", "content",
+            "MEDIUMTEXT NOT NULL",
+            "P0：单条消息/工具结果正文超过 TEXT 64KB 上限（1406 整笔回滚）"),
     # T18a/T20a：新用户默认 free（旧行不动；只改服务端默认值）
     Step(name="users.tier_default_free", table="users", kind="set_default",
          column="tier", mysql_only=True, sqlite_compatible=False,
@@ -424,4 +440,281 @@ def apply(engine: Engine, steps: Optional[Sequence[Step]] = None,
     remaining = {row["state"] for row in plan(engine)}
     if not remaining & {"pending", "blocked", "missing_table"}:
         result["release_marked"] = mark_release(engine)
+    return result
+
+
+# ── R4 expand-only 执行账本（独立于 SCHEMA_STEPS / SCHEMA_VERSION）──────────
+#
+# 为什么不塞进 SCHEMA_STEPS：
+#   * tests/test_schema_migrations.py::test_every_step_is_idempotent_by_design 限定
+#     SCHEMA_STEPS 每步 kind ∈ (add_column, add_index, modify_column, set_default)，
+#     新增 "create_table" 会改到它的现有断言；
+#   * 同文件 CLI 用例把 "current_version: 1" 写死，SCHEMA_VERSION 不能递增
+#     （规格「版本号递增，若当前机制支持」→ 该机制不支持，故维持 1）。
+# 因此 R4 的结构（新表 + 可空列）走一组独立的 plan/apply 辅助函数，由同一个显式
+# 迁移入口 scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动；--plan 只读、
+# --apply 仅增加目标结构（create table / add column），绝不 DROP、不改旧列、不回填。
+#
+# R4_LEDGER_TABLES 是 R4 commit1 的两张执行账本表。
+#
+# A.8 / commit2：ConversationSession 的 expand 结构。
+#   * ``revision``：给 conversation_sessions 加**可空**列（默认 0）用于后续 CAS。
+#     只做 ALTER TABLE ADD COLUMN（expand-only），旧数据不伪造、不批量改写；
+#     刻意**不**写进 models/orm.py 的 24 个 ORM 类（那些类一字不改、Base.metadata
+#     现有 24 表逐表不变）——列由显式迁移补，ORM 映射顺延到 R5。
+#   * ``message_id``：放进 conversation_sessions.messages 的 JSON 里，是逻辑约定，
+#     **不产生任何 DDL**（不改表结构）。它作为「无 DDL」信息行纳入显式迁移的
+#     expand 计划（见 r4_expand_plan），不伪造列步骤。
+R4_LEDGER_TABLES: Tuple[str, ...] = ("agent_runs", "tool_invocations")
+R4_SESSION_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
+    ("conversation_sessions", "revision", "INT NULL DEFAULT 0"),
+)
+R4_SESSION_JSON_FIELDS: Tuple[str, ...] = ("message_id",)
+
+
+def r4_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
+    """R4 expand 只读预览：每张新表 / 每个可空列的当前状态 + 将执行的 DDL。
+
+    只用 inspect 内省，**不写库、不建表、不 import models**（保持 --plan 纯只读）。
+    state: present（已存在）/ pending（缺）/ missing_table（基表都不存在）。
+    """
+    rows: List[Dict[str, Any]] = []
+    for table in R4_LEDGER_TABLES:
+        present = table_columns(engine, table) is not None
+        rows.append({
+            "name": f"create_table.{table}",
+            "table": table,
+            "column": "",
+            "kind": "create_table",
+            "state": "present" if present else "pending",
+            "ddl": f"CREATE TABLE {_q(table)} (...)  -- from models.agent_execution, create_all(checkfirst=True)",
+            "note": "R4 expand-only 执行账本表；只建缺失表，不动既有表",
+        })
+    for (table, column, type_sql) in R4_SESSION_COLUMNS:
+        cols = table_columns(engine, table)
+        if cols is None:
+            state = "missing_table"
+        elif column in cols:
+            state = "present"
+        else:
+            state = "pending"
+        rows.append({
+            "name": f"add_column.{table}.{column}",
+            "table": table,
+            "column": column,
+            "kind": "add_column",
+            "state": state,
+            "ddl": f"ALTER TABLE {_q(table)} ADD COLUMN {_q(column)} {type_sql}",
+            "note": "R4/A.8 可空列；旧数据不伪造、不批量改写",
+        })
+    # message_id 等 JSON 字段：进显式迁移的 expand 计划，但**无 DDL、不改表结构**。
+    for field in R4_SESSION_JSON_FIELDS:
+        rows.append({
+            "name": f"json_field.conversation_sessions.messages.{field}",
+            "table": "conversation_sessions",
+            "column": field,
+            "kind": "json_convention",
+            "state": "present",          # 逻辑约定，无需任何结构变更
+            "ddl": "",                   # 明确：在 messages JSON 内，不改表结构
+            "note": "message_id 存于 messages JSON；无 DDL、不改表结构、不回填",
+        })
+    return rows
+
+
+def apply_r4_expand(engine: Engine) -> Dict[str, Any]:
+    """R4 expand 执行：只创建缺失的新表 / 补缺失的可空列。
+
+    expand-only：create_all(checkfirst=True) 只建缺失表、ALTER TABLE ADD COLUMN 只加
+    可空列；绝不 DROP、绝不改旧列类型/约束、绝不 UPDATE 回填数据。重复执行幂等（每步
+    先 inspect）。返回 {"tables_created": [...], "columns_added": [...]}。
+    """
+    result: Dict[str, Any] = {"tables_created": [], "columns_added": []}
+
+    missing = [t for t in R4_LEDGER_TABLES if table_columns(engine, t) is None]
+    if missing:
+        # 确保 models.agent_execution 已注册到主 Base.metadata（strict 注册语义不破）。
+        from models.orm import Base, load_all_models
+        load_all_models(strict=True)
+        for table in missing:
+            Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+            result["tables_created"].append(table)
+
+    for (table, column, type_sql) in R4_SESSION_COLUMNS:
+        cols = table_columns(engine, table)
+        if cols is not None and column not in cols:
+            ddl = f"ALTER TABLE {_q(table)} ADD COLUMN {_q(column)} {type_sql}"
+            with engine.begin() as conn:
+                conn.execute(text(ddl))
+            result["columns_added"].append(f"{table}.{column}")
+
+    return result
+
+
+# ── R7 approval-record expand（独立于 SCHEMA_STEPS / SCHEMA_VERSION）────────
+#
+# 同 R4 理由：把 create_table 塞进 SCHEMA_STEPS 会改到
+# tests/test_schema_migrations.py 的 kind 断言，且 CLI 用例把
+# "current_version: 1" 写死 → SCHEMA_VERSION 保持 1、SCHEMA_STEPS 一字不改。
+# R7 的审批表走独立 r7_expand_plan/apply_r7_expand 辅助函数，由同一个显式迁移
+# 入口 scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动：
+# --plan 只读、--apply 仅 CREATE 缺失表，绝不 DROP、不回填。
+R7_APPROVAL_TABLES: Tuple[str, ...] = ("approval_records",)
+
+
+def r7_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
+    """R7 expand 只读预览：新表当前状态 + 将执行的 DDL。不写库、不 import models。"""
+    rows: List[Dict[str, Any]] = []
+    for table in R7_APPROVAL_TABLES:
+        present = table_columns(engine, table) is not None
+        rows.append({
+            "name": f"create_table.{table}",
+            "table": table,
+            "column": "",
+            "kind": "create_table",
+            "state": "present" if present else "pending",
+            "ddl": (f"CREATE TABLE {_q(table)} (...)  -- from models.approval_record, "
+                    f"create_all(checkfirst=True)"),
+            "note": "R7 expand-only 审批持久化表；只建缺失表，不动既有表、不存正文",
+        })
+    return rows
+
+
+def apply_r7_expand(engine: Engine) -> Dict[str, Any]:
+    """R7 expand 执行：只创建缺失的 ``approval_records`` 表（幂等、expand-only）。"""
+    result: Dict[str, Any] = {"tables_created": []}
+    missing = [t for t in R7_APPROVAL_TABLES if table_columns(engine, t) is None]
+    if not missing:
+        return result
+
+    from models.orm import Base, load_all_models
+    load_all_models(strict=True)
+    for table in missing:
+        Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+        result["tables_created"].append(table)
+    return result
+
+
+# ── R8b IRQ 去重 expand（独立于 SCHEMA_STEPS / SCHEMA_VERSION）───────────────
+#
+# 同 R4 / R7 理由：create_table 不能塞进 SCHEMA_STEPS（kind 断言与
+# "current_version: 1" 的 CLI 断言都被现有测试冻结），因此 R8b 的通知去重表走
+# 独立的 r8_expand_plan / apply_r8_expand，由同一个显式迁移入口
+# scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动：
+# --plan 只读、--apply 仅 CREATE 缺失表，绝不 DROP、不回填。
+R8_INTERRUPT_TABLES: Tuple[str, ...] = ("interrupt_records",)
+
+
+def r8_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
+    """R8b expand 只读预览：IRQ 去重表当前状态 + 将执行的 DDL。不写库、不 import models。"""
+    rows: List[Dict[str, Any]] = []
+    for table in R8_INTERRUPT_TABLES:
+        present = table_columns(engine, table) is not None
+        rows.append({
+            "name": f"create_table.{table}",
+            "table": table,
+            "column": "",
+            "kind": "create_table",
+            "state": "present" if present else "pending",
+            "ddl": (f"CREATE TABLE {_q(table)} (...)  -- from models.interrupt_record, "
+                    f"create_all(checkfirst=True)"),
+            "note": ("R8b expand-only IRQ 通知去重表；只建缺失表，不动既有表、"
+                     "不存消息正文"),
+        })
+    return rows
+
+
+def apply_r8_expand(engine: Engine) -> Dict[str, Any]:
+    """R8b expand 执行：只创建缺失的 ``interrupt_records`` 表（幂等、expand-only）。"""
+    result: Dict[str, Any] = {"tables_created": []}
+    missing = [t for t in R8_INTERRUPT_TABLES if table_columns(engine, t) is None]
+    if not missing:
+        return result
+
+    from models.orm import Base, load_all_models
+    load_all_models(strict=True)
+    for table in missing:
+        Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+        result["tables_created"].append(table)
+    return result
+
+
+# ── R9 / T09 外部投递 expand（独立于 SCHEMA_STEPS / SCHEMA_VERSION）──────────
+#
+# 同 R4 / R7 / R8b 理由：create_table 不能塞进 SCHEMA_STEPS（kind 断言与
+# "current_version: 1" 的 CLI 断言都被现有测试冻结），因此 R9 的投递账本表走
+# 独立的 r9_expand_plan / apply_r9_expand，由同一个显式迁移入口
+# scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动：
+# --plan 只读、--apply 仅 CREATE 缺失表，绝不 DROP、不回填、不改旧表。
+#
+# 与 R8b 的分工：``interrupt_records`` 只做 IRQ 通知去重；``reply_deliveries``
+# 才是外部 push 的投递存储（幂等键 + pending/delivered/failed/unknown）。
+#
+# ``agent_buffers.draft_origin``（R9 commit2）：草稿来源列，**可空**、不批量回填。
+# 依据 A.8 / R4 先例（只做 ALTER TABLE ADD COLUMN），ORML 映射在
+# ``models/agent_buffer.py`` 里显式声明，旧库靠本 expand 步骤补列。
+R9_DELIVERY_TABLES: Tuple[str, ...] = ("reply_deliveries",)
+R9_BUFFER_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
+    ("agent_buffers", "draft_origin", "JSON NULL"),
+)
+
+
+def r9_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
+    """R9 expand 只读预览：投递账本表 / 草稿来源列当前状态 + 将执行的 DDL。
+
+    不写库、不 import models（保持 --plan 纯只读）。
+    """
+    rows: List[Dict[str, Any]] = []
+    for table in R9_DELIVERY_TABLES:
+        present = table_columns(engine, table) is not None
+        rows.append({
+            "name": f"create_table.{table}",
+            "table": table,
+            "column": "",
+            "kind": "create_table",
+            "state": "present" if present else "pending",
+            "ddl": (f"CREATE TABLE {_q(table)} (...)  -- from models.reply_delivery, "
+                    f"create_all(checkfirst=True)"),
+            "note": ("R9 expand-only 外部投递账本表；只建缺失表，不动既有表、"
+                     "不存消息正文（只存 payload_digest + 白名单 metadata）"),
+        })
+    for (table, column, type_sql) in R9_BUFFER_COLUMNS:
+        cols = table_columns(engine, table)
+        if cols is None:
+            state = "missing_table"
+        elif column in cols:
+            state = "present"
+        else:
+            state = "pending"
+        rows.append({
+            "name": f"add_column.{table}.{column}",
+            "table": table,
+            "column": column,
+            "kind": "add_column",
+            "state": state,
+            "ddl": f"ALTER TABLE {_q(table)} ADD COLUMN {_q(column)} {type_sql}",
+            "note": ("R9 草稿来源列（可空）；只加列，旧数据不回填、不改旧列"),
+        })
+    return rows
+
+
+def apply_r9_expand(engine: Engine) -> Dict[str, Any]:
+    """R9 expand 执行：建缺失的 ``reply_deliveries`` + 补缺失的可空列（幂等）。"""
+    result: Dict[str, Any] = {"tables_created": [], "columns_added": []}
+
+    missing = [t for t in R9_DELIVERY_TABLES if table_columns(engine, t) is None]
+    if missing:
+        from models.orm import Base, load_all_models
+        load_all_models(strict=True)
+        for table in missing:
+            Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+            result["tables_created"].append(table)
+
+    for (table, column, type_sql) in R9_BUFFER_COLUMNS:
+        cols = table_columns(engine, table)
+        if cols is not None and column not in cols:
+            ddl = f"ALTER TABLE {_q(table)} ADD COLUMN {_q(column)} {type_sql}"
+            with engine.begin() as conn:
+                conn.execute(text(ddl))
+            result["columns_added"].append(f"{table}.{column}")
+
     return result

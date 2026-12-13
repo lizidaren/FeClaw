@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from services.static_site_service import StaticSiteService, StaticSite as StaticSiteData
 from services.storage_service import get_storage_service
 from utils.auth import get_current_user
+from utils.csrf import csrf_protect
 
 
 router = APIRouter(prefix="/api/static-sites", tags=["静态网站托管"])
@@ -96,7 +97,8 @@ def site_to_response(site: StaticSiteData) -> SiteResponse:
 @router.post("", response_model=SiteResponse, summary="创建站点")
 async def create_site(
     request: CreateSiteRequest,
-    user_id: int = Depends(get_current_user)
+    user_id: int = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     创建新的静态网站站点
@@ -157,7 +159,8 @@ async def get_site(
 async def update_site(
     site_id: int,
     request: UpdateSiteRequest,
-    user_id: int = Depends(get_current_user)
+    user_id: int = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     更新站点配置
@@ -179,7 +182,8 @@ async def update_site(
 @router.delete("/{site_id}", summary="删除站点")
 async def delete_site(
     site_id: int,
-    user_id: int = Depends(get_current_user)
+    user_id: int = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """删除站点（软删除）"""
     service = get_static_site_service()
@@ -222,7 +226,8 @@ async def upload_file(
     site_id: int,
     file: UploadFile = File(..., description="要上传的文件"),
     remote_path: str = Form(..., description="目标路径，如 'css/style.css'"),
-    user_id: int = Depends(get_current_user)
+    user_id: int = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """
     上传文件到站点
@@ -290,7 +295,8 @@ async def get_file(
 async def delete_file(
     site_id: int,
     file_path: str,
-    user_id: int = Depends(get_current_user)
+    user_id: int = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """删除站点文件"""
     service = get_static_site_service()
@@ -455,7 +461,8 @@ class CnameStatusResponse(BaseModel):
 @router.post("/{site_id}/cname/verify", response_model=CnameVerifyResponse, summary="验证 CNAME")
 async def verify_cname(
     site_id: int,
-    user_id: int = Depends(get_current_user)
+    user_id: int = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     验证自定义域名的 CNAME 是否正确指向站点

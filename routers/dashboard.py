@@ -485,16 +485,6 @@ PAGE_HTML = """<!DOCTYPE html>
         let knownIds = new Set();
         let isLoading = false;
 
-        // Get JWT token from cookie (feclaw_jwt) or localStorage
-        function getJwt() {
-            // Try localStorage first
-            const lsToken = localStorage.getItem('feclaw_jwt');
-            if (lsToken) return lsToken;
-            // Fallback to cookie
-            const match = document.cookie.match(/(?:^|;\\s*)feclaw_jwt=([^;]+)/);
-            return match ? decodeURIComponent(match[1]) : null;
-        }
-
         function escapeHtml(text) {
             const div = document.createElement('div');
             div.textContent = text;
@@ -578,32 +568,16 @@ PAGE_HTML = """<!DOCTYPE html>
             if (isLoading) return;
             isLoading = true;
 
-            const jwt = getJwt();
-            if (!jwt) {
-                const ls = localStorage.getItem('feclaw_jwt');
-                const ck = document.cookie.includes('feclaw_jwt');
-                const debugInfo = 'localStorage: ' + (ls ? '有✅' : '无❌') + ' | cookie: ' + (ck ? '有✅' : '无❌');
-                document.getElementById('msgList').innerHTML = `
-                    <div class="empty-state">
-                        <h2>🔑 未登录</h2>
-                        <p>${debugInfo}</p>
-                        <p style="margin-top:12px;font-size:12px;color:var(--warning)">请先登录。如果有登录信息但仍然显示未登录，请刷新页面重试。</p>
-                    </div>
-                `;
-                document.getElementById('statusBadge').innerHTML = '<span class="status-dot paused"></span>未登录';
-                isLoading = false;
-                return;
-            }
-
             try {
                 let url = `/dashboard/group/api/messages?group_id=${GROUP_ID}&limit=500`;
                 if (lastTimestamp) {
                     url += `&since=${encodeURIComponent(lastTimestamp)}`;
                 }
 
-                const resp = await fetch(url, {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                // S8：会话只在 HttpOnly cookie 里（localStorage.feclaw_jwt 自 T18a 起
+                // 已无写入方，JS 也读不到 HttpOnly cookie），同源 fetch 自动携带；
+                // 未登录交给下面的 401 分支，不再在前端自判 token。
+                const resp = await fetch(url, { credentials: 'same-origin' });
 
                 if (!resp.ok) {
                     const errText = await resp.text().catch(() => '(no body)');

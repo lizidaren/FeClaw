@@ -1,0 +1,63 @@
+/* ============================================================
+ * theme.css — FeClaw 全站深色主题 token（唯一来源）
+ * ------------------------------------------------------------
+ * 产品要求（2026-12）：深色/浅色必须统一。首页(#050510)、聊天页
+ * (#0a0a1a)、Agent 设置页(#0f0f23) 已是深色；本文件把深色收敛成
+ * 一套 token，供浅色页（管理后台、文件页等）迁入，并作为后续新页面
+ * 的唯一取色来源。
+ *
+ * 命名：统一用 --fc-* 前缀，避免与设计系统 base.css 的
+ * --text-primary / --bg-gradient-start 等变量互相覆盖。
+ *
+ * 对比度（WCAG 2.1 相对亮度，实测；正文要求 ≥4.5:1，大字号/图标 ≥3:1）：
+ *   token                  on --fc-bg   on --fc-surface  on --fc-surface-2
+ *   --fc-text   #e0e0e0       14.29         12.92            13.89
+ *   --fc-text-secondary #b0b0c0 8.82          7.97             8.53
+ *   --fc-text-dim #9a9aab      6.81          6.16             6.62
+ *   --fc-accent #667eea        5.16          4.66             5.01
+ *   --fc-success #4ade80      10.83          9.79            10.52
+ *   --fc-warning #fbbf24      11.30         10.22            10.98
+ *   --fc-error   #ff6b6b       6.80          6.15             6.61
+ *   白字压 --fc-accent-fill #5a67d8：4.81（按钮填充；白字压 #667eea
+ *   只有 3.66，故填充态单列 accent-fill，纯文字/图标仍用 --fc-accent）。
+ * ============================================================ */
+
+:root {
+    /* 让原生控件（滚动条、select 弹层、checkbox）按深色渲染 */
+    color-scheme: dark;
+
+    /* 背景层级 */
+    --fc-bg: #0f0f23;          /* 页面底色 */
+    --fc-bg-deep: #0a0a1a;     /* 更深的分区/侧栏 */
+    --fc-surface: #1a1a2e;     /* 卡片 */
+    --fc-surface-2: #12122a;   /* 输入框 / 次级面板 */
+
+    /* 描边 */
+    --fc-border: #2a2a4a;
+    --fc-border-strong: #3a3a5a;
+
+    /* 文字 */
+    --fc-text: #e0e0e0;
+    --fc-text-secondary: #b0b0c0;
+    --fc-text-dim: #9a9aab;
+
+    /* 强调色 */
+    --fc-accent: #667eea;
+    --fc-accent-fill: #5a67d8; /* 填充按钮底色（白字 4.81） */
+    --fc-accent-hover: #4c51bf;
+    --fc-accent-soft: rgba(102, 126, 234, 0.14);
+
+    /* 语义色（深底上的可访问取值） */
+    --fc-success: #4ade80;
+    --fc-success-soft: rgba(74, 222, 128, 0.14);
+    --fc-warning: #fbbf24;
+    --fc-warning-soft: rgba(251, 191, 36, 0.14);
+    --fc-error: #ff6b6b;
+    --fc-error-soft: rgba(255, 107, 107, 0.14);
+    --fc-info: #60a5fa;
+    --fc-info-soft: rgba(96, 165, 250, 0.14);
+
+    /* 阴影（深色下用不透明度更高的黑） */
+    --fc-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+    --fc-shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.55);
+}

@@ -7,36 +7,63 @@ import asyncio
 import logging
 import os
 
-# 配置日志
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(levelname)s: %(message)s",
-    force=True
-)
-logger = logging.getLogger(__name__)
+import app_runtime
 
-# 应用 COS SDK 补丁（StreamBody.read() 默认只读一个 1024 chunk）
-try:
-    from services.cos_patch import apply_cos_patch
-    apply_cos_patch()
-except ImportError:
-    pass  # COS SDK 补丁可选，无 COS 时跳过
-
-# 自定义日志过滤器：仅过滤 SQL 语句的 DEBUG 日志，保留 WARNING/ERROR
+# ── 进程级补丁（logging / COS / SQL 日志过滤器 / DNS）─────────────────────
+# R1a：这些副作用属于「进程」，不属于「某个 app」。全部收进幂等函数并加 once
+# 守卫，使 create_app() 可以被任意次调用而不重复安装（尤其 COS StreamBody.read
+# 的类方法包装绝不能叠加）。app 级任务（cleanup/scheduler/FUSE/微信）仍由
+# lifespan 持有，构造 app 不会启动。
 class SQLFilter(logging.Filter):
+    """仅过滤 SQL 语句的 DEBUG 日志，保留 WARNING/ERROR。"""
     def filter(self, record) -> bool:
-        # 只过滤 DEBUG 级别的 SQL 日志，保留 WARNING 和 ERROR（连接池警告、查询失败等）
         if record.levelno <= logging.DEBUG:
             return False
         return True
 
-# 配置日志过滤器
-sql_filter = SQLFilter()
-logging.getLogger('sqlalchemy').addFilter(sql_filter)
-logging.getLogger('sqlalchemy.engine.Engine').addFilter(sql_filter)
-logging.getLogger('sqlalchemy.pool').addFilter(sql_filter)
-logging.getLogger('sqlalchemy.dialects').addFilter(sql_filter)
-logging.getLogger('sqlalchemy.orm').addFilter(sql_filter)
+
+_PROCESS_PATCHES_INSTALLED = False
+# DNS 全局 fallback 是进程级 socket.getaddrinfo 补丁；多 app 同进程启动 lifespan
+# 时只装一次（R1a）。见 lifespan 内的 _install_dns_fallback_once 守卫。
+_DNS_FALLBACK_INSTALLED = False
+
+
+def install_process_patches() -> bool:
+    """安装进程级补丁一次（幂等）。返回本次是否真的安装。
+
+    - ``logging.basicConfig(force=True)``：进程根日志配置。
+    - COS SDK ``StreamBody.read()`` 补丁：类方法替换，绝不能重复包装。
+    - SQLAlchemy DEBUG 日志过滤器。
+
+    模块导入时调用一次；``create_app()`` 也会调用（幂等 no-op）。
+    """
+    global _PROCESS_PATCHES_INSTALLED
+    if _PROCESS_PATCHES_INSTALLED:
+        return False
+    _PROCESS_PATCHES_INSTALLED = True
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s: %(message)s",
+        force=True,
+    )
+    try:
+        from services.cos_patch import apply_cos_patch
+        apply_cos_patch()
+    except ImportError:
+        pass  # COS SDK 补丁可选，无 COS 时跳过
+    sql_filter = SQLFilter()
+    for _name in (
+        'sqlalchemy', 'sqlalchemy.engine.Engine', 'sqlalchemy.pool',
+        'sqlalchemy.dialects', 'sqlalchemy.orm',
+    ):
+        logging.getLogger(_name).addFilter(sql_filter)
+    return True
+
+
+logger = logging.getLogger(__name__)
+
+# 模块导入时安装一次（与旧行为一致：日志/COS/SQL 过滤器在 import 期生效）。
+install_process_patches()
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -53,6 +80,7 @@ class NoCacheMiddleware(BaseHTTPMiddleware):
             response.headers["Expires"] = "0"
         return response
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse
 from contextlib import asynccontextmanager
 import uvicorn
 from config import settings
@@ -80,6 +108,11 @@ from routers.desktop_api import router as desktop_api_router
 from routers.zentrim import router as zentrim_router
 from routers.metrics_internal import router as metrics_internal_router
 from routers.setup import router as setup_router
+from routers.ui import router as ui_router  # S7：/api/ui/* 聚合端点（仅 normal 模式）
+from routers.ui_settings import router as ui_settings_router  # S4：/api/ui/settings/agent 批量配置
+# FIX-B：Agent 作用域 TOTP 会话的页面探测（GET /api/totp/me）。只挂在 normal 路由表，
+# 与 `/api/totp/{verify,generate}` 同属子域登录链路；不改 `get_current_user` 语义。
+from routers.totp import router as totp_router
 
 
 def migrate_wechat_binding_supersede() -> list:
@@ -103,13 +136,33 @@ def migrate_wechat_binding_supersede() -> list:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
-    from services.wechat_service import wechat_service
+    # R1a：测试 app（start_background_tasks=False）默认完全禁用真实后台任务 /
+    # 进程服务：lifespan 只做空转 yield，不碰 DB / DNS / FUSE / 微信 / 定时任务。
+    if not getattr(app.state, "start_background_tasks", True):
+        yield
+        return
+
+    # B2：本次 lifespan 归属的 runtime（create_app 写入 app.state）。正常启动的
+    # init_db / schema 检查 / 模板 seed / 两个 cleanup 协程都走它；进程级单例
+    # （wechat / Coprocessor / FUSE / DNS / 全局 close）语义保持不变（交给 B4）。
+    runtime = getattr(app.state, "runtime", None)
+    if runtime is None:
+        runtime = app_runtime.get_runtime()
+
+    # B4：wechat_service 等进程级单例不再在此 import 全局，改由下面的
+    # register_process_singletons(runtime) 登记进本 app 的 runtime.singletons，
+    # 启停只经该注册表（关闭一个 app 不触碰同进程另一个 app）。
 
     # 启动时
     logger.info("Starting FeClaw Gateway...")
 
-    # 冷启动检测：SETUP_COMPLETE != true → 只挂载 setup 路由
-    if not bool(settings.SETUP_COMPLETE):
+    # R1a：cold/normal 由 create_app 写入的 app.state.app_mode 决定；直接调用
+    # lifespan 的旧路径（无 state）回退到 settings.SETUP_COMPLETE，保证默认
+    # ``app = create_app()`` 与旧全局行为一致。
+    app_mode = getattr(app.state, "app_mode", None) or (
+        "cold" if not bool(settings.SETUP_COMPLETE) else "normal"
+    )
+    if app_mode == "cold":
         # 冷启动：确保 SETUP_TOKEN 已生成（首次启动时）
         if not (settings.SETUP_TOKEN or "").strip():
             from services.setup_service import generate_setup_token, update_env
@@ -155,6 +208,13 @@ async def lifespan(app: FastAPI):
         logger.critical("JWT_SECRET 未配置！请在 .env 中设置 JWT_SECRET")
         raise RuntimeError("JWT_SECRET is required but not set")
 
+    # B4：把进程级单例登记进「本 app」的 runtime.singletons，并组装 app 级
+    # close 归属；启停都只作用于这个 registry（关闭一个 app 不触碰另一个 app）。
+    # 真实单例仍是进程全局对象，每-app 独立实例留 R7/R8/R10（权威替换）。
+    # 注：测试 app 的 lifespan 在上面已空转 return，不会走到这里，注册表保持
+    # 为空、不连真实服务；两个 cleanup 协程仍由 B2 走 runtime.tasks（不重复）。
+    app_runtime.register_process_singletons(runtime)
+
     # T20a：启动期不再检测配置后自动创建/重置 admin，也不再打印口令。
     # 首次部署用 scripts/bootstrap_admin.py --create（显式、只打印一次）。
     logger.info("[Setup] 启动期不创建/重置管理员；如需引导请运行 "
@@ -162,14 +222,14 @@ async def lifespan(app: FastAPI):
 
     # 初始化数据库：init_db 只建缺失的表（新部署），**不**升级既有表；
     # 所有模型注册由 models.database.load_all_models() 统一负责。
-    init_db()
+    runtime.db.init_db()
     logger.info("Database initialized")
 
     # T20a：只读版本提示 —— 启动期不修库；版本不符时 /ready 返回 503，
     # 由运维显式跑迁移（--plan 预览 / --apply 执行）。
     try:
         from services.schema_version import SCHEMA_VERSION, current_version
-        _schema_ver = current_version(engine)
+        _schema_ver = current_version(runtime.db.engine)
         if _schema_ver is None or int(_schema_ver) < int(SCHEMA_VERSION):
             logger.warning(
                 "[Schema] 数据库 schema 版本=%s，期望=%s；请运行 "
@@ -181,17 +241,21 @@ async def lifespan(app: FastAPI):
     except Exception as _e:  # 缺表/连不上时不阻塞启动，交给 /ready
         logger.warning("[Schema] 版本检查失败（不阻塞启动）: %s", _e)
 
-    # WSL DNS 预热：提前解析常用 LLM API 域名 + 安装全局 fallback
-    from utils.dns_fallback import pre_resolve, install_global_fallback
-    pre_resolve("api.deepseek.com", "open.bigmodel.cn", "ark.cn-beijing.volces.com",
-                "dashscope.aliyuncs.com", "ilinkai.weixin.qq.com",
-                "cn.bing.com", "api.moonshot.cn",
-                "firstentrance-gz01-1257148458.cos.ap-guangzhou.myqcloud.com",
-                "cos.ap-guangzhou.myqcloud.com",
-                "sts.tencentcloudapi.com",
-                "firstentrance-gzvec-1257148458.vectors.ap-guangzhou.coslake.com")
-    install_global_fallback()
-    logger.info("DNS cache warmed + global fallback installed")
+    # WSL DNS 预热 + 全局 fallback：进程级补丁，幂等且只装一次（R1a），
+    # 避免多 app 同进程启动 lifespan 时重复叠加 socket.getaddrinfo 包装。
+    global _DNS_FALLBACK_INSTALLED
+    if not _DNS_FALLBACK_INSTALLED:
+        from utils.dns_fallback import pre_resolve, install_global_fallback
+        pre_resolve("api.deepseek.com", "open.bigmodel.cn", "ark.cn-beijing.volces.com",
+                    "dashscope.aliyuncs.com", "ilinkai.weixin.qq.com",
+                    "cn.bing.com", "api.moonshot.cn",
+                    "firstentrance-gz01-1257148458.cos.ap-guangzhou.myqcloud.com",
+                    "cos.ap-guangzhou.myqcloud.com",
+                    "sts.tencentcloudapi.com",
+                    "firstentrance-gzvec-1257148458.vectors.ap-guangzhou.coslake.com")
+        install_global_fallback()
+        _DNS_FALLBACK_INSTALLED = True
+        logger.info("DNS cache warmed + global fallback installed")
 
     # T20a：启动期不再做 ALTER/MODIFY/数据回填。
     # 旧库升级必须显式执行：
@@ -224,7 +288,7 @@ async def lifespan(app: FastAPI):
     # 种子内置模板
     try:
         from services.template_manager import TemplateManager
-        seed_db = SessionLocal()
+        seed_db = runtime.db.session_factory()
         try:
             seeded = TemplateManager.seed_builtin_templates(seed_db)
             if seeded:
@@ -235,10 +299,17 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Template seeding failed (table may not exist yet): {e}")
 
     # Agent V2: 启动所有 IM Agent 的协处理器（cron / file_watch）
+    # B4：从本 app 的 runtime.singletons 取协处理器类句柄（启停归属收编），
+    # 不直接 import 模块级全局；未登记（如注入隔离 runtime）则本 app 不启动。
     try:
-        from services.interrupt_controller import CoprocessorService
-        started = await CoprocessorService.restart_all()
-        logger.info(f"[Coprocessor] lifespan 启动了 {started} 个 IM Agent 协处理器")
+        coprocessor = runtime.singletons.get(
+            app_runtime.SingletonKey.COPROCESSOR.value
+        )
+        if coprocessor is None:
+            logger.info("[Coprocessor] 本 app 未登记 CoprocessorService，跳过 restart_all")
+        else:
+            started = await coprocessor.restart_all()
+            logger.info(f"[Coprocessor] lifespan 启动了 {started} 个 IM Agent 协处理器")
     except Exception as e:
         logger.warning(f"[Coprocessor] restart_all 启动失败: {e}")
 
@@ -304,6 +375,20 @@ async def lifespan(app: FastAPI):
             logger.error("FUSE 不可用，请检查环境（/dev/fuse, fusermount3, pyfuse3）")
             raise RuntimeError("FUSE is required but not available")
 
+    # VFS UDS listener：同进程 Unix Domain Socket，供沙箱内 VFSBootstrap 调用
+    # /api/sandbox/vfs/*。沙箱 seccomp 只放行 AF_UNIX，且沙箱 netns 里没有宿主
+    # 端口，所以 UDS 是唯一可用通道。启动失败只记 warning，不阻塞主服务。
+    try:
+        from services.vfs_uds_server import start_vfs_uds
+
+        _vfs_uds = await start_vfs_uds(app)
+        if _vfs_uds is None:
+            logger.warning(
+                "[VFS-UDS] VFS 通道不可用（沙箱内 /workspace 读写需要 FUSE 或可用 UDS）"
+            )
+    except Exception as _uds_exc:  # noqa: BLE001 - 不阻塞主服务启动
+        logger.warning("[VFS-UDS] listener 启动异常（VFS 通道不可用）: %s", _uds_exc)
+
     # 启动定期清理任务
     import asyncio
     from services.share_service import cleanup_expired_references
@@ -313,7 +398,7 @@ async def lifespan(app: FastAPI):
         while True:
             await asyncio.sleep(3600)  # 每小时
             try:
-                db = SessionLocal()
+                db = runtime.db.session_factory()
                 try:
                     deleted = cleanup_expired_references(db)
                     if deleted:
@@ -338,40 +423,95 @@ async def lifespan(app: FastAPI):
                 logger.warning(f"Periodic tool log cleanup failed: {e}")
             await asyncio.sleep(86400)  # 每天
 
-    cleanup_task = asyncio.create_task(periodic_share_ref_cleanup())
-    tool_log_cleanup_task = asyncio.create_task(periodic_tool_log_cleanup())
+    # B2：纳入本 app 的 TaskSupervisor（create_task 自动 copy_context，shutdown
+    # 时统一 cancel+await），关闭一个 app 不影响另一个 app 的任务。
+    runtime.tasks.spawn(periodic_share_ref_cleanup())
+    runtime.tasks.spawn(periodic_tool_log_cleanup())
+
+    # R5c：单进程 Runner（缺省关闭）。开启后，accept 出的持久 run 由**本 app 的**
+    # RunSupervisor claim，并在独立 asyncio task 里执行；SSE/WS 只订阅事件
+    # （客户端断开只退订，不取消 run）。supervisor 挂在 runtime.config 里（per-app，
+    # 不新增 Runtime 字段、不改 ContextVar/委托/中间件）。
+    try:
+        from services.run_supervisor import (
+            attach_supervisor,
+            runner_enabled,
+            start_reaper,
+        )
+
+        if runner_enabled():
+            supervisor = attach_supervisor(runtime)
+            logger.info(
+                "[Runner] 单进程 RunSupervisor 已启用 owner=%s",
+                supervisor.owner_id,
+            )
+            # R5d：先回收上一个进程崩溃/kill -9 留下的 running 孤儿（→ unknown，
+            # 不伪装 succeeded），再起低频 reaper。只写终态 + 释放 lease，不新增
+            # 路由；阈值/间隔见 RUN_HEARTBEAT_STALE_SEC / RUN_REAPER_INTERVAL_SEC。
+            try:
+                report = supervisor.reclaim_orphans_on_startup()
+                if getattr(report, "run_ids", ()):
+                    logger.warning(
+                        "[Runner] 启动回收 %d 个孤儿 running run → unknown：%s",
+                        len(report.run_ids), list(report.run_ids)[:10],
+                    )
+                if start_reaper(runtime) is not None:
+                    logger.info(
+                        "[Runner] 孤儿回收 reaper 已启动 interval=%ss stale=%ss",
+                        supervisor.reap_interval,
+                        supervisor.heartbeat_stale_seconds,
+                    )
+            except Exception as _reclaim_exc:  # noqa: BLE001 - 回收失败不阻塞启动
+                logger.warning(
+                    "[Runner] 孤儿回收初始化失败（不阻塞启动）: %s", _reclaim_exc
+                )
+        else:
+            logger.info(
+                "[Runner] FECLAW_RUNNER 未启用；执行仍走旧 SSE 生成器路径"
+            )
+    except Exception as _runner_exc:  # flag 开启但初始化失败时明确记录（请求将 503）
+        logger.error("[Runner] supervisor 初始化失败: %s", _runner_exc)
 
     try:
         yield
     finally:
-        # 取消定期清理任务
-        cleanup_task.cancel()
-        tool_log_cleanup_task.cancel()
-        for task in (cleanup_task, tool_log_cleanup_task):
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-        # Agent V2: 停止所有协处理器
+        # 先停 VFS UDS listener（停止接受新连接 + 删除 socket 文件），再收尾
+        # 其余后台任务。关闭失败不影响其它资源清理。
         try:
-            from services.interrupt_controller import CoprocessorService
-            for agent_hash in list(CoprocessorService._agents.keys()):
-                await CoprocessorService.stop(agent_hash)
-            logger.info("[Coprocessor] 全部停止")
-        except Exception as e:
-            logger.warning(f"[Coprocessor] shutdown stop error: {e}")
+            from services.vfs_uds_server import stop_vfs_uds
+
+            await stop_vfs_uds()
+        except Exception as _uds_exc:  # noqa: BLE001
+            logger.warning("[VFS-UDS] listener 关闭失败: %s", _uds_exc)
+
+        # R5c：先取消/结清本 app 的 run task（未确认完成一律 unknown），
+        # 再关闭其余后台任务；顺序保证 run task 不会在 supervisor 之外被先杀掉。
+        try:
+            from services.run_supervisor import shutdown_supervisor
+
+            if await shutdown_supervisor(runtime):
+                logger.info("[Runner] run supervisor shut down")
+        except Exception as _runner_exc:
+            logger.error("[Runner] shutdown 失败: %s", _runner_exc)
+
+        # B2：cancel + await 本 app 监管的全部后台任务（两个 cleanup 协程），
+        # 替代上面两个裸任务的手工取消；关闭一个 app 不影响另一个 app 的任务。
+        await runtime.tasks.shutdown()
+
         # 关闭时（无论启动是否成功，已挂载的资源都尝试清理）
         logger.info("Shutting down FeClaw Gateway...")
 
-        # 停止所有微信 polling
-        try:
-            await wechat_service.stop_all_polling()
-            logger.info("WeChat polling stopped")
-        except Exception as e:
-            logger.error(f"Failed to stop WeChat polling: {e}")
+        # B4：进程级单例「关闭归属」收编 —— 协处理器 / 微信 polling+session /
+        # LLM HTTP client / rerank client / redis 的 close 全部改为从
+        # app.state.runtime.singletons 取本 app 登记的 close callable，逐资源
+        # 独立 try/except + await。不再直接 import 模块级全局 close；关闭一个
+        # app 只作用于它自己的注册表，不触碰同进程另一个 app（fake 记录器已在
+        # tests/test_runtime_singletons.py 验证）。真实单例仍是进程全局对象，
+        # 每-app 独立实例留 R7/R8/R10（权威替换，B4 只登记不替换）。
+        closed = await app_runtime.close_runtime_singletons(runtime, logger=logger)
+        logger.info("[B4] app-owned singletons closed: %s", closed)
 
-        # 卸载 FUSE
+        # 卸载 FUSE（本地 fuse_mounted 标志，非进程级单例；保持原语义）
         if fuse_mounted:
             try:
                 from services.vfs_fuse_daemon import unmount_fuse
@@ -379,35 +519,6 @@ async def lifespan(app: FastAPI):
                 logger.info("FUSE daemon stopped")
             except Exception as e:
                 logger.error(f"Failed to unmount FUSE at {settings.FUSE_MOUNT_DIR}: {e}")
-
-        # 关闭共享 HTTP 客户端
-        try:
-            from services.llm_service import llm_service
-            await llm_service.close_http_client()
-            logger.info("LLM HTTP client closed")
-        except Exception as e:
-            logger.error(f"Failed to close LLM HTTP client: {e}")
-
-        try:
-            from services.rerank_service import close_rerank_client
-            await close_rerank_client()
-            logger.info("Rerank HTTP client closed")
-        except Exception as e:
-            logger.error(f"Failed to close Rerank HTTP client: {e}")
-
-        try:
-            await wechat_service.close_session()
-            logger.info("WeChat HTTP session closed")
-        except Exception as e:
-            logger.error(f"Failed to close WeChat HTTP session: {e}")
-
-        # 断开 Redis 连接
-        try:
-            from services.redis_client import disconnect
-            await disconnect()
-            logger.info("Redis disconnected")
-        except Exception as e:
-            logger.error(f"Redis disconnect failed: {e}")
 
 
 # 创建应用
@@ -425,46 +536,11 @@ def _docs_enabled() -> bool:
     )
 
 
-_EXPOSE_DOCS = _docs_enabled()
-
-app = FastAPI(
-    title="FeClaw Gateway",
-    description="FeClaw 智能体网关平台",
-    version="1.0.0",
-    lifespan=lifespan,
-    docs_url="/docs" if _EXPOSE_DOCS else None,
-    redoc_url="/redoc" if _EXPOSE_DOCS else None,
-    openapi_url="/openapi.json" if _EXPOSE_DOCS else None,
-)
-
-# 配置 CORS — 动态根据 FECLAW_PUBLIC_URL 设置
-# Q21/M1：原实现未配置 FECLAW_PUBLIC_URL 时 `allow_origins=["*"]` 且
-# `allow_credentials=True` —— Starlette 会在带 Cookie 的请求下把 Origin 原样
-# 回显并附 `Access-Control-Allow-Credentials: true`（CWE-942 通配+凭证）。
-# 修复：无 FECLAW_PUBLIC_URL 时不给任何跨域授权（fail-closed）。
-cors_origins = []
-if settings.FECLAW_PUBLIC_URL:
-    cors_origins = [
-        f"https://{settings.FECLAW_PUBLIC_URL}",
-        f"http://{settings.FECLAW_PUBLIC_URL}",
-    ]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["Content-Type", "Content-Length", "Content-Encoding"],
-)
-
-# 防止 CDN 缓存
-app.add_middleware(NoCacheMiddleware)
-
-
 # T18a/F7：统一安全响应头（对所有响应生效，包括 4xx/5xx 与静态页）。
 # 说明：CSP 先上 Report-Only —— 现有模板大量内联脚本/样式，直接强制会打挂页面；
 # 这里只收集违规报告，不改变现有行为。
-@app.middleware("http")
+# R1a：改为模块级普通函数，由 create_app() 用 application.middleware("http")
+# 注册到每个 app；不再绑死在模块级全局 app 上。
 async def _security_headers(request, call_next):
     response = await call_next(request)
     headers = response.headers
@@ -519,6 +595,47 @@ READY_REQUIRED_TABLES = (
     "scheduled_tasks",
 )
 
+# R5a / A.9.1：R4 执行账本的两张新表由 scripts/migrate_learning_runtime.py
+# --apply 的 r4 expand 步骤建立（CREATE TABLE）。若生产库跑了旧迁移但没跑
+# r4 expand，这两张表不存在时 /ready 仍会返回 ready，R5b 一旦接流量就会在运行时炸
+# —— 这是接流量前的「静默失效」缺口。这里只补一个**轻量只读存在性检查**，
+# 不改路由表/顺序/进程补丁/lifespan，也不改既有 DB / schema / 存储检查。
+READY_EXECUTION_LEDGER_TABLES = ("agent_runs", "tool_invocations")
+READY_R4_EXPAND_HINT = (
+    "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r4 expand 步骤"
+)
+
+# R8a：R7 的审批权威表 ``approval_records`` 由同一个显式迁移入口的 r7 expand
+# 步骤建立（CREATE TABLE）。R7 已把 DB 记录立为审批权威，但 /ready 此前只检查
+# R4 的两张账本表：生产库跑了旧迁移却没跑 r7 expand 时 /ready 仍返回 ready，
+# R7 审批路径一接流量就会在运行时炸 —— 与 A.9.1 同类的静默失效缺口。
+# 这里并列新增一项**轻量只读存在性检查**，不改既有 execution_ledger 的
+# required_tables / 迁移指引，也不改路由表/顺序/进程补丁/lifespan。
+READY_APPROVAL_TABLES = ("approval_records",)
+READY_R7_EXPAND_HINT = (
+    "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r7 expand 步骤"
+)
+
+# R8b：IRQ 通知去重表 ``interrupt_records`` 由同一入口的 r8 expand 步骤建立
+# （CREATE TABLE）。仅在显式 flag 下写通知；缺表时不能静默放行 —— 否则开启
+# durable IRQ 的生产进程会在首次通知写库时炸。并列新增一项只读存在性检查，
+# 不改既有 execution_ledger / approval_ledger 的 required_tables 与迁移指引。
+READY_INTERRUPT_TABLES = ("interrupt_records",)
+READY_R8_EXPAND_HINT = (
+    "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r8 expand 步骤"
+)
+
+# R10a：R9 的外部投递账本表 ``reply_deliveries`` 由同一入口的 r9 expand 步骤
+# 建立（CREATE TABLE）。``FECLAW_REPLY_DELIVERY`` 开启后，发送边界先写 pending
+# 再发送；缺表时账本不可用会**退化到「直接发送」**（``dispatch_once`` 的降级
+# 路径），等于静默关掉幂等。这里并列新增一项只读存在性检查，缺表 ⇒ 503 +
+# r9 expand 指引；不改既有 execution_ledger / approval_ledger / interrupt_ledger
+# 的 required_tables 与迁移指引，也不改路由表/顺序/进程补丁/lifespan。
+READY_REPLY_DELIVERY_TABLES = ("reply_deliveries",)
+READY_R9_EXPAND_HINT = (
+    "需执行 `scripts/migrate_learning_runtime.py --apply` 的 r9 expand 步骤"
+)
+
 # schema_version 由 T20（独立版本迁移）落地。T20a 后这里读 services.schema_version
 # 的 SCHEMA_VERSION / CRITICAL_COLUMNS 作单一权威；表尚未落地时仍是**可选**检查：
 # /ready 会如实报告 version_state="absent"，结构（关键表/关键列）仍然判定。
@@ -539,9 +656,18 @@ def _schema_meta_module():
 
 
 def _ready_engine():
-    """返回要检查的数据库引擎（测试可替换）。"""
-    from models.database import engine as _engine
-    return _engine
+    """返回要检查的数据库引擎（B2：按当前 Runtime 解析，测试可替换）。
+
+    /ready 经 ``asyncio.to_thread(collect_readiness)`` 在线程内调用；to_thread
+    自动 copy_context，因此 ``get_runtime()`` 解析到该请求所属 app 的 runtime，
+    等价于 ``request.app.state.runtime.db.engine``。冷启动 runtime 的 db=None
+    时回落模块级默认 engine（与旧行为一致）。
+    """
+    rt = app_runtime.get_runtime()
+    if rt.db is not None:
+        return rt.db.engine
+    from models.database import engine as _default_engine
+    return _default_engine
 
 
 def _check_database(engine) -> dict:
@@ -654,6 +780,85 @@ def _check_schema(engine) -> dict:
     return report
 
 
+def _check_execution_ledger(engine) -> dict:
+    """R5a / A.9.1：R4 执行账本表存在性的轻量只读检查。
+
+    只用 SQLAlchemy inspector 读表名；缺任一张 ⇒ 不 ready（503），并在 JSON 里给出
+    明确迁移指引。绝不建表/修库，异常只回**类名**，不回显 DSN/口令/堆栈/异常文本。
+    与 B2 的 ``runtime.db.engine`` 语义一致：engine 由 ``collect_readiness`` 解析后传入。
+    """
+    return _check_optional_tables(
+        engine, READY_EXECUTION_LEDGER_TABLES, READY_R4_EXPAND_HINT,
+    )
+
+
+def _check_optional_tables(engine, required_tables, hint: str) -> dict:
+    """只读表存在性检查（R5a 账本 / R8a 审批表共用）。
+
+    * 只用 inspector 读表名，不建表、不修库、不写数据；
+    * 缺任一张 ⇒ ``ok=False`` 并带上该迁移步骤的 ``hint``；
+    * inspector 失败只回异常**类名**，绝不回显 DSN/口令/堆栈/异常文本。
+
+    保持既有 ``execution_ledger`` 报告的字段形状（``ok`` / ``required_tables`` /
+    ``missing_tables`` / 失败时 ``hint``），语义逐字不变。
+    """
+    from sqlalchemy import inspect as _sa_inspect
+
+    report: dict = {
+        "ok": False,
+        "required_tables": list(required_tables),
+    }
+    try:
+        insp = _sa_inspect(engine)
+        tables = set(insp.get_table_names())
+    except Exception as exc:  # noqa: BLE001 —— 只回类名，不回显异常文本/凭证
+        report["error"] = type(exc).__name__
+        report["hint"] = hint
+        return report
+    missing = [t for t in required_tables if t not in tables]
+    report["missing_tables"] = missing
+    if missing:
+        report["hint"] = hint
+        return report
+    report["ok"] = True
+    return report
+
+
+def _check_approval_ledger(engine) -> dict:
+    """R8a：R7 审批权威表 ``approval_records`` 的轻量只读存在性检查。
+
+    与 ``_check_execution_ledger`` 并列、同样只在 DB 可达时执行；缺表 ⇒ 503，
+    ``hint`` 明确写 r7 expand 步骤。绝不建表/修库，异常只回类名。
+    """
+    return _check_optional_tables(
+        engine, READY_APPROVAL_TABLES, READY_R7_EXPAND_HINT,
+    )
+
+
+def _check_interrupt_ledger(engine) -> dict:
+    """R8b：IRQ 通知去重表 ``interrupt_records`` 的轻量只读存在性检查。
+
+    与 ``_check_execution_ledger`` / ``_check_approval_ledger`` 并列、同样只在 DB
+    可达时执行；缺表 ⇒ 503，``hint`` 明确写 r8 expand 步骤。绝不建表/修库。
+    """
+    return _check_optional_tables(
+        engine, READY_INTERRUPT_TABLES, READY_R8_EXPAND_HINT,
+    )
+
+
+def _check_reply_delivery_ledger(engine) -> dict:
+    """R10a：R9 外部投递账本表 ``reply_deliveries`` 的轻量只读存在性检查。
+
+    与既有三个账本检查并列、同样只在 DB 可达时执行；缺表 ⇒ 503，``hint`` 明确
+    写 r9 expand 步骤（否则 ``FECLAW_REPLY_DELIVERY`` 开启后账本不可用会退化到
+    直接发送，幂等被静默关闭）。只用 inspector 读表名，绝不建表/修库，异常只回
+    **类名**，不回显 DSN/口令/堆栈/异常文本。
+    """
+    return _check_optional_tables(
+        engine, READY_REPLY_DELIVERY_TABLES, READY_R9_EXPAND_HINT,
+    )
+
+
 def _storage_backend_name() -> str:
     mode = str(getattr(settings, "STORAGE_MODE", "auto") or "auto").lower()
     if mode in ("local", "cos"):
@@ -713,6 +918,22 @@ def collect_readiness() -> dict:
         "ok": False, "version_state": "unknown", "skipped": True,
         "reason": "database-unavailable",
     }
+    # R5a / A.9.1：R4 账本表存在性（同样只在 DB 可达时检查；失败只回类名/迁移指引）
+    checks["execution_ledger"] = _check_execution_ledger(engine) if checks["database"]["ok"] else {
+        "ok": False, "skipped": True, "reason": "database-unavailable",
+    }
+    # R8a：R7 审批权威表存在性（并列一项；缺表 ⇒ 503 + r7 expand 指引）
+    checks["approval_ledger"] = _check_approval_ledger(engine) if checks["database"]["ok"] else {
+        "ok": False, "skipped": True, "reason": "database-unavailable",
+    }
+    # R8b：IRQ 通知去重表存在性（并列一项；缺表 ⇒ 503 + r8 expand 指引）
+    checks["interrupt_ledger"] = _check_interrupt_ledger(engine) if checks["database"]["ok"] else {
+        "ok": False, "skipped": True, "reason": "database-unavailable",
+    }
+    # R10a：R9 外部投递账本表存在性（并列一项；缺表 ⇒ 503 + r9 expand 指引）
+    checks["reply_delivery_ledger"] = _check_reply_delivery_ledger(engine) if checks["database"]["ok"] else {
+        "ok": False, "skipped": True, "reason": "database-unavailable",
+    }
     checks["storage"] = _check_storage()
     return checks
 
@@ -727,67 +948,26 @@ def _ready_payload(checks: dict) -> dict:
     return payload
 
 
-@app.get("/health")
-async def health_check() -> dict:
-    """轻量 liveness：不碰 DB / 存储 / 模型，只说明进程还能响应。"""
-    return {"status": "healthy"}
+# ══════════════════════════════════════════════════════════════════════════
+# R1a：应用组装工厂
+#
+# 设计要点（全部副作用按「进程级」与「app 级」分类）：
+#   • FastAPI 实例、CORS/NoCache/安全响应头中间件、静态目录、/health /ready、
+#     路由挂载顺序、catch-all 位置、lifespan 都由本次工厂调用显式组装，不再
+#     由 import 时机或偶然环境变量决定。
+#   • 进程级补丁（logging force / COS / DNS / SQL 过滤器）在
+#     install_process_patches() 与 lifespan 的 DNS once 守卫里幂等且只装一次；
+#     create_app() 任意次调用都不会重复安装、不会叠加 COS 包装。
+#   • app 级后台任务（cleanup/scheduler/FUSE/微信/coprocessor）只由 lifespan
+#     持有，构造 app 不会启动；测试 app 传 start_background_tasks=False 可让
+#     lifespan 完全空转（不连 DB / DNS / FUSE / 真实服务）。
+#   • builtin 工具由 bootstrap_builtin_tools() 确定性注册，与路由模式/import
+#     时机解耦，避免工具集合随 cold/normal 变化。
+#   • 默认入口 ``app = create_app()``（mode=None → settings.SETUP_COMPLETE），
+#     与旧模块级全局 app 行为一致；``main:app`` 继续可用。
+# ══════════════════════════════════════════════════════════════════════════
 
-
-@app.get("/ready")
-async def readiness_check() -> JSONResponse:
-    """/ready：真实依赖就绪检查（DB 连接 + 目标 schema + 存储配置）。
-
-    失败返回 503，成功 200 且 body.status == "ready"。
-    """
-    try:
-        checks = await asyncio.wait_for(
-            asyncio.to_thread(collect_readiness), READY_TIMEOUT_SECONDS
-        )
-    except asyncio.TimeoutError:
-        payload = {
-            "status": "unhealthy",
-            "checks": {"readiness": {"ok": False, "error": "timeout",
-                                     "budget_seconds": READY_TIMEOUT_SECONDS}},
-        }
-        return JSONResponse(payload, status_code=503,
-                            headers={"Cache-Control": "no-store"})
-    except Exception as exc:  # noqa: BLE001 —— 不把内部异常文本回给探活方
-        payload = {
-            "status": "unhealthy",
-            "checks": {"readiness": {"ok": False, "error": type(exc).__name__}},
-        }
-        return JSONResponse(payload, status_code=503,
-                            headers={"Cache-Control": "no-store"})
-
-    payload = _ready_payload(checks)
-    status_code = 200 if payload["status"] == "ready" else 503
-    return JSONResponse(payload, status_code=status_code,
-                        headers={"Cache-Control": "no-store"})
-
-
-# 静态文件服务（必须在 static_site_public.router 之前）
-app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static")), name="static")
-
-
-# ───────────────────────────────────────────────────────────
-# 路由挂载：按冷启动 vs 正常启动分流
-# ───────────────────────────────────────────────────────────
-
-_COLD_START = not bool(settings.SETUP_COMPLETE)
-
-if _COLD_START:
-    # 冷启动：只挂载 /setup* + 简单的欢迎首页。
-    # 其他路由全部不挂载，防止用户在配置完成前误访问 API 出错。
-    from fastapi.responses import HTMLResponse as _HTMLResponse
-
-    @app.get("/", response_class=_HTMLResponse)
-    async def _cold_start_home():
-        """冷启动首页：只显示欢迎信息和设置入口。
-
-        实际配置入口 URL 已在启动时打印到终端（含 SETUP_TOKEN）。
-        """
-        return _HTMLResponse(
-            """<!DOCTYPE html>
+_COLD_START_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -838,54 +1018,311 @@ if _COLD_START:
   </div>
 </body>
 </html>"""
+
+
+def _resolve_app_mode(mode):
+    """解析 app mode：显式 'cold'/'normal' 优先；None 回退 settings。
+
+    失败要明确：未知 mode 直接 ValueError，不静默按某种默认处理。
+    """
+    if mode is None:
+        return "cold" if not bool(settings.SETUP_COMPLETE) else "normal"
+    if mode in ("cold", "normal"):
+        return mode
+    raise ValueError(f"unknown app mode {mode!r}: expected 'cold' or 'normal'")
+
+
+def route_fingerprint(app: FastAPI) -> str:
+    """有序路由指纹（path + 排序后的 methods）的 SHA256。
+
+    序列化与 eb6ebd7 基线一致：
+        json.dumps([{"path": r.path, "methods": sorted(r.methods or [])}
+                    for r in app.routes], sort_keys=True)
+    对任何顺序变化（含 apps_gateway、catch-all 位置）都会变，用于防止路由
+    注册顺序回归。它不是断言产品行为，只冻结「顺序」这一契约。
+    """
+    import hashlib
+    import json
+    routes = [
+        {"path": _r.path,
+         "methods": sorted(_r.methods) if getattr(_r, "methods", None) else []}
+        for _r in app.routes
+    ]
+    blob = json.dumps(routes, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def bootstrap_builtin_tools():
+    """确定性注册全部 builtin 工具（幂等），返回排序后的工具名元组。
+
+    `services/__init__` → `agent_tools_service` → `services.tools` 的 @tool
+    装饰器会在首次 import 时把内置工具登记进 TOOL_REGISTRY；Python 模块缓存
+    使重复调用成为 no-op，因此工具集合与路由模式、create_app 次数都无关，
+    不会出现重复注册或数量漂移（基线 63 个）。
+    """
+    import services.tools  # noqa: F401  （副作用：注册全部 builtin 工具）
+    import services.agent_tools_service  # noqa: F401
+    from services.tool_registry import TOOL_REGISTRY
+    return tuple(sorted(TOOL_REGISTRY))
+
+
+def _normal_router_plan(desktop_enabled: bool):
+    """正常模式的稳定路由表：(名字, router) 有序列表。
+
+    顺序即契约：apps_gateway 必须在 feclaw_domain 之前；static_site_public
+    的 catch-all 必须是最后一个（否则会吞掉后续 API 路由）。desktop WS 由
+    显式构造参数 desktop_enabled 决定，不读取偶然环境。
+    """
+    plan = [
+        ("apps_gateway", apps_gateway.router),  # 必须在 feclaw_domain 之前
+        ("fehub", fehub.router),
+        ("feclaw_domain", feclaw_domain_router),
+        # FIX-B：Agent 作用域 TOTP 会话探测（紧邻 feclaw_domain 的 /api/totp/*，
+        # 必须早于 static_site_public 的 catch-all；只增加一条 GET，不改既有顺序）。
+        ("totp", totp_router),
+        ("desktop_api", desktop_api_router),
+        ("feclaw_chat", feclaw_chat_router),
+        ("workspace", workspace.router),
+        ("wechat", wechat.router),
+        ("console", console.router),
+        ("user", user_router),
+        ("group", group_router),
+        ("approval", approval_router),
+        ("organization", organization_router),
+        ("admin", admin_router),
+        ("admin_panel", admin_panel_router),
+        ("setup", setup_router),
+        ("agent_config_ui", agent_config_ui_router),
+        ("dashboard", dashboard.router),
+        ("agent_config", agent_config_router),
+        ("agent_config_chat", agent_config_chat_router),
+        ("static_site", static_site.router),
+        ("health", health.router),  # 必须在 static_site_public 之前
+        ("vfs_image_dedup", vfs_image_dedup.router),
+        ("sandbox", sandbox.router),
+        ("share", share.router),
+        ("share_reference", share_reference.router),
+        ("vfs_view", vfs_view.router),
+        ("oauth", oauth.router),
+    ]
+    if desktop_enabled:
+        plan.append(("client_ws", client_ws_router))
+    plan.extend([
+        ("metrics_internal", metrics_internal_router),
+        ("zentrim", zentrim_router),
+        ("upload_general", upload_general_router),
+        ("upload", upload_router),
+        ("ui", ui_router),  # S7：/api/ui/* 聚合端点（只追加，既有路径/顺序不动）
+        # S4：GET/PUT /api/ui/settings/agent（批量配置 + 逐项结果 + revision 冲突检测）
+        ("ui_settings", ui_settings_router),
+        ("static_site_public", static_site_public.router),  # catch-all，必须最后
+    ])
+    return plan
+
+
+def _assert_not_root() -> None:
+    """禁止以 root 启动（2026-12-06 红队修复）。
+
+    沙箱依赖 user namespace：bwrap 以 root 运行时**不会**自动 unshare-user，
+    沙箱内会成为宿主 root + 全部 capability（实测 ``CapEff=000001ffffffffff``，
+    可 mount、可 ``setrlimit`` 解除全部资源限制）。``sandbox_manager`` 已显式
+    加 ``--unshare-user`` 作为根修；这里再做一层纵深防御，默认拒绝 root 启动。
+
+    容器等受控场景可设 ``FECLAW_ALLOW_ROOT=1`` 显式放行（仍会走 --unshare-user）。
+    """
+    if not hasattr(os, "geteuid"):  # Windows 没有 setuid 语义
+        return
+    if os.geteuid() != 0:
+        return
+    if os.environ.get("FECLAW_ALLOW_ROOT", "").strip().lower() in {"1", "true", "yes"}:
+        logger.warning(
+            "[security] 以 root 启动（FECLAW_ALLOW_ROOT=1）：沙箱已显式 --unshare-user，"
+            "但请确认这是受控容器环境"
         )
+        return
+    raise RuntimeError(
+        "FeClaw 不允许以 root 启动：沙箱依赖 user namespace，root 启动会让沙箱内"
+        "成为宿主 root（可 mount、可解除全部 rlimit）。请用非特权用户运行"
+        "（systemd: User=lch）；确需容器内 root 时设 FECLAW_ALLOW_ROOT=1。"
+    )
 
-    # 挂载 setup 路由（包含 /setup 页面 + /setup/* API）
-    app.include_router(setup_router)
-    logger.info("Cold-start mode: only /setup* + / are mounted")
-else:
-    # 正常启动：挂载全部路由
-    app.include_router(apps_gateway.router)  # App 路由网关（必须在 feclaw_domain 之前）
-    app.include_router(fehub.router)  # FeHub VCS + Publish API
-    app.include_router(feclaw_domain_router)  # FeClaw 域名专用路由
-    app.include_router(desktop_api_router)  # Desktop 客户端 API
-    app.include_router(feclaw_chat_router)  # FeClaw 聊天 API
-    app.include_router(workspace.router)  # 工作区管理
-    app.include_router(wechat.router)  # 微信接入
-    app.include_router(console.router)  # 控制台 API (必须在 static_site_public 之前)
-    app.include_router(user_router)  # 用户 API (注册、登录)
-    app.include_router(group_router)  # Group Chat API
-    app.include_router(approval_router)  # P4: 审批同意/拒绝 API
-    app.include_router(organization_router)  # P4: 组织 API
-    app.include_router(admin_router)  # 管理后台 API (/api/admin/*)
-    app.include_router(admin_panel_router)  # 管理后台页面 + 配置 + 统计 (/admin/*)
-    app.include_router(setup_router)  # 首次启动配置向导 API（正常启动时也挂载，供 admin 在后台调整）
-    app.include_router(agent_config_ui_router)  # Agent 配置界面
-    app.include_router(dashboard.router)  # Dashboard 页面
-    app.include_router(agent_config_router)  # Agent 配置 API
-    app.include_router(agent_config_chat_router)  # Agent 配置聊天 API
-    app.include_router(static_site.router)  # 静态网站托管 API
-    app.include_router(health.router)  # 健康检查 API (必须在 static_site_public 之前)
-    app.include_router(vfs_image_dedup.router)  # VFS 图片去重管理 API
-    app.include_router(sandbox.router)  # 安全沙箱执行环境 API
-    app.include_router(share.router)  # 分享链接解析
-    app.include_router(share_reference.router)  # 分享页引用令牌
-    app.include_router(vfs_view.router)  # VFS 文件查看（历史图片/文件展示）
-    app.include_router(oauth.router)  # OAuth 认证 (必须在 static_site_public 之前)
-    # Desktop WS 通道（条件启用）
 
-    if settings.DESKTOP_ENABLED:
-        app.include_router(client_ws_router)
-        logger.info("Client WS relay enabled (desktop + mobile)")
-    app.include_router(metrics_internal_router)  # P1.5: 最小 metrics endpoint（admin-only），必须在 static_site_public 前注册（后者有 catch-all）
-    app.include_router(zentrim_router)  # Zentrim（格物所）API — 必须在 static_site_public 前面，避免 catch-all 拦截
-    app.include_router(upload_general_router)  # 通用文件上传 (P0-1)：POST /api/upload
-    # P0（S8 发现）：`upload_router` 一直被 import 但**从未挂载** —— 手机端 COS 直传
-    # `/api/desktop/upload_session`、`/api/desktop/upload_done` 全 405（被静态站
-    # catch-all 吃掉），而日志仍打印 "registered"。这里补上挂载。
-    app.include_router(upload_router)  # Desktop 上传会话：/api/desktop/upload_session|upload_done
-    app.include_router(static_site_public.router)  # 静态网站公开访问
-    logger.info("Upload session router registered")
+def create_app(
+    mode=None,
+    *,
+    expose_docs=None,
+    cors_origins=None,
+    static_dir=None,
+    desktop_enabled=None,
+    start_background_tasks=True,
+    runtime=None,
+):
+    """构造并返回一个新的 FastAPI 应用（R1a 应用组装工厂）。
+
+    参数（均显式、可由测试覆盖；None 表示沿用生产默认）：
+        mode: 'cold' | 'normal' | None（None → settings.SETUP_COMPLETE）。
+        expose_docs: 是否挂载 /docs /redoc /openapi.json。
+        cors_origins: CORS allow_origins 列表。
+        static_dir: 静态文件目录。
+        desktop_enabled: 是否挂载 client_ws（影响路由表）。
+        start_background_tasks: False → lifespan 完全空转（测试 app），不启动
+            真实 DB/DNS/FUSE/微信/后台任务。默认 True 保留生产行为。
+        runtime: 显式注入的 ``app_runtime.Runtime``；None 构造生产默认 runtime
+            （只消费、不重放进程级补丁，不重复建 MySQL engine）。
+
+    每次调用都返回全新实例：routes / user_middleware / state / lifespan_context
+    互相独立，关闭一个 app 的 app 级资源不影响另一个。
+    """
+    # 2026-12-06 红队：默认拒绝 root 启动（沙箱必须走 user namespace）。
+    _assert_not_root()
+    # 进程级补丁：幂等 no-op（导入时已装一次），绝不随 create_app 叠加。
+    install_process_patches()
+    # 确定性工具 bootstrap：与路由模式解耦，重复调用 no-op。
+    bootstrap_builtin_tools()
+
+    # B2：显式 runtime 注入；None 构造生产默认（复用模块级 _default_db，不重放
+    # 进程级补丁，也不重复建 MySQL engine）。
+    if runtime is None:
+        runtime = app_runtime.create_default_runtime()
+
+    app_mode = _resolve_app_mode(mode)
+
+    if expose_docs is None:
+        expose_docs = _docs_enabled()
+    if cors_origins is None:
+        cors_origins = []
+        if settings.FECLAW_PUBLIC_URL:
+            cors_origins = [
+                f"https://{settings.FECLAW_PUBLIC_URL}",
+                f"http://{settings.FECLAW_PUBLIC_URL}",
+            ]
+    if static_dir is None:
+        static_dir = os.path.join(os.path.dirname(__file__), "static")
+    if desktop_enabled is None:
+        desktop_enabled = bool(settings.DESKTOP_ENABLED)
+
+    application = FastAPI(
+        title="FeClaw Gateway",
+        description="FeClaw 智能体网关平台",
+        version="1.0.0",
+        lifespan=lifespan,
+        docs_url="/docs" if expose_docs else None,
+        redoc_url="/redoc" if expose_docs else None,
+        openapi_url="/openapi.json" if expose_docs else None,
+    )
+
+    # 每个 app 独占的 app 级状态（进程级补丁不放在这里）。
+    application.state.app_mode = app_mode
+    application.state.start_background_tasks = bool(start_background_tasks)
+    application.state.desktop_enabled = bool(desktop_enabled)
+    application.state.expose_docs = bool(expose_docs)
+    application.state.runtime = runtime
+
+    # ── 中间件（顺序即契约：CORS → NoCache → 安全响应头）──
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["Content-Type", "Content-Length", "Content-Encoding"],
+    )
+    application.add_middleware(NoCacheMiddleware)
+    application.middleware("http")(_security_headers)
+
+    # ── /health /ready（顺序在静态挂载与路由之前）──
+    @application.get("/health")
+    async def health_check() -> dict:
+        """轻量 liveness：不碰 DB / 存储 / 模型，只说明进程还能响应。
+
+        LLM 诊断（只读；仅计数 / 流槽 / TCP 队列，不含上游地址与密钥）：
+        ``curl -s /health | jq .llm`` 能看到在飞流数、send 等待数、共享
+        client 的 HTTP/2 流槽余量与 socket 的 TCP 状态 —— 排查「第 N 次
+        chat 卡死」不必再靠复现。
+        """
+        payload = {"status": "healthy"}
+        try:
+            from services import llm_diag
+            payload["llm"] = llm_diag.health_view()
+        except Exception:  # noqa: BLE001 - 探活绝不因诊断失败而 500
+            payload["llm"] = {"error": "unavailable"}
+        return payload
+    @application.get("/ready")
+    async def readiness_check() -> JSONResponse:
+        """/ready：真实依赖就绪检查（DB 连接 + 目标 schema + 存储配置）。
+
+        失败返回 503，成功 200 且 body.status == "ready"。
+        """
+        try:
+            checks = await asyncio.wait_for(
+                asyncio.to_thread(collect_readiness), READY_TIMEOUT_SECONDS
+            )
+        except asyncio.TimeoutError:
+            payload = {
+                "status": "unhealthy",
+                "checks": {"readiness": {"ok": False, "error": "timeout",
+                                         "budget_seconds": READY_TIMEOUT_SECONDS}},
+            }
+            return JSONResponse(payload, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+        except Exception as exc:  # noqa: BLE001 —— 不把内部异常文本回给探活方
+            payload = {
+                "status": "unhealthy",
+                "checks": {"readiness": {"ok": False, "error": type(exc).__name__}},
+            }
+            return JSONResponse(payload, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+
+        payload = _ready_payload(checks)
+        status_code = 200 if payload["status"] == "ready" else 503
+        return JSONResponse(payload, status_code=status_code,
+                            headers={"Cache-Control": "no-store"})
+
+    # ── 静态文件服务（必须在 static_site_public.router 之前）──
+    application.mount(
+        "/static",
+        StaticFiles(directory=static_dir),
+        name="static",
+    )
+
+    # ── 路由挂载：cold / normal 两种显式稳定路由表 ──
+    if app_mode == "cold":
+        @application.get("/", response_class=HTMLResponse)
+        async def _cold_start_home():
+            """冷启动首页：只显示欢迎信息和设置入口。
+
+            实际配置入口 URL 已在启动时打印到终端（含 SETUP_TOKEN）。
+            """
+            return HTMLResponse(_COLD_START_HTML)
+
+        application.include_router(setup_router)
+        logger.info("Cold-start mode: only /setup* + / are mounted")
+    else:
+        for _name, _router in _normal_router_plan(desktop_enabled):
+            application.include_router(_router)
+        if desktop_enabled:
+            logger.info("Client WS relay enabled (desktop + mobile)")
+        logger.info("Upload session router registered")
+
+    # ── 纯 ASGI Runtime context middleware（B2）──
+    # 注册顺序固定：三条 R1a 中间件（CORS / NoCache / security headers）已按既有
+    # 顺序注册完，这里把 context middleware 作为**最外层**包装
+    # build_middleware_stack() 的返回值。它不进入 user_middleware / routes，故
+    # R1a 的 user_middleware==3 与 normal 285 / cold 17 路由指纹逐字节不变。
+    _mw_count = len(application.user_middleware)
+    _inner_stack = application.build_middleware_stack()
+    application.middleware_stack = app_runtime.RuntimeContextMiddleware(
+        _inner_stack, runtime=runtime
+    )
+    assert len(application.user_middleware) == _mw_count
+    assert isinstance(application.middleware_stack, app_runtime.RuntimeContextMiddleware)
+    assert application.middleware_stack.runtime is runtime
+
+    return application
+
+
+# 默认生产入口：与旧模块级全局 app 行为一致；main:app 继续可用。
+app = create_app()
 
 
 # 注释掉：/ 路由由 feclaw_domain.py 处理，根据域名返回不同页面

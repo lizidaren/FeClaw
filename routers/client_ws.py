@@ -29,6 +29,7 @@ import logging
 
 from utils.auth import decode_jwt_token
 from models.database import SessionLocal
+import app_runtime
 
 router = APIRouter(prefix="", tags=["client"])
 logger = logging.getLogger("client_ws")
@@ -592,3 +593,62 @@ async def send_to_desktop(message: dict) -> bool:
     推荐使用 send_to_client() 或 manager.send() 配合 matches_channel()。
     """
     return await manager.send(message)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# R11b — 通知端口实现（services 只依赖 app_runtime 的协议，不再 import 本模块）
+#
+# 适配器**不缓存**任何对象：``send`` / ``send_to`` / ``is_connected`` 在调用时
+# 读取模块级 ``manager``，因此既有 ``monkeypatch.setattr(client_ws, "manager",
+# fake)`` 仍然生效，与旧的 ``from routers.client_ws import manager`` 语义一致。
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class WSRoomNotifier:
+    """把 ``WSRoom`` / ``send_to_client`` 适配成服务层可依赖的窄端口。"""
+
+    async def send(self, message: Dict) -> bool:
+        return await manager.send(message)
+
+    async def send_to(self, user_id: int, session_id: str, message: Dict) -> bool:
+        return await manager.send_to(user_id, session_id, message)
+
+    async def send_to_client(
+        self,
+        message: Dict,
+        *,
+        user_id: Optional[int] = None,
+        session_id: Optional[str] = None,
+        agent_hash: Optional[str] = None,
+    ) -> bool:
+        # 方法体内的 ``send_to_client`` 解析为**模块级函数**（方法体不读类命名
+        # 空间），与旧 service 侧直接调用完全等价。
+        return await send_to_client(
+            message,
+            user_id=user_id,
+            session_id=session_id,
+            agent_hash=agent_hash,
+        )
+
+    @property
+    def is_connected(self) -> bool:
+        return manager.is_connected
+
+
+_DEFAULT_NOTIFIER = WSRoomNotifier()
+
+
+def default_client_notifier() -> WSRoomNotifier:
+    """传输层默认端口实现（进程内无状态，可重复注册）。"""
+    return _DEFAULT_NOTIFIER
+
+
+def install_client_notifier() -> None:
+    """把本模块适配器注册进 ``app_runtime`` 端口；重复调用是 no-op。"""
+    app_runtime.register_client_notifier(_DEFAULT_NOTIFIER)
+
+
+# 模块导入 = 应用组装把本 router import 进来（main.py 顶层 / create_app 的路由
+# 计划）：此时注入实现。services 若在本模块之前被调用，端口为 None 并按约定
+# 安全降级（不推送、记 warning），不会抛异常。
+install_client_notifier()

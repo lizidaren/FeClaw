@@ -25,6 +25,7 @@ from services.tools.permission_tools import (
     grant_and_execute,
 )
 from utils.auth import get_current_user_id
+from utils.csrf import csrf_protect
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +131,7 @@ async def grant_approval(
     body: GrantRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """审批通过。
 
@@ -180,6 +182,7 @@ async def deny_approval(
     body: DenyRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """审批拒绝。
 

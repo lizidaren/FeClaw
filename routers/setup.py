@@ -49,6 +49,7 @@ from services.setup_service import (
     verify_provider,
 )
 from utils.auth_dependencies import get_admin_user
+from utils.csrf import csrf_protect
 
 
 async def _get_setup_auth(
@@ -357,6 +358,7 @@ def _render_setup_view(
 async def setup_database(
     payload: DatabasePayload,
     _: bool = Depends(verify_setup_token),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Step 1：测试 MySQL 连接。不写 .env，只返回测试结果。"""
     ok, msg = test_db_connection(
@@ -381,6 +383,7 @@ async def setup_database(
 async def setup_admin(
     payload: AdminWithDbPayload,
     _setup_user = Depends(_get_setup_auth),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Step 2：连接 DB + 建表 + 建 admin（一次性完成）。
 
@@ -428,6 +431,7 @@ async def api_providers(
 async def save_api_keys(
     payload: APIKeysPayload,
     _setup_user = Depends(_get_setup_auth),
+    _csrf: None = Depends(csrf_protect),
 ):
     """保存用户填写的 LLM API key 到 .env。空值不覆盖。"""
     updates: Dict[str, str] = {}
@@ -444,6 +448,7 @@ async def save_api_keys(
 async def save_storage(
     payload: StoragePayload,
     _setup_user = Depends(_get_setup_auth),
+    _csrf: None = Depends(csrf_protect),
 ):
     """保存存储模式 + 数据库 + COS 凭证 + 向量后端配置。"""
     updates: Dict[str, str] = {}
@@ -472,6 +477,7 @@ async def verify(
     _setup_user = Depends(_get_setup_auth),
     
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """测试当前配置是否可用。"""
     return await verify_config(db=db)
@@ -481,6 +487,7 @@ async def verify(
 async def verify_one(
     provider_id: str,
     _setup_user = Depends(_get_setup_auth),
+    _csrf: None = Depends(csrf_protect),
 ):
     """测试某个 provider 的 API key。"""
     return await verify_provider(provider_id)
@@ -490,6 +497,7 @@ async def verify_one(
 async def complete(
     payload: CompletePayload = CompletePayload(),
     _setup_user = Depends(_get_setup_auth),
+    _csrf: None = Depends(csrf_protect),
 ):
     """标记 SETUP_COMPLETE=true，同时把模型选择写入 .env。"""
     updates: Dict[str, str] = {"SETUP_COMPLETE": "true"}
@@ -526,6 +534,7 @@ async def update_admin_info(
     _setup_user = Depends(_get_setup_auth),
     
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """更新管理员邮箱 / 密码。"""
     from utils.auth import hash_password

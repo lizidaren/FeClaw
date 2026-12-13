@@ -18,6 +18,7 @@ from config import settings
 from models.database import get_db
 from services.file_storage import create_file_storage
 from utils.auth import get_current_user_id
+from utils.csrf import csrf_protect
 
 logger = logging.getLogger("upload_general")
 
@@ -55,6 +56,7 @@ async def upload_file(
     file: UploadFile = File(...),
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     通用文件上传

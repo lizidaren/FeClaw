@@ -9,6 +9,7 @@ import json
 import asyncio
 import time
 import logging
+import contextvars
 from datetime import datetime
 from typing import Any, Optional
 from concurrent.futures import ThreadPoolExecutor
@@ -75,7 +76,11 @@ class SessionToolsMixin(AgentToolsServiceBase):
 
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(_run_async_in_thread)
+                # B3: asyncio.run 子线程内 LLM → _record_stat → SessionLocal()
+                # 写 LLMStat；submit 不复制 contextvars，显式带调用方 context。
+                future = executor.submit(
+                    contextvars.copy_context().run, _run_async_in_thread
+                )
                 return future.result(timeout=60)
         except Exception as e:
             return f"Error generating summary: {e}"
@@ -253,6 +258,12 @@ class SessionToolsMixin(AgentToolsServiceBase):
                 lambda: self._generate_summary_sync(messages_json)
             )
 
+            # F3：DB 会话只做「短用」——写完摘要立刻释放，**绝不跨 await 持有**。
+            # 下面的向量化（embedding 网络调用，秒级到几十秒）如果放在 Session
+            # 作用域里，后台任务就会长期占着 QueuePool 的一条连接：实测 40 连发
+            # 时后台 8 条并发 + 前台就把 5+10 耗干，前台 chat 精确等 30s 后
+            # runner_crashed（notes/refactor/verify/stream-slots/REPORT.md）。
+            wrote_summary = False
             db = SessionLocal()
             try:
                 session = db.query(ConversationSession).filter(
@@ -262,27 +273,29 @@ class SessionToolsMixin(AgentToolsServiceBase):
                     session.summary = summary
                     db.commit()
                     logger.info(f"[AgentTools] Summary generated for session {session_id}")
-
-                    # 摘要生成后立即向量化，存入 Agent 记忆索引
-                    try:
-                        from services.vector_search_service import VectorSearchService
-                        _vs = VectorSearchService(agent_hash=self.agent_hash)
-                        _key = f"conv-{session_id}-{int(time.time())}"
-                        await _vs.index_text(
-                            key=_key,
-                            text=summary,
-                            index=f"idx-{self.agent_hash}-conv",
-                            metadata={
-                                "session_id": session_id,
-                                "summary": summary[:100],
-                                "timestamp": str(datetime.now()),
-                            }
-                        )
-                        logger.info(f"[AgentTools] Vectorized summary for session {session_id} → {_key}")
-                    except Exception:
-                        pass  # 向量化失败不影响摘要生成
+                    wrote_summary = True
             finally:
                 db.close()
+
+            if wrote_summary:
+                # 摘要生成后立即向量化，存入 Agent 记忆索引（Session 已关闭）。
+                try:
+                    from services.vector_search_service import VectorSearchService
+                    _vs = VectorSearchService(agent_hash=self.agent_hash)
+                    _key = f"conv-{session_id}-{int(time.time())}"
+                    await _vs.index_text(
+                        key=_key,
+                        text=summary,
+                        index=f"idx-{self.agent_hash}-conv",
+                        metadata={
+                            "session_id": session_id,
+                            "summary": summary[:100],
+                            "timestamp": str(datetime.now()),
+                        }
+                    )
+                    logger.info(f"[AgentTools] Vectorized summary for session {session_id} → {_key}")
+                except Exception:
+                    pass  # 向量化失败不影响摘要生成
         except Exception as e:
             logger.error(f"[AgentTools] Failed to generate summary: {e}")
 
@@ -934,7 +947,10 @@ JSON："""
 
             try:
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(_run_async_in_thread)
+                    # B3: 同上——submit 前在调用方捕获 context。
+                    future = executor.submit(
+                        contextvars.copy_context().run, _run_async_in_thread
+                    )
                     return future.result(timeout=30)
             except Exception as e:
                 return json.dumps({"intent": "error", "confidence": 0, "related_session_id": None, "reason": str(e)})

@@ -1,0 +1,19 @@
+/* ============================================================
+ * ui-base.css — 各页面逐字相同的公共基础规则
+ * ------------------------------------------------------------
+ * 只收纳在 ≥2 个模板的 `<style>` 里出现过、且**逐字相同**的规则；
+ * 不定义主题色 / 字体 / 布局。深色 token 见 theme.css；各页面主题
+ * 仍由自己的 `<style>` 或设计系统 CSS 决定。
+ *
+ * 来源（2026-12 UI 整洁化，逐条可回溯）：
+ *   * ── agent_dashboard / agent_files / agent_settings_main /
+ *        initialize / login 五个模板的 `<style>` 首行逐字相同；
+ *   :focus-visible ── agent_files / agent_settings_main / initialize /
+ *        login 逐字相同；admin_settings 深色统一后由浅色 #4338ca
+ *        改为深色 #667eea，与本文件一致（#667eea on #0f0f23 = 5.16:1）。
+ * ============================================================ */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+/* 键盘导航可见焦点环（深色底；#667eea on #0f0f23 = 5.16:1） */
+:focus-visible { outline: 2px solid #667eea !important; outline-offset: 2px !important; }

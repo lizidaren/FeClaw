@@ -59,6 +59,7 @@ from services.zentrim_pipeline import pipeline as zentrim_pipeline
 from services.zentrim_service import ZentrimService, _generate_ulid
 from services.storage_service import CosStorage
 from utils.auth import get_current_user_id
+from utils.csrf import csrf_protect
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/zentrim", tags=["Zentrim"])
@@ -163,6 +164,7 @@ async def create_entry(
     body: EntryCreateRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     创建条目（精简版 — JSON body）
@@ -230,6 +232,7 @@ async def patch_entry(
     body: EntryPatchRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """更新条目（title/tags/metadata）"""
     svc = ZentrimService(db)
@@ -250,6 +253,7 @@ async def archive_entry(
     entry_id: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """归档条目（软删）"""
     svc = ZentrimService(db)
@@ -266,6 +270,7 @@ async def unarchive_entry(
     entry_id: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """取消归档"""
     svc = ZentrimService(db)
@@ -282,6 +287,7 @@ async def delete_entry(
     entry_id: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """硬删除（同时清理 references / timeline links）"""
     svc = ZentrimService(db)
@@ -299,6 +305,7 @@ async def add_appendix(
     body: AppendixRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """添加附录到 metadata.annotation.appendices（不改原始层）"""
     svc = ZentrimService(db)
@@ -323,6 +330,7 @@ async def save_blocks(
     body: BlocksPutRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """全量替换一个 entry 的所有 blocks。
 
@@ -400,6 +408,7 @@ async def upload_attachment(
     file: UploadFile = File(...),
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """把附件上传到 COS，返回 key 供前端通过 PUT /blocks 写入 block 引用"""
     svc = ZentrimService(db)
@@ -456,6 +465,7 @@ async def create_timeline(
     body: TimelineCreateRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """创建时间线"""
     svc = ZentrimService(db)
@@ -505,6 +515,7 @@ async def delete_timeline(
     timeline_id: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """删除时间线（不影响条目本身）"""
     svc = ZentrimService(db)
@@ -522,6 +533,7 @@ async def add_to_timeline(
     body: TimelineEntryRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """将条目加入时间线"""
     svc = ZentrimService(db)
@@ -544,6 +556,7 @@ async def remove_from_timeline(
     entry_id: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """从时间线移除条目"""
     svc = ZentrimService(db)
@@ -563,6 +576,7 @@ async def create_reference(
     body: ReferenceCreateRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """创建 @引用"""
     svc = ZentrimService(db)
@@ -603,6 +617,7 @@ async def delete_reference(
     ref_id: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """删除 @引用"""
     svc = ZentrimService(db)
@@ -652,6 +667,7 @@ async def trigger_pipeline(
     body: PipelineProcessRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """触发管线处理（后台异步，不阻塞）
 
@@ -869,6 +885,7 @@ async def presign_upload(
     body: PresignUploadRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     生成 COS 预签名上传 URL，让前端直接将文件传到 COS，不经后端转发。

@@ -36,6 +36,7 @@ async def _render_console_page(request: Request):
 <html lang="zh-CN">
 <head>
     <script src="/static/js/token-sync.js"></script>
+    <script src="/static/js/auth.js"></script>
 
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -235,29 +236,22 @@ async def _render_console_page(request: Request):
     </div>
 
     <script>
-        let jwt = localStorage.getItem('feclaw_jwt');
-
-        document.addEventListener('DOMContentLoaded', () => {
-            if (!jwt) {
-                window.location.href = '/login';
-                return;
+        // S1：登录判据只有服务端 cookie 会话（本页原先读 localStorage.feclaw_jwt，
+        // T18a 之后该键没有写入方 ⇒ cookie-only 用户会被误踢回 /login）。
+        // 删掉本地判据后统一走 Auth.checkAuthBeforeRender；401 由 Auth.fetch 处理。
+        document.addEventListener('DOMContentLoaded', async () => {
+            if (typeof Auth !== 'undefined' && typeof Auth.checkAuthBeforeRender === 'function') {
+                const authOk = await Auth.checkAuthBeforeRender();
+                if (!authOk) return;  // checkAuthBeforeRender 已处理跳转
             }
             loadAgents();
         });
 
         async function loadAgents() {
             try {
-                const response = await fetch('/api/console/agents', {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                const response = await fetch('/api/console/agents');
 
-                if (!response.ok) {
-                    if (response.status === 401) {
-                        localStorage.removeItem('feclaw_jwt');
-                        window.location.href = '/login';
-                    }
-                    throw new Error('Failed to load agents');
-                }
+                if (!response.ok) throw new Error('Failed to load agents');
 
                 const data = await response.json();
                 renderAgents(data.agents);
@@ -319,7 +313,6 @@ async def _render_console_page(request: Request):
                 const response = await fetch(`/api/console/agents/${agentId}/initialize`, {
                     method: 'POST',
                     headers: {
-                        'Authorization': `Bearer ${jwt}`,
                         'Content-Type': 'application/json'
                     }
                 });
@@ -340,8 +333,7 @@ async def _render_console_page(request: Request):
         async function issueToken(agentId) {
             try {
                 const response = await fetch(`/api/console/agents/${agentId}/token`, {
-                    method: 'POST',
-                    headers: { 'Authorization': `Bearer ${jwt}` }
+                    method: 'POST'
                 });
 
                 if (!response.ok) throw new Error('Failed to issue token');
@@ -358,8 +350,7 @@ async def _render_console_page(request: Request):
 
             try {
                 const response = await fetch(`/api/console/agents/${agentId}`, {
-                    method: 'DELETE',
-                    headers: { 'Authorization': `Bearer ${jwt}` }
+                    method: 'DELETE'
                 });
 
                 if (!response.ok) throw new Error('Failed to delete agent');
@@ -388,6 +379,7 @@ async def _render_new_agent_page(request: Request):
 <html lang="zh-CN">
 <head>
     <script src="/static/js/token-sync.js"></script>
+    <script src="/static/js/auth.js"></script>
 
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -679,24 +671,22 @@ async def _render_new_agent_page(request: Request):
     </div>
 
     <script>
-        let jwt = localStorage.getItem('feclaw_jwt');
         let templates = {};
         let selectedTemplate = 'default';
         let currentAgent = null;
 
-        document.addEventListener('DOMContentLoaded', () => {
-            if (!jwt) {
-                window.location.href = '/login';
-                return;
+        // S1：cookie 会话是唯一判据（401 由 Auth.fetch 统一处理）
+        document.addEventListener('DOMContentLoaded', async () => {
+            if (typeof Auth !== 'undefined' && typeof Auth.checkAuthBeforeRender === 'function') {
+                const authOk = await Auth.checkAuthBeforeRender();
+                if (!authOk) return;
             }
             loadTemplates();
         });
 
         async function loadTemplates() {
             try {
-                const response = await fetch('/api/console/templates', {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                const response = await fetch('/api/console/templates');
 
                 if (!response.ok) throw new Error('Failed to load templates');
 
@@ -770,7 +760,6 @@ async def _render_new_agent_page(request: Request):
                 const createResponse = await fetch('/api/console/agents', {
                     method: 'POST',
                     headers: {
-                        'Authorization': `Bearer ${jwt}`,
                         'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({ name })
@@ -785,7 +774,6 @@ async def _render_new_agent_page(request: Request):
                 const initResponse = await fetch(`/api/console/agents/${currentAgent.id}/initialize`, {
                     method: 'POST',
                     headers: {
-                        'Authorization': `Bearer ${jwt}`,
                         'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({ persona, template_id: templateId })
@@ -836,7 +824,7 @@ async def _render_agent_config_page(request: Request, agent_id: int):
 <html lang="zh-CN">
 <head>
     <script src="/static/js/token-sync.js"></script>
-
+    <script src="/static/js/auth.js"></script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>FeClaw Console - Agent 配置</title>
@@ -1251,7 +1239,6 @@ async def _render_agent_config_page(request: Request, agent_id: int):
     </div>
 
     <script>
-        let jwt = localStorage.getItem('feclaw_jwt');
         let agentId = null;
         let agentHash = '';
         let currentStyle = 'professional';
@@ -1267,17 +1254,20 @@ async def _render_agent_config_page(request: Request, agent_id: int):
             '文件编辑': ['edit'],
             '定时任务': ['create_cron_job', 'list_reminders', 'cancel_reminder'],
             '子Agent': ['spawn_subagent', 'list_subagent_roles'],
-            '分享与安全': ['create_share_link', 'generate_totp']
+            '分享与安全': ['create_share_link', 'generate_totp'],
+            // P0-3：知识库工具必须在可勾选工具组里，否则 UI 无法启用
+            '知识库': ['knowledge_search', 'knowledge_get']
         };
 
-        document.addEventListener('DOMContentLoaded', () => {
+        // S1：cookie 会话是唯一判据（401 由 Auth.fetch 统一处理）
+        document.addEventListener('DOMContentLoaded', async () => {
             // 从 URL 获取 agent_id
             const pathParts = window.location.pathname.split('/');
             agentId = parseInt(pathParts[pathParts.length - 2]);
 
-            if (!jwt) {
-                window.location.href = '/login';
-                return;
+            if (typeof Auth !== 'undefined' && typeof Auth.checkAuthBeforeRender === 'function') {
+                const authOk = await Auth.checkAuthBeforeRender();
+                if (!authOk) return;
             }
 
             loadAgentInfo();
@@ -1286,9 +1276,7 @@ async def _render_agent_config_page(request: Request, agent_id: int):
 
         async function loadAgentInfo() {
             try {
-                const response = await fetch(`/api/console/agents/${agentId}`, {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                const response = await fetch(`/api/console/agents/${agentId}`);
 
                 if (!response.ok) throw new Error('Failed to load agent');
 
@@ -1308,9 +1296,7 @@ async def _render_agent_config_page(request: Request, agent_id: int):
 
         async function loadTemplates() {
             try {
-                const response = await fetch('/api/console/templates', {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                const response = await fetch('/api/console/templates');
 
                 if (!response.ok) return;
 
@@ -1332,9 +1318,7 @@ async def _render_agent_config_page(request: Request, agent_id: int):
 
         async function loadPersona() {
             try {
-                const response = await fetch(`/api/console/agents/${agentId}/persona`, {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                const response = await fetch(`/api/console/agents/${agentId}/persona`);
 
                 if (!response.ok) return;
 
@@ -1350,9 +1334,7 @@ async def _render_agent_config_page(request: Request, agent_id: int):
 
         async function loadStyle() {
             try {
-                const response = await fetch(`/api/console/agents/${agentId}/style`, {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                const response = await fetch(`/api/console/agents/${agentId}/style`);
 
                 if (!response.ok) return;
 
@@ -1366,9 +1348,7 @@ async def _render_agent_config_page(request: Request, agent_id: int):
 
         async function loadTools() {
             try {
-                const response = await fetch(`/api/console/agents/${agentId}/tools`, {
-                    headers: { 'Authorization': `Bearer ${jwt}` }
-                });
+                const response = await fetch(`/api/console/agents/${agentId}/tools`);
 
                 if (!response.ok) return;
 
@@ -1475,7 +1455,6 @@ async def _render_agent_config_page(request: Request, agent_id: int):
                 const response = await fetch(`/api/console/agents/${agentId}/config`, {
                     method: 'PUT',
                     headers: {
-                        'Authorization': `Bearer ${jwt}`,
                         'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({ persona: content })
@@ -1499,7 +1478,6 @@ async def _render_agent_config_page(request: Request, agent_id: int):
                 const response = await fetch(`/api/console/agents/${agentId}/config`, {
                     method: 'PUT',
                     headers: {
-                        'Authorization': `Bearer ${jwt}`,
                         'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({ style: currentStyle })
@@ -1523,7 +1501,6 @@ async def _render_agent_config_page(request: Request, agent_id: int):
                 const response = await fetch(`/api/console/agents/${agentId}/config`, {
                     method: 'PUT',
                     headers: {
-                        'Authorization': `Bearer ${jwt}`,
                         'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({ tools: toolsConfig })

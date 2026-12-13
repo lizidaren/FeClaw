@@ -312,6 +312,9 @@ class UserProfileService:
                 tools=get_tool_schemas(),
                 request_type="user_profile",
                 tool_filter=_user_profile_tool_filter,
+                # F2：后台非流式调用（30s 级）走独立 http2=False client，
+                # 与前台流式请求的连接池完全分开。
+                background=True,
             )
 
             tool_calls = response.get("tool_calls")

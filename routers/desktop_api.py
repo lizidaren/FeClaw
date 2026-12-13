@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from config import settings
 from models.database import get_db, User, AgentProfile
 from utils.auth import get_current_user_id
+from utils.csrf import csrf_protect
 from utils.agent_access import agent_belongs_to_user
 from services.oauth_service import oauth_service
 from utils.oauth_helpers import issue_token_pair_for_platform_user
@@ -126,6 +127,7 @@ async def create_desktop_agent(
     body: CreateDesktopAgentRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Create a new agent for the current user (Desktop client)."""
     from services.agent_init_service import agent_init_service
@@ -155,6 +157,7 @@ async def upload_agent_avatar(
     file: UploadFile = File(...),
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Upload avatar image for an agent (Desktop client). Saves to COS at agents/{hash}/avatar.png."""
     # 1. Verify agent ownership（M1：收敛到 agent_belongs_to_user）

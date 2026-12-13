@@ -26,6 +26,7 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,27 @@ class SlidingWindowLimiter:
         """清空全部桶（测试/运维用）。"""
         with self._lock:
             self._buckets.clear()
+
+    def retry_after_seconds(self, key: str) -> int:
+        """窗口内还要等多少秒才可能放行（用于 429 的 ``Retry-After``）。
+
+        语义：桶里最早那次尝试滑出窗口时，就空出一个名额。
+        - 已知 key：``ceil(oldest + window - now)``，上限 window、下限 1；
+        - 未知 key / 桶已过期：保守返回整个 window（绝不返回 0 或负数，
+          ``Retry-After: 0`` 等于让客户端立刻重试，会把限流变成忙等）。
+        """
+        now = time.time()
+        with self._lock:
+            bucket = [t for t in self._buckets.get(key, [])
+                      if now - t < self.window_seconds]
+            if bucket:
+                self._buckets[key] = bucket
+                oldest = min(bucket)
+            else:
+                self._buckets.pop(key, None)
+                return max(1, int(self.window_seconds))
+        remaining = self.window_seconds - (now - oldest)
+        return max(1, min(int(self.window_seconds), int(remaining) + 1))
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -184,6 +206,33 @@ def _redis_incr(key: str, window_seconds: int):
         return None
 
 
+def _redis_ttl(key: str) -> Optional[int]:
+    """窗口键的剩余 TTL（秒）；不可用 / 无键返回 None（调用方回落到完整窗口）。"""
+    from config import settings
+
+    try:
+        from services.redis_client import _make_key
+    except Exception:  # pragma: no cover - redis 包缺失时仍可算出键名
+        def _make_key(raw: str) -> str:
+            return f"feclaw:{raw}"
+
+    client = _get_sync_redis()
+    if client is None:
+        return None
+    prefix = getattr(settings, "RATE_LIMIT_REDIS_PREFIX", "ratelimit:")
+    try:
+        ttl = client.ttl(_make_key(f"{prefix}{key}"))
+    except Exception as exc:
+        logger.warning("[RateLimit] Redis TTL 读取失败（%s）: %s", key, exc)
+        _reset_redis_client_cache()
+        return None
+    try:
+        ttl = int(ttl)
+    except (TypeError, ValueError):
+        return None
+    return ttl if ttl > 0 else None
+
+
 class RateLimiterGuard:
     """限流统一入口（T18a）。
 
@@ -286,6 +335,22 @@ class RateLimiterGuard:
         if self.backend() == "memory":
             return self._memory.is_limited(key)
         return await asyncio.to_thread(self.is_limited, key)
+
+    def retry_after_seconds(self, key: str) -> int:
+        """``Retry-After`` 取值：窗口内还剩多少秒（memory / redis 同一契约）。
+
+        拿不到精确值时一律回落「完整窗口」而不是 0 —— 429 带
+        ``Retry-After: 0`` 会诱导客户端立即重试，等于把限流变成忙等。
+        """
+        self._sync_memory_limits()
+        window = max(1, int(self.window_seconds))
+        if self.backend() == "memory":
+            return self._memory.retry_after_seconds(key)
+
+        ttl = _redis_ttl(f"{self.name}:{key}")
+        if ttl is None:
+            return window
+        return max(1, min(window, int(ttl)))
 
     def clear(self) -> None:
         self._memory.clear()

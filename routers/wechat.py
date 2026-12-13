@@ -26,6 +26,7 @@ from services.wechat_service import wechat_service, WeChatService
 from config import settings
 from services.wechat_channel_service import WeChatChannelService
 from utils.auth import get_current_user, get_admin_user
+from utils.csrf import csrf_protect
 from utils.url_validation import validate_public_http_url
 
 logger = logging.getLogger(__name__)
@@ -154,7 +155,12 @@ async def get_qrcode_status(user: User = Depends(get_current_user)):
 
 
 @router.post("/bind", response_model=BindResponse)
-async def bind_wechat(request: BindRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def bind_wechat(
+    request: BindRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
+):
     """
     绑定微信账号
 
@@ -303,7 +309,11 @@ async def get_messages(request: Request, user: User = Depends(get_current_user),
 
 
 @router.post("/send", response_model=SendMessageResponse)
-async def send_message(request: SendMessageRequest, user: User = Depends(get_current_user)):
+async def send_message(
+    request: SendMessageRequest,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
     """
     发送消息
 
@@ -370,7 +380,11 @@ async def get_binding_info(request: Request, user: User = Depends(get_current_us
 
 
 @router.delete("/unbind")
-async def unbind_wechat(request: Request, user: User = Depends(get_current_user)) -> dict:
+async def unbind_wechat(
+    request: Request,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """
     解绑微信 - DELETE 方法（按子域名 Agent 隔离）
     """
@@ -1178,7 +1192,11 @@ def _check_debug_localhost(request: Request) -> bool:
 
 
 @router.post("/debug/test-message")
-async def debug_test_message(request: Request, _admin: User = Depends(get_admin_user)) -> dict:
+async def debug_test_message(
+    request: Request,
+    _admin: User = Depends(get_admin_user),
+    _csrf: None = Depends(csrf_protect),
+) -> dict:
     """
     调试接口：模拟微信消息处理流程
     用于测试会话管理功能

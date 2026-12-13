@@ -477,3 +477,35 @@ class TestStreamAiResponse:
                 assert "LLM error" in errors[0].error_message
         finally:
             patcher.stop()
+
+class TestPendingAgentOutcomeContract:
+    """T05 契约（2026-12-06 实机发现）：Agent 未初始化不得报 succeeded。
+
+    实机复现：pending Agent 收到消息时，原实现发 TEXT + DONE{outcome:"succeeded",
+    history_persisted:false}，前端会显示「已完成」、run 账本也记成功；实际没有回答
+    用户请求，属于前置条件不满足。修正为 failed + error_code=agent_not_initialized。
+    """
+
+    def test_pending_agent_terminal_outcome_is_failed(self):
+        import asyncio
+
+        from models.chat import ChatEventType
+
+        patcher, mock_session, agent = _make_fixture(agent_status="pending")
+        try:
+            from services.chat_service import ChatService
+
+            svc = ChatService(agent_hash="abcd", channel="api")
+
+            async def _collect():
+                return [ev async for ev in svc.chat("hello")]
+
+            events = asyncio.run(_collect())
+            dones = [e for e in events if e.type == ChatEventType.DONE]
+            assert dones, "pending 分支必须发出终止 DONE"
+            meta = dones[-1].metadata or {}
+            assert meta.get("outcome") == "failed", meta
+            assert meta.get("error_code") == "agent_not_initialized", meta
+            assert meta.get("history_persisted") is False, meta
+        finally:
+            patcher.stop()

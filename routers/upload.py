@@ -8,6 +8,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 
 from utils.auth import get_current_user_id
+from utils.csrf import csrf_protect
 from config import settings
 from services.upload_service import upload_service
 
@@ -16,7 +17,10 @@ logger = logging.getLogger("upload")
 
 
 @router.post("/upload_session")
-async def create_upload_session(user_id: int = Depends(get_current_user_id)):
+async def create_upload_session(
+    user_id: int = Depends(get_current_user_id),
+    _csrf: None = Depends(csrf_protect),
+):
     """
     创建上传会话。
 
@@ -36,7 +40,11 @@ async def create_upload_session(user_id: int = Depends(get_current_user_id)):
 
 
 @router.post("/upload_done")
-async def upload_done(request: dict, user_id: int = Depends(get_current_user_id)):
+async def upload_done(
+    request: dict,
+    user_id: int = Depends(get_current_user_id),
+    _csrf: None = Depends(csrf_protect),
+):
     """
     手机端直传 COS 完成后，phone/client 调用此接口。
 

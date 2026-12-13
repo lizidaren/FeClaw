@@ -19,8 +19,13 @@
 import asyncio
 import json
 import logging
+import re
+import sys
+import threading
 import time
+import uuid
 import warnings
+from dataclasses import dataclass
 from typing import AsyncGenerator, Optional, List, Dict, Any, Callable, Awaitable
 from datetime import datetime
 from contextlib import contextmanager
@@ -35,14 +40,206 @@ from services.point_service import PointService
 from services.message_compactor import estimate_tokens
 from services.workspace_service import get_agent_workspace_root
 from services.active_tracker import track_start, track_end
+from app_runtime import get_client_notifier
+# T07 / R6：一次任务一本 RunBudget 账本，覆盖预处理/路由/模型重试/主循环/工具/
+# child/后台记忆与画像/统计。没有账本时保持旧行为（绝不假装预算已生效）。
+from services.execution_policy import (
+    RunBudget,
+    RunBudgetLedger,
+    reset_current_budget_ledger,
+    set_current_budget_ledger,
+)
 from models.database import SessionLocal, AgentProfile, ChatHistory
+from services.message_store import (
+    MessageRecord,
+    MessageStore,
+    MessageStoreConflictExhausted,
+    RevisionConflict,
+    message_store_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
+
+# === T05：运行终态与持久化真相（先于幂等）=============================
+# 结果集合（与方案 §5.4 对齐）：失败类 outcome 不允许被 DONE 改成成功。
+_TERMINAL_OUTCOMES = {"failed", "partial", "cancelled", "unknown"}
+
+
+# === L-1：工具被平台限流时，run 不得再报 succeeded =====================
+# 背景（真机 crash-recheck/U-5）：6 条并发消息里 1 条的工具被沙箱并发上限拒绝，
+# 但 6 条 agent_runs 全是 succeeded。模型确实答完了（它转述了错误），所以不能
+# 笼统判 failed（那还会连带丢掉历史持久化）；但「平台把这次工具调用降级了」必须
+# 让调用方看得见。口径：
+#   * 任一工具失败 → DONE.metadata.tool_errors[] 列出 {tool,error_code,retryable}；
+#   * 其中属于「平台限流/资源不足」类 → DONE.outcome 由 succeeded 降为 partial，
+#     并带 error_code/retryable（客户端据此提示「可重试」并区分于「答完」）；
+#   * 普通工具失败（文件不存在等）不改变 succeeded，只多一条明细。
+_LIMIT_TOOL_ERROR_CODES = frozenset({
+    "sandbox_concurrency_limit",
+    "rate_limited",
+})
+
+
+def build_run_budget_ledger(
+    run_id: Optional[str] = None,
+    *,
+    deadline: Optional[float] = None,
+    label: str = "chat",
+) -> Optional[RunBudgetLedger]:
+    """按 config 构造一次 run 的 ``RunBudgetLedger``（唯一口径）。
+
+    R5c 的 Runner 与 ``ChatService._begin_run_budget`` 共用本函数，避免两套
+    预算配置解析漂移；``RUN_BUDGET_ENABLED=false`` 时返回 None（旧行为，
+    不假装预算已生效）。Runner 传入的账本由 supervisor 持有并负责
+    ``ledger.close`` → ``finish_run``（顺序见 RunSupervisor._finalize）。
+    """
+    if not getattr(settings, "RUN_BUDGET_ENABLED", True):
+        return None
+    budget = RunBudget(
+        max_tool_calls=getattr(settings, "RUN_BUDGET_MAX_TOOL_CALLS", None),
+        max_input_tokens=getattr(settings, "RUN_BUDGET_MAX_INPUT_TOKENS", None),
+        max_output_tokens=getattr(settings, "RUN_BUDGET_MAX_OUTPUT_TOKENS", None),
+        max_child_runs=getattr(settings, "RUN_BUDGET_MAX_CHILD_RUNS", None),
+        max_seconds=getattr(settings, "RUN_BUDGET_MAX_SECONDS", None),
+        max_cost_cny=getattr(settings, "RUN_BUDGET_MAX_COST_CNY", None),
+    )
+    ledger = RunBudgetLedger(
+        budget=budget,
+        run_id=run_id,
+        deadline=deadline,
+        output_reserve_tokens=getattr(
+            settings, "RUN_BUDGET_OUTPUT_RESERVE_TOKENS", 1024),
+        label=label,
+    )
+    ledger.set_pricing(
+        cny_per_1k_input=getattr(settings, "LLM_PRICE_CNY_PER_1K_INPUT", None),
+        cny_per_1k_output=getattr(settings, "LLM_PRICE_CNY_PER_1K_OUTPUT", None),
+    )
+    return ledger
+
+
+@dataclass
+class PersistenceOutcome:
+    """T05：_save_conversation 的明确持久化结果，不再吞异常返回 None。
+
+    history_persisted 表示本渠道要求的权威消息/必要投影已落库；与 AI 回复
+    本身的 outcome 相互独立（回复成功但持久化失败是合法组合）。
+    """
+    history_persisted: bool
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+
+
+def _stop_managed_processes_for_run(ledger) -> Optional[Dict[str, Any]]:
+    """T07 取消清理：终止归属本 run 的受管理进程，返回 confirmed/unknown 证据。
+
+    只有登记过的受管理进程（后台 Popen 等）能被确认停止；同步 subprocess.run
+    线程不可取消，调用方必须把这种情况标 unknown，不得宣称 cancelled。
+    """
+    try:
+        from services.sandbox_manager import terminate_managed_processes_for_run
+        result = terminate_managed_processes_for_run(getattr(ledger, "run_id", None))
+    except Exception as exc:  # noqa: BLE001 - 清理失败必须留痕，不能静默
+        ledger.notes.append(f"managed_process_cleanup_error:{exc}")
+        return None
+    ledger.notes.append(
+        "managed_process_cleanup:confirmed={0},unknown={1}".format(
+            result.get("confirmed_count", 0), result.get("unknown_count", 0)))
+    return result
+
+
+def _terminal_outcome_from_step(step) -> Optional[Dict[str, Any]]:
+    """识别 executor 产出的显式终态 Step，返回统一 outcome dict 或 None（正常步骤）。
+
+    兼容三种来源（旧字段/类型不删，新信息只追加）：
+    - step_type == "terminal"：新增终态（超时/轮次/预算耗尽）
+    - step_type == "error"：模型/状态错误（保留旧类型，显式化 metadata）
+    - step_type == "final" 且 metadata 带 terminal 标记：连续失败熔断
+      （保留旧 final，兼容存量客户端与测试）
+    """
+    md = step.metadata or {}
+    if step.step_type == "terminal":
+        return {
+            "outcome": md.get("outcome") or "failed",
+            "error_code": md.get("error_code") or "executor_terminal",
+            "retryable": bool(md.get("retryable", True)),
+            "terminal": True,
+        }
+    if step.step_type == "error":
+        return {
+            "outcome": md.get("outcome") or "failed",
+            "error_code": md.get("error_code") or "executor_error",
+            "retryable": bool(md.get("retryable", True)),
+            "terminal": True,
+        }
+    if (step.step_type == "final" and md.get("terminal")
+            and md.get("outcome") in _TERMINAL_OUTCOMES):
+        return {
+            "outcome": md["outcome"],
+            "error_code": md.get("error_code") or "executor_failure",
+            "retryable": bool(md.get("retryable", True)),
+            "terminal": True,
+        }
+    return None
+
+
 # VFS 文件内容缓存 { path: (content, expiry_timestamp) }
-# 避免每次对话都从 COS 重新读取静态文件
+# 避免每次对话都从 COS 重新读取静态文件。
+# 注意：TTL 只是兜底；任何写入必须走 invalidate_vfs_cache() 立即失效，
+# 否则「刚写进 memory.md，新会话却看不到」会一直复现（M-1）。
 _VFS_FILE_CACHE: Dict[str, tuple] = {}  # key="{agent_hash}:{path}"
-_VFS_CACHE_TTL = 60  # 缓存存活秒数
+_VFS_CACHE_TTL = 60  # 缓存存活秒数（仅兜底，写入应立即失效）
+_VFS_CACHE_LOCK = threading.Lock()
+
+
+def _normalize_vfs_cache_path(path: str) -> str:
+    """把缓存路径归一成不含前导 / 的形式，统一读写两侧的 key 形态。"""
+    return (path or "").replace("\\", "/").strip().lstrip("/")
+
+
+def _vfs_cache_key(agent_hash: str, path: str) -> str:
+    return f"{agent_hash}:{_normalize_vfs_cache_path(path)}"
+
+
+def invalidate_vfs_cache(agent_hash: Optional[str] = None, path: Optional[str] = None) -> int:
+    """立即清除 system prompt 的 VFS 读缓存（写路径调用）。
+
+    M-1 根因：``_VFS_FILE_CACHE`` 只在读路径填充、写路径从不失效，写入
+    ``memory.md`` / ``user.md`` 后最长 60s 内新会话仍读到旧内容。本函数由
+    ``VirtualFileSystem.echo``（file_write / 画像 / 会话笔记 / 管理 API 写）
+    在落盘成功后调用，保证同一进程内下一次读立即拿到新值。
+
+    Args:
+        agent_hash: 目标 Agent；为 None 时只按 path 清理。
+        path: VFS 路径（如 ``/workspace/agent/memory.md``）；为 None 时清理该
+            Agent 的全部缓存。
+
+    Returns:
+        实际删除的缓存条数。
+    """
+    removed = 0
+    with _VFS_CACHE_LOCK:
+        if path is None:
+            if agent_hash:
+                prefix = f"{agent_hash}:"
+                keys = [k for k in _VFS_FILE_CACHE if k.startswith(prefix)]
+            else:
+                keys = list(_VFS_FILE_CACHE)
+        elif agent_hash:
+            keys = [_vfs_cache_key(agent_hash, path)]
+        else:
+            normalized = _normalize_vfs_cache_path(path)
+            keys = [k for k in _VFS_FILE_CACHE if k.split(":", 1)[-1] == normalized]
+        for key in keys:
+            if _VFS_FILE_CACHE.pop(key, None) is not None:
+                removed += 1
+    if removed:
+        logger.debug(
+            "[ChatService] VFS cache invalidated: agent=%s path=%s removed=%s",
+            agent_hash, path, removed,
+        )
+    return removed
 
 
 @contextmanager
@@ -87,6 +284,103 @@ def _has_meaningful_content(text: str) -> bool:
     return len(content_lines) > 0
 
 
+_MEMORY_PRIORITY_NOTE = """【记忆优先级】
+长期记忆（/workspace/agent/memory.md）是权威来源；【用户信息】只是用户画像，非权威。
+同一事实同时出现在两处时，一律以【长期记忆】为准；服务端已省略【用户信息】中与
+长期记忆重复或冲突的条目。不要在两份来源之间自行挑选或猜测。"""
+
+
+def _prompt_line_key(line: str) -> str:
+    """提取一行事实的归一化键，用于跨文件去重。
+
+    ``- 暗号：MEM-A111`` 与 ``- 暗号：MEM-B222`` 视为同一事实键 ``暗号``；
+    没有冒号的行则退化为整行文本。标题行不参与去重（保留结构）。
+    """
+    text = (line or "").strip()
+    if not text or text.startswith("#"):
+        return ""
+    text = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", text).strip()
+    for sep in ("：", ":"):
+        if sep in text:
+            head, _, tail = text.partition(sep)
+            head = head.strip()
+            if 0 < len(head) <= 40 and tail.strip():
+                return head.casefold()
+    return text.casefold()
+
+
+def _dedupe_user_profile(user_content: str, memory_content: str):
+    """按「长期记忆优先」去重用户画像，返回 (去重后的画像, 被省略的行)。
+
+    M-2：memory.md 与 user.md 同时含不同事实时，此前两份都注入、服务端不仲裁，
+    模型有时答 memory、有时答 user。这里按事实键把画像里已被长期记忆覆盖的
+    条目直接省略，再在 prompt 里显式声明优先级，消除模型的自由选择空间。
+    """
+    if not user_content:
+        return user_content, []
+    memory_keys = {
+        _prompt_line_key(line)
+        for line in (memory_content or "").splitlines()
+    }
+    memory_keys.discard("")
+    if not memory_keys:
+        return user_content, []
+
+    kept, removed = [], []
+    for line in user_content.splitlines():
+        key = _prompt_line_key(line)
+        if key and key in memory_keys:
+            stripped = line.strip()
+            if stripped:
+                removed.append(stripped)
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip(), removed
+
+
+def _aggregate_tool_calls(structured_events: Optional[List[Dict[str, Any]]]):
+    """把结构化事件聚合成权威消息里的 ``tool_calls``（R5b 新路径用）。
+
+    形状必须与 classic Web 旧路径（``web_channel_service`` 依据 SSE 事件构造的
+    ``tool_calls``）逐字段一致：``{id, name, args, status, result}``，id 用 R3b 已
+    贯通的来源 logical call id，不再另造 UUID。工具结果按 id 精确回填；旧流无 id 时
+    退回「最近一个未完成的同类调用」，与旧路径的匹配规则相同。
+    """
+    if not structured_events:
+        return None
+    calls: List[Dict[str, Any]] = []
+    for ev in structured_events:
+        role = ev.get("role")
+        call_id = ev.get("tool_call_id") or ""
+        if role == "assistant" and (ev.get("tool_name") or call_id):
+            calls.append({
+                "id": call_id or f"legacy-{len(calls)}",
+                "name": ev.get("tool_name") or "",
+                "args": ev.get("tool_args"),
+                "status": "pending",
+            })
+        elif role == "tool" and (call_id or ev.get("tool_name")):
+            matched = next((c for c in calls if call_id and c["id"] == call_id), None)
+            if matched is None:
+                matched = next(
+                    (c for c in reversed(calls)
+                     if c["status"] == "pending"
+                     and (not ev.get("tool_name") or c["name"] == ev.get("tool_name"))),
+                    None,
+                )
+            if matched is None:
+                matched = {
+                    "id": call_id or f"legacy-{len(calls)}",
+                    "name": ev.get("tool_name") or "",
+                    "args": None,
+                    "status": "pending",
+                }
+                calls.append(matched)
+            matched["result"] = ev.get("content") or ""
+            matched["status"] = "done"
+    return calls or None
+
+
 class NoReplyError(Exception):
     """群聊模式专用：Agent 决定本轮不回复（NO_REPLY）
 
@@ -109,6 +403,9 @@ class ChatService:
         session_reset_at: Optional[datetime] = None,
         pre_process_hook: Optional[Callable[[str, Dict, str], Awaitable[Optional[str]]]] = None,
         group_id: Optional[str] = None,
+        message_store: Any = None,
+        message_store_session: Any = None,
+        message_store_session_factory: Optional[Callable[[], Any]] = None,
     ):
         """
         初始化聊天服务
@@ -121,6 +418,11 @@ class ChatService:
             pre_process_hook: 前置钩子 async (channel, meta, text) -> str|None
                               None=继续, ""=静默终止, "文本"=回复并跳过LLM
             group_id: 群组 ID（V2 群聊模式；设置后从 GroupMessage 拉上下文，回复双写）
+            message_store: R5b 按请求/channel flag。None=读环境默认（缺省关闭，
+                          生产行为不变）；True/False=本次请求显式二选一。
+            message_store_session: **请求 session**（由 web 传入）。R5b 新路径在同一
+                          事务内写权威 + 投影，不再自建 ``get_session()``。
+            message_store_session_factory: 没有请求 session 时的工厂（Runner/内部调用）。
         """
         self.agent_hash = agent_hash
         self.channel = channel
@@ -131,6 +433,26 @@ class ChatService:
         self._agent_status = None
         self._user_id = None
 
+        # R5b：单写入边界（flag 二选一；缺省关闭 → 生产默认走旧路径，逐字不变）。
+        # 只有在「enabled 且确实拿到请求 session/工厂」时才启用新路径，避免出现
+        # 「打开了 flag 却没注入 session」时静默退回旧的跨 session 双写。
+        self._message_store_enabled = message_store_enabled(
+            channel=channel, request_flag=message_store,
+        )
+        self._message_store_session = message_store_session
+        self._message_store_session_factory = message_store_session_factory
+        self._message_store_active = bool(
+            self._message_store_enabled
+            and (message_store_session is not None
+                 or message_store_session_factory is not None)
+        )
+        self._message_store = MessageStore() if self._message_store_active else None
+        if self._message_store_enabled and not self._message_store_active:
+            logger.warning(
+                "[ChatService] message_store 已开启但未注入 session/factory；"
+                "本实例保持旧持久化路径（绝不双写）"
+            )
+
         # 内部组件（group_id 注入到 tools 以支持 /mnt/group/ 路径解析）
         if group_id:
             self.tools = AgentToolsService(agent_hash=agent_hash, group_id=group_id)
@@ -139,13 +461,19 @@ class ChatService:
 
         # T04：执行授权上下文由本渠道构造（身份/渠道是服务端事实，模型无法影响）。
         # 惰性求值：user_id 是懒加载属性，构造 ChatService 时不应额外打 DB。
+        # T07：同一 run 的预算/截止时间随上下文进入 executor，模型/工具/child/
+        # 后台任务共用一本账。
         def _execution_context():
             from services.execution_context import build_context
+            _ledger = getattr(self, "_run_budget_ledger", None)
             return build_context(
                 self.user_id,
                 self.agent_hash,
                 self.channel or "api",
                 session_id=self.session_id,
+                deadline=(_ledger.deadline if _ledger is not None else None),
+                budget=(_ledger.budget if _ledger is not None else None),
+                budget_ledger=_ledger,
             )
 
         self.executor = AgentExecutor(agent_hash, self.tools,
@@ -171,6 +499,10 @@ class ChatService:
         self._user_profile_last_extract_idx: int = 0
         self._user_profile_last_extract_time: float = 0
         self._user_profile_tool_calls_since: int = 0
+
+        # T07：本实例最近一次 run 的预算账本（Runner 接入后由 accept_run 的
+        # budget_limit 解析结果注入；当前由 chat() 按 config 构造）。
+        self._run_budget_ledger: Optional[RunBudgetLedger] = None
 
     @property
     def is_group_mode(self) -> bool:
@@ -199,6 +531,46 @@ class ChatService:
                 else:
                     raise ValueError(f"Agent {self.agent_hash} not found")
         return self._user_id
+
+    # -- T07：运行预算 / 截止时间 ------------------------------------------
+
+    def _begin_run_budget(self) -> Optional[RunBudgetLedger]:
+        """为本次 chat 运行分配 RunBudget 与 deadline。
+
+        * 已有未结清的账本（Runner 注入 / 测试注入）直接复用，不重复分配；
+        * `RUN_BUDGET_ENABLED=false` 时返回 None（旧行为，预算不生效）；
+        * 三类预算不混用：这里只建 RunBudget（模型/tool/token/时间/成本），
+          群发言轮次与检索重试次数不从这里取。
+        """
+        existing = getattr(self, "_run_budget_ledger", None)
+        if existing is not None and not existing.closed:
+            return existing
+        # R5c：与 Runner 共用同一构造口径，避免两套预算解析漂移。
+        ledger = build_run_budget_ledger(
+            getattr(self, "run_id", None),
+            deadline=getattr(self, "_run_deadline", None),
+            label="chat",
+        )
+        if ledger is None:
+            return None
+        self._run_budget_ledger = ledger
+        logger.debug(
+            "[ChatService] run budget started hash=%s budget=%s deadline=%s",
+            self.agent_hash, ledger.budget, ledger.deadline,
+        )
+        return ledger
+
+    def _spawn_background(self, ledger: Optional[RunBudgetLedger], awaitable, label: str):
+        """后台协程必须有来源 run 归属；没有账本时保持旧行为（create_task）。"""
+        if ledger is not None and not ledger.closed:
+            try:
+                return ledger.spawn_background(awaitable, label=label)
+            except Exception as exc:  # noqa: BLE001 - 归属失败不得吞掉后台任务
+                logger.warning(
+                    "[ChatService] background task ownership failed hash=%s label=%s: %s",
+                    self.agent_hash, label, exc,
+                )
+        return asyncio.create_task(awaitable)
 
     async def chat(
         self,
@@ -251,6 +623,12 @@ class ChatService:
                 _model_image_url = str(_u)
             break
 
+        # T07：接受后立刻为整次任务分配预算与截止时间；contextvar 让后台任务/
+        # 子助手/工具都归到同一本账（不是无归属免费任务）。
+        _ledger = self._begin_run_budget()
+        _cv_token = set_current_budget_ledger(_ledger) if _ledger is not None else None
+        _run_outcome: Optional[str] = None
+
         _req_id = None
         try:
             _chat_t0 = time.time()
@@ -263,13 +641,17 @@ class ChatService:
                 if result is not None:
                     if result == "":
                         return  # 静默终止
+                    _run_outcome = "succeeded"
                     yield ChatEvent(
                         type=ChatEventType.TEXT,
                         content=result
                     )
                     yield ChatEvent(
                         type=ChatEventType.DONE,
-                        content=result
+                        content=result,
+                        metadata={"channel": self.channel,
+                                  "outcome": "succeeded",
+                                  "history_persisted": False}
                     )
                     return
 
@@ -280,6 +662,11 @@ class ChatService:
             yield ChatEvent(type=ChatEventType.PIPELINE, content="🤔 正在准备...")
 
             if agent_status == "pending":
+                # 修正（2026-12-06，实机发现）：原先把「Agent 未初始化」写成
+                # outcome=succeeded，前端显示「已完成」、run 账本也记成功；实际是
+                # 前置条件不满足、没有回答用户请求。改为 failed + 明确 error_code，
+                # 与「失败不假成功」的 T05 契约一致（R3b 的 _FAILED_OUTCOMES 会透传）。
+                _run_outcome = "failed"
                 yield ChatEvent(
                     type=ChatEventType.TEXT,
                     content=AGENT_PENDING_PROMPT
@@ -287,15 +674,20 @@ class ChatService:
                 yield ChatEvent(
                     type=ChatEventType.DONE,
                     content=AGENT_PENDING_PROMPT,
-                    metadata={"channel": self.channel, "agent_status": "pending"}
+                    metadata={"channel": self.channel, "agent_status": "pending",
+                              "outcome": "failed", "error_code": "agent_not_initialized",
+                              "retryable": False, "history_persisted": False}
                 )
                 return
 
             # ③ 检查每日配额
             if not PointService.try_deduct(self.user_id):
+                _run_outcome = "failed"
                 yield ChatEvent(
                     type=ChatEventType.ERROR,
-                    error_message="今日对话次数已达上限"
+                    error_message="今日对话次数已达上限",
+                    metadata={"outcome": "failed", "error_code": "quota_exceeded",
+                              "retryable": False, "terminal": True}
                 )
                 return
 
@@ -328,20 +720,49 @@ class ChatService:
             # 结构化事件列表（用于 ChatHistory 持久化，区分纯文本 vs 工具调用 vs 工具结果）
             # 每项: {"role": "assistant"|"tool", "content": str, "tool_call_id"?, "tool_name"?, "tool_args"?}
             structured_events: List[Dict[str, Any]] = []
-            async for event in self._stream_ai_response(messages, structured_events):
+            # T05：记录本流已知终态（首个 failed/partial/cancelled/unknown 生效）。
+            terminal_outcome: Optional[Dict[str, Any]] = None
+            # L-1：记录本轮失败的工具（含沙箱并发限流），终止 DONE 必须如实反映。
+            tool_errors: List[Dict[str, Any]] = []
+            async for event in self._stream_ai_response(
+                    messages, structured_events, tool_errors):
                 if event.type == ChatEventType.TEXT:
                     full_response += event.content
+                _evt_meta = event.metadata or {}
+                if (event.type == ChatEventType.ERROR
+                        and _evt_meta.get("terminal")
+                        and _evt_meta.get("outcome") in _TERMINAL_OUTCOMES
+                        and terminal_outcome is None):
+                    terminal_outcome = {
+                        "outcome": _evt_meta["outcome"],
+                        "error_code": _evt_meta.get("error_code"),
+                        "retryable": bool(_evt_meta.get("retryable", True)),
+                    }
                 yield event
             logger.warning(f"[TIMING] AI response: {time.time()-_t_ai:.1f}s, response_len={len(full_response)}")
 
             # ⑧ 保存对话历史
             _t_save = time.time()
-            self._save_conversation(
-                actual.text, full_response,
-                structured_events=structured_events,
-                meta=actual.meta if actual.meta else None,
-                attachments=actual.attachments if actual.attachments else None,
-            )
+            _failed = terminal_outcome is not None
+            if _failed:
+                # T05：已知失败/部分完成不走正常保存，避免把失败结果写成一次成功对话。
+                # 前端此前已收到的部分 token 仍保留在 full_response 里（不删除气泡）。
+                history_persisted = False
+                _save_error_code = terminal_outcome.get("error_code")
+            else:
+                persistence = self._save_conversation(
+                    actual.text, full_response,
+                    structured_events=structured_events,
+                    meta=actual.meta if actual.meta else None,
+                    attachments=actual.attachments if actual.attachments else None,
+                )
+                if isinstance(persistence, PersistenceOutcome):
+                    history_persisted = bool(persistence.history_persisted)
+                    _save_error_code = persistence.error_code
+                else:
+                    # 兼容旧返回/测试桩：未给出明确结果时按旧行为视为已保存成功。
+                    history_persisted = True
+                    _save_error_code = None
             logger.warning(f"[TIMING] save_conversation: {time.time()-_t_save:.1f}s")
 
             # ⑨ 会话记忆后台提取（非阻塞）
@@ -349,28 +770,93 @@ class ChatService:
             is_im_agent = (
                 self.channel == "group" and not self.group_id
             )
-            if not is_im_agent and settings.SESSION_MEMORY_ENABLED:
-                asyncio.create_task(self._maybe_extract_session_memory())
+            # T05：失败流不安排无归属的后台任务；正常流行为不变。
+            if not _failed and not is_im_agent and settings.SESSION_MEMORY_ENABLED:
+                # T07：后台记忆必须是“有来源 run 的任务”，不允许免费隐形。
+                self._spawn_background(
+                    _ledger, self._maybe_extract_session_memory(), "session_memory")
 
             # ⑩ 用户画像后台提取（非阻塞）
-            if getattr(settings, 'USER_PROFILE_ENABLED', True):
-                asyncio.create_task(self._maybe_extract_user_profile())
+            if not _failed and getattr(settings, 'USER_PROFILE_ENABLED', True):
+                self._spawn_background(
+                    _ledger, self._maybe_extract_user_profile(), "user_profile")
 
             # ⑪ 发送完成事件
+            # T05：每次流最多一个终止 DONE；metadata 带 outcome 与 history_persisted，
+            #    且绝不把已知错误改成成功。
+            _done_meta = {
+                "channel": self.channel,
+                "outcome": terminal_outcome["outcome"] if _failed else "succeeded",
+                "history_persisted": history_persisted,
+            }
+            if _failed:
+                _done_meta["error_code"] = terminal_outcome.get("error_code")
+                _done_meta["retryable"] = terminal_outcome.get("retryable", True)
+                _done_meta["terminal"] = True
+            elif not history_persisted:
+                _done_meta["history_write_error"] = _save_error_code or "history_write_failed"
+            # L-1：工具侧失败必须可见。属于「平台限流」的还要把 run 终态从
+            # succeeded 降为 partial（真机缺陷：6 条并发里 1 条工具被限流，
+            # 6 条 run 全记 succeeded，调用方无法区分「答完」与「工具被限流」）。
+            if tool_errors:
+                _done_meta["tool_errors"] = []
+                for _err in tool_errors:
+                    # 同一工具在同一轮可能失败多次：去重保序，避免 DONE 体积膨胀
+                    if _err in _done_meta["tool_errors"]:
+                        continue
+                    _done_meta["tool_errors"].append(_err)
+            _limit_errors = [e for e in tool_errors
+                             if e.get("error_code") in _LIMIT_TOOL_ERROR_CODES]
+            if _limit_errors and not _failed:
+                _done_meta["outcome"] = "partial"
+                _done_meta["error_code"] = _limit_errors[0].get("error_code")
+                _done_meta["retryable"] = True
+                _done_meta["tool_degraded"] = True
+            _run_outcome = _done_meta["outcome"]
+            if _ledger is not None:
+                # T07：DONE 携带本次 run 的预算快照（追加字段，旧客户端忽略即可）。
+                _done_meta["budget"] = _ledger.close(
+                    outcome=_done_meta["outcome"],
+                    error_code=_done_meta.get("error_code"),
+                )
             yield ChatEvent(
                 type=ChatEventType.DONE,
                 content=full_response,
-                metadata={"channel": self.channel}
+                metadata=_done_meta
             )
 
         except Exception as e:
+            _run_outcome = "failed"
             track_end(_req_id)
             logger.error(f"[ChatService] chat error: {e}", exc_info=True)
             yield ChatEvent(
                 type=ChatEventType.ERROR,
-                error_message=str(e)
+                error_message=str(e),
+                metadata={"outcome": "failed", "error_code": "chat_exception",
+                          "retryable": True, "terminal": True}
             )
         finally:
+            if _ledger is not None:
+                # T07：消费者断开/任务被取消 ≠ 已停止。先请求取消，再尽力终止
+                # 受管理进程；确认不了的一律标 unknown，绝不宣称 cancelled。
+                _exc_type = sys.exc_info()[0]
+                _consumer_closed = _exc_type is not None and issubclass(
+                    _exc_type, (GeneratorExit, asyncio.CancelledError))
+                if _consumer_closed and not _ledger.closed:
+                    _ledger.request_cancel("consumer_closed")
+                    _cleanup = _stop_managed_processes_for_run(_ledger)
+                    if _cleanup is not None and _cleanup.get("unknown_count"):
+                        _ledger.mark_cancel_unconfirmed(
+                            "managed_process_not_confirmed_stopped")
+                    _ledger.close(outcome=_ledger.mark_cancelled())
+                elif not _ledger.closed:
+                    # 没有走到终止 DONE（异常/静默终止）时不得假装成功。
+                    _ledger.close(outcome=_run_outcome or "unknown")
+                elif _consumer_closed:
+                    # DONE 之后才断开：已经结清，只记录事实，不改终态。
+                    _ledger.notes.append("consumer_closed_after_done")
+            if _cv_token is not None:
+                reset_current_budget_ledger(_cv_token)
             track_end(_req_id)
 
     async def chat_to_completion(
@@ -527,19 +1013,20 @@ class ChatService:
         if identity_content:
             parts.append(f"【身份配置】\n{identity_content}")
 
-        # 读取用户信息
-        if user_content:
-            parts.append(f"【用户信息】\n{user_content}")
-
-            # 检查并注入画像摘要
-            try:
-                from services.user_profile_service import UserProfileService
-                if UserProfileService.has_learning_profile(user_content):
-                    injection = UserProfileService.build_injection(user_content)
-                    if injection:
-                        parts.append(injection)
-            except Exception as e:
-                logger.debug(f"[ChatService] User profile injection skipped: {e}")
+        # 用户画像（M-2）：不再先于长期记忆注入。若 memory.md 有实质内容，
+        # 先按事实键去掉画像里被长期记忆覆盖的条目，稍后在【长期记忆】之后
+        # 统一注入，并显式声明「长期记忆优先」。
+        effective_user_content = user_content
+        if (user_content and memory_content
+                and _has_meaningful_content(memory_content)):
+            effective_user_content, _profile_omitted = _dedupe_user_profile(
+                user_content, memory_content
+            )
+            if _profile_omitted:
+                logger.info(
+                    "[ChatService] user.md 中 %d 条事实已由 memory.md 覆盖并省略",
+                    len(_profile_omitted),
+                )
 
         # 读取长期记忆（跳过纯标题的空模板）
         if memory_content and _has_meaningful_content(memory_content):
@@ -570,6 +1057,28 @@ class ChatService:
 - 用户偏好、重要决策、修正反馈、任务状态
 保持简洁，按标题分类，不要保存代码路径或临时对话状态。
 """)
+
+        # M-2：memory.md 与 user.md 同时有实质内容时，显式声明长期记忆优先；
+        # 画像里的冲突/重复条目已在上面按事实键省略，模型不需要也不应该在
+        # 两份来源之间「碰运气」。
+        if (memory_content and _has_meaningful_content(memory_content)
+                and effective_user_content
+                and _has_meaningful_content(effective_user_content)):
+            parts.append(_MEMORY_PRIORITY_NOTE)
+
+        # 用户画像：排在【长期记忆】之后注入（非权威来源）。
+        if (effective_user_content or "").strip():
+            parts.append(f"【用户信息】\n{effective_user_content}")
+
+            # 检查并注入画像摘要
+            try:
+                from services.user_profile_service import UserProfileService
+                if UserProfileService.has_learning_profile(effective_user_content):
+                    injection = UserProfileService.build_injection(effective_user_content)
+                    if injection:
+                        parts.append(injection)
+            except Exception as e:
+                logger.debug(f"[ChatService] User profile injection skipped: {e}")
 
         # 会话笔记（自动记录，按需读取）
         session_note_path = "/workspace/agent/session_memory.md"
@@ -683,19 +1192,24 @@ class ChatService:
         return None
 
     async def _read_vfs_files_async(self, *paths: str) -> Dict[str, Optional[str]]:
-        """并行读取多个 VFS 文件（带 60s TTL 缓存，key 含 agent_hash 防跨 Agent 泄露）"""
+        """并行读取多个 VFS 文件（带 TTL 缓存，key 含 agent_hash 防跨 Agent 泄露）。
+
+        写入路径（``VirtualFileSystem.echo``）会立即调用 ``invalidate_vfs_cache``，
+        因此 TTL 只兜底静态内容，不会让刚写好的 memory.md 在新会话里陈旧 60s。
+        """
         now = time.time()
 
         # 先检查缓存（带 agent_hash 前缀，防止不同 Agent 读到对方的文件）
         result = {}
         uncached = []
         for p in paths:
-            cache_key = f"{self.agent_hash}:{p}"
-            cached = _VFS_FILE_CACHE.get(cache_key)
-            if cached and cached[1] > now:
-                result[p] = cached[0]
-            else:
-                uncached.append(p)
+            cache_key = _vfs_cache_key(self.agent_hash, p)
+            with _VFS_CACHE_LOCK:
+                cached = _VFS_FILE_CACHE.get(cache_key)
+                if cached and cached[1] > now:
+                    result[p] = cached[0]
+                    continue
+            uncached.append(p)
 
         if not uncached:
             return result
@@ -719,8 +1233,9 @@ class ChatService:
                 if raw:
                     content = raw.decode("utf-8", errors="ignore").strip()
                     if content:
-                        cache_key = f"{self.agent_hash}:{path}"
-                        _VFS_FILE_CACHE[cache_key] = (content, now + _VFS_CACHE_TTL)
+                        cache_key = _vfs_cache_key(self.agent_hash, path)
+                        with _VFS_CACHE_LOCK:
+                            _VFS_FILE_CACHE[cache_key] = (content, now + _VFS_CACHE_TTL)
                         return (path, content)
             except Exception as e:
                 logger.debug(f"[ChatService] VFS read error for {path}: {e}")
@@ -743,6 +1258,11 @@ class ChatService:
                 await self._load_history_from_group_messages()
                 return
 
+            # F3：DB 会话只做「短用」——查完就关，**不在 with 里 await**。
+            # 原实现把 WeChat 回退读取（`await`）放在 `with get_session()` 内，
+            # 等待期间一直占着连接池的一条连接；后台/并发一多就会排队到
+            # pool_timeout（实测 30s），表现为「发出去 30s 没 token」。
+            history: Optional[List[Dict[str, Any]]] = None
             with get_session() as db:
                 query = db.query(ChatHistory).filter(
                     ChatHistory.user_id == int(self.user_id),
@@ -756,7 +1276,7 @@ class ChatService:
 
                 records = query.order_by(ChatHistory.created_at.asc()).limit(200).all()
                 if records:
-                    history: List[Dict[str, Any]] = []
+                    history = []
                     for r in records:
                         # 加载 tool 字段（仅在新版（带 tool_call_id 等）记录时使用）
                         if getattr(r, "tool_call_id", None) or getattr(r, "tool_name", None):
@@ -772,10 +1292,14 @@ class ChatService:
                                 "role": r.role,
                                 "content": r.content or "",
                             })
-                    self.context.history = history
-                elif self.channel == "wechat":
-                    # 过渡期 fallback：ChatHistory 尚无数据，从 WeChatMessage 读取
-                    await self._load_history_from_wechat_messages(db)
+            if history is not None:
+                self.context.history = history
+            elif self.channel == "wechat":
+                # 过渡期 fallback：ChatHistory 尚无数据，从 WeChatMessage 读取。
+                # 用**新的短会话**，与上面的查询会话完全分开；本函数是纯同步
+                # DB 读取（没有 await），所以不会跨 await 持连接。
+                with get_session() as db:
+                    self._load_history_from_wechat_messages(db)
         except Exception as e:
             logger.debug(f"[ChatService] Failed to load history: {e}")
 
@@ -830,8 +1354,12 @@ class ChatService:
             logger.warning(f"[ChatService] Failed to load group history: {e}")
             self.context.history = []
 
-    async def _load_history_from_wechat_messages(self, db):
-        """WeChat 渠道过渡期 fallback：从 WeChatMessage 读取历史并转换为 ChatHistory 格式"""
+    def _load_history_from_wechat_messages(self, db):
+        """WeChat 渠道过渡期 fallback：从 WeChatMessage 读取历史并转换为 ChatHistory 格式。
+
+        F3：保持**同步**（内部没有 await）。调用方在短会话内同步调用，
+        不需要为「await 一下其实不挂起」的写法埋单。
+        """
         from models.database import WeChatBinding, WeChatMessage
         import re as _re
 
@@ -1145,6 +1673,7 @@ class ChatService:
         self,
         messages: List[Dict[str, Any]],
         structured_events: Optional[List[Dict[str, Any]]] = None,
+        tool_errors: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncGenerator[ChatEvent, None]:
         """流式调用 AI 并处理工具调用
 
@@ -1155,6 +1684,9 @@ class ChatService:
                 - {role: "assistant", content: "", tool_name, tool_args, tool_call_id} — 工具调用
                 - {role: "tool", content: str, tool_call_id, tool_name} — 工具结果
                 ChatHistory 持久化会按这些事件逐行入库，避免把工具调用/结果混入 assistant 文本。
+            tool_errors: 输出参数，收集本轮「失败的」工具结果（L-1）。
+                每项 {tool, error_code, retryable}；不改变 tool_result 事件本身，
+                供 chat() 在终止 DONE 里如实反映「工具被限流/失败」。
         """
         try:
             # 使用 AgentExecutor 进行对话（支持工具调用）
@@ -1209,11 +1741,16 @@ class ChatService:
                         "tool_args": _tc_args,
                         "tool_call_id": step.tool_call_id or "",
                     })
+                    # R3b / T05：把 provider/executor 的 stable logical call id
+                    # 透传到渠道事件（models/chat.py 的 ChatEvent 无该字段且本轮
+                    # 禁止改 models/，故走已有 metadata dict，旧客户端忽略即可）。
+                    # 只追加不删旧字段，不覆盖 Step 上的 ToolOutcome metadata。
                     yield ChatEvent(
                         type=ChatEventType.TOOL_CALL,
                         tool_name=step.tool_name,
                         tool_args=step.tool_args,
-                        content=step.content or ""
+                        content=step.content or "",
+                        metadata={"tool_call_id": step.tool_call_id or ""},
                     )
                 elif step.step_type == "tool_result":
                     # 工具结果：追加 role=tool 记录（不混入 response_text 展示给用户）
@@ -1223,15 +1760,44 @@ class ChatService:
                         "tool_name": step.tool_name,
                         "tool_call_id": step.tool_call_id or "",
                     })
+                    # L-1：记录失败工具（含被平台限流的），供终止 DONE 反映真实终态。
+                    # 只读取 executor 已给出的结构化 ToolOutcome，不重新靠字符串猜。
+                    _md = step.metadata or {}
+                    if (tool_errors is not None
+                            and _md.get("outcome_status") in ("failed", "unknown")):
+                        tool_errors.append({
+                            "tool": step.tool_name or "",
+                            "error_code": _md.get("error_code") or "tool_error",
+                            "retryable": bool(_md.get("retryable", True)),
+                        })
+                    # R3b / T05：tool_result 同样带上来源 logical call id，
+                    # 供 Web / SSE 精确对账到对应 tool_call，不另造 UUID。
                     yield ChatEvent(
                         type=ChatEventType.TOOL_RESULT,
                         tool_name=step.tool_name,
                         tool_result=step.tool_result,
-                        content=step.content or ""
+                        content=step.content or "",
+                        # L-1：把工具终态透传给渠道层（只追加字段，旧客户端忽略）。
+                        metadata={
+                            "tool_call_id": step.tool_call_id or "",
+                            "outcome_status": _md.get("outcome_status"),
+                            "error_code": _md.get("error_code"),
+                            "retryable": _md.get("retryable"),
+                        },
                     )
-                elif step.step_type == "final":
-                    # 最终响应（可能是工具超限时的提示）
-                    if step.content and step.content.strip():
+                elif step.step_type in ("error", "terminal", "final"):
+                    # T05：真正处理 error / terminal step 并向上传递；
+                    # 也不再把「带失败终态的 final」当成正常文本。
+                    _term = _terminal_outcome_from_step(step)
+                    if _term is not None:
+                        yield ChatEvent(
+                            type=ChatEventType.ERROR,
+                            error_message=step.content or "",
+                            metadata=_term,
+                        )
+                    elif (step.step_type == "final"
+                          and step.content and step.content.strip()):
+                        # 正常成功 final（如 SmartRouter direct_reply）：保持旧行为
                         response_text += step.content
                         _pending_text_buf.append(step.content)
                         yield ChatEvent(
@@ -1274,13 +1840,15 @@ class ChatService:
             logger.error(f"[ChatService] AI response error: {e}", exc_info=True)
             yield ChatEvent(
                 type=ChatEventType.ERROR,
-                error_message=str(e)
+                error_message=str(e),
+                metadata={"outcome": "failed", "error_code": "stream_exception",
+                          "retryable": True, "terminal": True}
             )
     
     def _save_conversation(self, user_input: str, response: str,
                            structured_events: Optional[List[Dict[str, Any]]] = None,
                            meta: Optional[Dict] = None,
-                           attachments: Optional[List] = None):
+                           attachments: Optional[List] = None) -> PersistenceOutcome:
         """保存对话记录到内存和数据库（V2：群聊模式双写到 GroupMessage + ChatHistory）
 
         Args:
@@ -1291,6 +1859,11 @@ class ChatService:
                 - {"role": "assistant", "content": "", "tool_name", "tool_args", "tool_call_id"} — 工具调用
                 - {"role": "tool", "content": "...", "tool_call_id", "tool_name"} — 工具结果
                 若为空，回退到旧逻辑（单条 assistant + 混入工具标记的文本）。
+
+        Returns:
+            T05：返回 PersistenceOutcome(history_persisted, error_code, error_message)。
+            DB 异常不再被吞成 None；调用方据此在 DONE.metadata 里给出真实
+            history_persisted=false。正常路径的写入行数/顺序完全不变。
         """
 
         # 保存到内存：把 user 消息和 structured_events 全部按顺序追加
@@ -1339,11 +1912,23 @@ class ChatService:
 
         # V2 群聊模式：双写 GroupMessage + ChatHistory
         if self.is_group_mode:
-            self._save_conversation_group_mode(
+            _group_ok = self._save_conversation_group_mode(
                 user_input, response, structured_events,
                 meta, attachments, _attachments_json
             )
-            return
+            return PersistenceOutcome(
+                history_persisted=bool(_group_ok),
+                error_code=None if _group_ok else "history_write_failed",
+                error_message=None if _group_ok else "群聊模式双写失败",
+            )
+
+        # R5b：classic Web 新路径 —— 同一请求 session 内、经唯一 MessageStore 边界写
+        # assistant 批的「权威聚合一条 + 逐事件必要投影」，不再自建 get_session()。
+        # 群聊已在上面返回（R5 范围明确排除群），故此处只会是单聊。
+        if getattr(self, "_message_store_active", False):
+            return self._save_conversation_message_store(
+                user_input, response, structured_events, meta,
+            )
 
         # 单聊模式：保存到数据库（ChatHistory 表）
         try:
@@ -1395,8 +1980,104 @@ class ChatService:
                     f"agent_hash={self.agent_hash}, "
                     f"structured_events={len(structured_events) if structured_events else 0}"
                 )
+            return PersistenceOutcome(history_persisted=True)
         except Exception as e:
+            # T05：不再吞异常返回 None；返回明确未持久化结果。
             logger.warning(f"[ChatService] Failed to save conversation to database: {e}")
+            return PersistenceOutcome(
+                history_persisted=False,
+                error_code="history_write_failed",
+                error_message=str(e),
+            )
+
+    def _save_conversation_message_store(
+        self,
+        user_input: str,
+        response: str,
+        structured_events: Optional[List[Dict[str, Any]]],
+        meta: Optional[Dict],
+    ) -> PersistenceOutcome:
+        """R5b：assistant 批经唯一 MessageStore 边界落库（请求 session、单一事务）。
+
+        * **权威**（``ConversationSession.messages``）：仍是**聚合一条** assistant 消息
+          （content=本轮完整回复，tool_calls 由结构化事件聚合），形状与旧路径一致。
+        * **必要投影**（``ChatHistory``）：逐结构化事件一行（assistant 文本 / 工具调用 /
+          工具结果），字段语义与旧 ``_save_conversation`` 完全一致；用户行由 web 在
+          流开始前写，**这里不再写第二行**（否则就是双写）。
+        * 失败不伪装成功：CAS 耗尽→``revision_conflict``；投影/提交失败→
+          ``history_write_failed``，两者都 ``history_persisted=False`` 且整笔回滚。
+        """
+        assistant_message_id = str(uuid.uuid4())
+        authority = [
+            MessageRecord(
+                role="assistant",
+                content=response or "",
+                tool_calls=_aggregate_tool_calls(structured_events),
+                message_id=assistant_message_id,   # 稳定 id，冲突重试复用同一 ID
+            )
+        ]
+        projections = [
+            MessageRecord(
+                role=ev.get("role", "assistant"),
+                content=ev.get("content", "") or "",
+                tool_call_id=ev.get("tool_call_id") or None,
+                tool_name=ev.get("tool_name") or None,
+                tool_args=ev.get("tool_args") or None,
+                meta=meta,
+            )
+            for ev in (structured_events or [])
+        ]
+        if not projections:
+            # 兼容旧调用：无结构化事件时，投影为「单条 assistant 行」（含工具标记文本）。
+            # 附件在旧路径挂在 user 行上（由 web 写），assistant 行不带附件 —— 保持一致。
+            projections = [
+                MessageRecord(
+                    role="assistant",
+                    content=response or "",
+                    meta=meta,
+                )
+            ]
+
+        try:
+            result = self._message_store.append_with_retry(
+                self._message_store_session_factory,
+                session=self._message_store_session,
+                session_id=self.session_id,
+                authority=authority,
+                projections=projections,
+                # 投影渠道用本渠道（classic 会话 channel 列为空，渠道在 topic 前缀）。
+                channel=self.channel,
+                max_attempts=int(getattr(self, "_message_store_max_attempts", 5)),
+            )
+        except (RevisionConflict, MessageStoreConflictExhausted) as exc:
+            # 409 领域信号：不静默覆盖，也不宣称已保存。
+            logger.warning(f"[ChatService] 会话追加 revision 冲突（未保存）: {type(exc).__name__}")
+            return PersistenceOutcome(
+                history_persisted=False,
+                error_code="revision_conflict",
+                error_message=type(exc).__name__,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 不吞成成功（含 MessageStoreError）
+            logger.warning(
+                f"[ChatService] MessageStore 写入失败（history_persisted=false）: "
+                f"{type(exc).__name__}"
+            )
+            return PersistenceOutcome(
+                history_persisted=False,
+                error_code="history_write_failed",
+                error_message=type(exc).__name__,   # 只回类名，不回显异常文本 / 凭证
+            )
+
+        logger.debug(
+            f"[ChatService] MessageStore saved: user_id={self.user_id}, "
+            f"agent_hash={self.agent_hash}, projections={len(projections)}, "
+            f"attempts={result.attempts}"
+        )
+        return PersistenceOutcome(
+            history_persisted=bool(result.history_persisted),
+            error_code=result.error_code,
+            error_message=result.error_message,
+        )
 
     def _save_conversation_group_mode(
         self,
@@ -1406,12 +2087,16 @@ class ChatService:
         meta: Optional[Dict] = None,
         attachments: Optional[List] = None,
         _attachments_json: Optional[List] = None,
-    ):
+    ) -> bool:
         """V2 群聊模式双写：GroupMessage（群可见）+ ChatHistory（个人历史）
 
         注意：
         - 工具调用结果只写 ChatHistory（个人历史），不写 GroupMessage
         - Agent 的回复写 GroupMessage 让所有群成员可见
+
+        Returns:
+            T05：返回 True 仅当双写 commit 成功；异常时返回 False，
+            由 _save_conversation 转成 history_persisted=false。
         """
         import uuid as _uuid
         try:
@@ -1512,25 +2197,34 @@ class ChatService:
                 if response:
                     try:
                         import asyncio as _aio
-                        from routers.client_ws import manager as _ws_manager
-                        push_payload = {
-                            "type": "group_message",
-                            "group_id": self.group_id,
-                            "sender_type": "agent",
-                            "sender_hash": self.agent_hash,
-                            "content": response,
-                            "timestamp": int(__import__('time').time()),
-                        }
-                        # 在事件循环中调度
-                        try:
-                            loop = _aio.get_event_loop()
-                            loop.create_task(_ws_manager.send(push_payload))
-                        except Exception:
-                            pass
+                        # R11b：只依赖通知端口；端口未注册时安全降级（不推送）。
+                        notifier = get_client_notifier()
+                        if notifier is None:
+                            logger.warning(
+                                "[ChatService] WS 通知端口未注册，跳过群消息推送 "
+                                f"group={self.group_id}"
+                            )
+                        else:
+                            push_payload = {
+                                "type": "group_message",
+                                "group_id": self.group_id,
+                                "sender_type": "agent",
+                                "sender_hash": self.agent_hash,
+                                "content": response,
+                                "timestamp": int(__import__('time').time()),
+                            }
+                            # 在事件循环中调度
+                            try:
+                                loop = _aio.get_event_loop()
+                                loop.create_task(notifier.send(push_payload))
+                            except Exception:
+                                pass
                     except Exception:
                         pass
+            return True
         except Exception as e:
             logger.warning(f"[ChatService] Group-mode save failed: {e}", exc_info=True)
+            return False
 
     async def _maybe_extract_session_memory(self):
         """后置钩子：会话记忆提取（非阻塞，后台执行）"""

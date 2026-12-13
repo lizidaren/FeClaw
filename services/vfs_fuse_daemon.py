@@ -12,6 +12,7 @@ import os
 import stat
 import errno
 import logging
+import contextvars
 from typing import Dict, Optional, Tuple
 
 from services.tool_log_service import is_tool_log_cos_key
@@ -1144,7 +1145,14 @@ def start_fuse_background(vfs, mount_dir, cache_ttl=60, cos_prefix="feclaw/",
             logger.error(f"FUSE daemon error: {e}")
 
     os.makedirs(mount_dir, exist_ok=True)
-    thread = threading.Thread(target=_run, daemon=True, name="fuse-daemon")
+    # B3: _run → trio.run(_fuse_main) → FUSE 回调内 SessionLocal()；trio Task
+    # 从当前 context 复制，故把调用方 context 带进这个 daemon 线程。
+    thread = threading.Thread(
+        target=contextvars.copy_context().run,
+        args=(_run,),
+        daemon=True,
+        name="fuse-daemon",
+    )
     thread.start()
     return thread
 
@@ -1277,9 +1285,11 @@ def fuse_health_watchdog(mount_dir: str, vfs, cache_ttl: int = 60,
 
         try:
             # 重启 FUSE 守护进程（在独立 daemon 线程中运行）
+            # B3: watchdog 重启线程同样需携带调用方 context（start_fuse_background
+            # 内部再派生 _run 线程，见本文件 :1147）。
             restart_thread = threading.Thread(
-                target=start_fuse_background,
-                args=(vfs, mount_dir, cache_ttl, cos_prefix),
+                target=contextvars.copy_context().run,
+                args=(start_fuse_background, vfs, mount_dir, cache_ttl, cos_prefix),
                 daemon=True,
                 name="fuse-daemon-restarted",
             )

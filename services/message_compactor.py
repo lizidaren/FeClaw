@@ -18,6 +18,7 @@ import math
 import logging
 import re
 import unicodedata
+import contextvars
 from datetime import datetime
 from typing import Any, List, Optional
 
@@ -878,7 +879,10 @@ file_write(path="workspace/context_backup.md", content="要保存的内容")
                 # 使用 ThreadPoolExecutor 在新线程中运行
                 import concurrent.futures
                 with concurrent.futures.ThreadPoolExecutor() as executor:
+                    # B3: asyncio.run 子线程内 LLM 摘要 → LLMStat 写；submit
+                    # 不复制 contextvars，显式把调用方 context 带进线程。
                     future = executor.submit(
+                        contextvars.copy_context().run,
                         asyncio.run,
                         self._summarize_group_async(group)
                     )

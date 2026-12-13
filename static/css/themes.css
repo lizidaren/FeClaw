@@ -187,23 +187,17 @@
     background: linear-gradient(135deg, #0d1f0d, #1a2f1a);
 }
 
-/* 系统主题跟随 */
-@media (prefers-color-scheme: light) {
-    :root:not([data-theme]) {
-        --bg-gradient-start: #f0f4f8;
-        --bg-gradient-end: #e2e8f0;
-        --bg-primary: rgba(255, 255, 255, 0.7);
-        --bg-secondary: rgba(255, 255, 255, 0.85);
-        --bg-hover: rgba(255, 255, 255, 0.95);
-        --text-primary: #1a1a2e;
-        --text-secondary: rgba(26, 26, 46, 0.8);
-        --text-muted: rgba(26, 26, 46, 0.6);
-        --text-hint: rgba(26, 26, 46, 0.4);
-        --border-subtle: rgba(26, 26, 46, 0.1);
-        --border-light: rgba(26, 26, 46, 0.15);
-        --border-strong: rgba(26, 26, 46, 0.2);
-    }
-}
+/* 系统主题跟随（已停用，勿恢复）
+ *
+ * 2026-12 产品要求：深色/浅色必须统一 —— 深色首页点进管理页不能突然变白。
+ * 原实现用 `@media (prefers-color-scheme: light)` 自动把未显式指定主题的页面
+ * 切成浅色；只要用户系统是浅色（Windows/macOS 默认），dashboard / settings /
+ * agent_configure 就会变白，与 index(#050510) / agent_chat(#0a0a1a) 割裂。
+ *
+ * 现在站内固定深色：默认值来自 base.css + theme.css。显式 `data-theme="light"`
+ * 的块保留在下方（供将来「用户主动选择浅色」使用），但没有任何页面自动设置它，
+ * 因此不会再出现"跟随系统变白"。
+ */
 
 /* 过渡效果 */
 .theme-transition,
@@ -212,3 +206,15 @@
 .theme-transition *::after {
     transition: all var(--transition-slow) !important;
 }
+
+/* 深色统一后的可访问性补丁（2026-12）
+ *
+ * 玻璃徽标带 backdrop-filter，实际底色比 token 混色更亮：
+ *   dashboard 1440 实测 #4ade80 on rgb(69,106,101) = 3.61:1 < 4.5，
+ *   换成 #a7f3d0 后 ≈5.6:1。
+ * .tag 的文字 rgba(255,255,255,.6) 压在 rgb(73,77,95) 上实测 4.23:1，
+ *   提到 .85 后 ≈5.8:1。
+ * 只改文字亮度，不动背景/尺寸/布局。
+ */
+html:not([data-theme="light"]) .glass-badge-green { color: #a7f3d0; }
+html:not([data-theme="light"]) .tag { color: rgba(255, 255, 255, 0.85); }

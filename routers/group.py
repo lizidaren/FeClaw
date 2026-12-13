@@ -17,6 +17,7 @@ from models.database import get_db, AgentProfile, SessionLocal
 from models.group import Group, GroupMember, GroupMessage
 from utils.auth import get_current_user_id
 from utils.agent_access import user_owns_agent
+from utils.csrf import csrf_protect
 from services.group_service import group_dispatch_service, GroupDispatchService
 from services.vfs.paths import GROUP_ATTACH_DIR, GROUP_SHARE_DIR, GROUP_REF_DIR
 from config import settings
@@ -190,6 +191,7 @@ async def create_group(
     body: CreateGroupRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Create a new group chat.
@@ -248,6 +250,7 @@ async def update_group(
     body: UpdateGroupRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Update group settings."""
     group = _get_group_or_404(db, group_id, user_id)
@@ -278,6 +281,7 @@ async def delete_group(
     group_id: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Soft-delete a group (owner only)."""
     group = _get_group_or_404(db, group_id, user_id)
@@ -313,6 +317,7 @@ async def add_member(
     body: AddMemberRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Add an agent member to a group (owner only)."""
     group = _get_group_or_404(db, group_id, user_id)
@@ -338,6 +343,7 @@ async def remove_member(
     agent_hash: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Remove an agent member from a group (owner only)."""
     group = _get_group_or_404(db, group_id, user_id)
@@ -380,6 +386,7 @@ async def send_message(
     body: SendMessageRequest,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """
     Send a message to a group (from user channel).
@@ -682,6 +689,7 @@ async def delete_group_moment(
     moment_id: str,
     user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Delete a moment (owner of the group only)."""
     _get_group_or_404(db, group_id, user_id)

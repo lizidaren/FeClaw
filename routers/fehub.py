@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from models.database import get_db, AgentProfile
 from models.fehub import FePublish, AppData
 from utils.auth import get_current_user_id
+from utils.csrf import csrf_protect
 from utils.agent_access import agent_belongs_to_user
 from services.fehub_service import FeHubService
 from config import settings
@@ -164,6 +165,7 @@ async def set_app_data(
     request: Request,
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user_id),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Set a single key-value pair in app data store."""
     # app_id format: agent_hash-tag
@@ -223,6 +225,7 @@ async def delete_app_data(
     prefix: Optional[str] = Query(None, description="Delete all keys with prefix"),
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user_id),
+    _csrf: None = Depends(csrf_protect),
 ):
     """Delete app data. Use key= for single key, prefix= for all matching keys."""
     parts = app_id.rsplit("-", 1)

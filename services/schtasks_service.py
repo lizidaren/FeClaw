@@ -4,6 +4,7 @@
 
 import logging
 import threading
+import contextvars
 from datetime import datetime
 from typing import Dict, Any, Optional
 
@@ -117,7 +118,13 @@ class SchtasksService:
             except Exception as e:
                 task_exception = str(e)
 
-        thread = threading.Thread(target=run_task)
+        # B3 预留（当前死路径：execute_heartbeat_tasks 全仓 0 调用，恢复时激活）：
+        # 若接回 schtasks，run_task → _execute_single_task 内有 SessionLocal()；
+        # 显式携带调用方 context，不改变现有行为（未声称已验证活跃流量）。
+        thread = threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(run_task,),
+        )
         thread.daemon = True
         thread.start()
         thread.join(timeout=self.task_timeout)

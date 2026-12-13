@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% if setup_done %}系统配置摘要 - FeClaw{% else %}配置向导 - FeClaw{% endif %}</title>
     <link rel="stylesheet" href="/static/css/setup.css">
+    {# T18a：/setup/* 写端点与其它写接口同一 CSRF 依赖；向导页也必须注入双提交头 #}
+    <script src="/static/js/token-sync.js"></script>
     <script>
         // 冷启动：从 URL 读取 token。正常启动时 token 为空，跳到 /login。
         // setup_done 时跳过 token 跳走逻辑（已配置完成允许匿名访问 summary）
@@ -26,8 +28,8 @@
     <div id="no-token-guard" style="display:none;position:fixed;inset:0;background:#050510;color:#e0e0e0;align-items:center;justify-content:center;text-align:center;padding:24px;font-family:sans-serif;">
         <div>
             <h1 style="font-size:1.8em;background:linear-gradient(135deg,#667eea,#764ba2);-webkit-background-clip:text;-webkit-text-fill-color:transparent;margin-bottom:16px;">FeClaw</h1>
-            <p style="color:#888;margin-bottom:8px;">缺少 setup token</p>
-            <p style="color:#666;font-size:0.9em;">如果是首次启动，请从启动终端复制带 token 的 URL。</p>
+            <p style="color:#9a9aab;margin-bottom:8px;">缺少 setup token</p>
+            <p style="color:#9a9aab;font-size:0.9em;">如果是首次启动，请从启动终端复制带 token 的 URL。</p>
         </div>
     </div>
 

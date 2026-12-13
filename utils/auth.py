@@ -13,6 +13,7 @@ import uuid
 import json
 import calendar
 import logging
+import asyncio
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 from fastapi import Depends, HTTPException, status
@@ -117,6 +118,31 @@ def verify_password(password: str, password_hash: str, salt: str = "") -> bool:
 def needs_rehash(password_hash: str) -> bool:
     """判断是否需要把 legacy hash 升级到 bcrypt。"""
     return password_hash.startswith(_LEGACY_PREFIX)
+
+
+# === L-3：bcrypt 不得在事件循环线程里同步跑 =================================
+#
+# 真机实测（crash-recheck U-4 实测 A）：620 个**合法**注册耗时 126.5s
+# （≈4.9 次/秒、每条 ≈204ms），注册被完全串行化 —— 因为 bcrypt(cost=12)
+# 直接跑在事件循环线程里：一个请求哈希期间，其它请求（含 /health）全都排队。
+# 直接后果是任何 60s 窗口内最多约 300 次注册，配置的
+# `RATE_LIMIT_REGISTER_ATTEMPTS=500` 永远打不到，限流阈值形同虚设。
+#
+# 这里只新增 **async 入口**，同步函数逐字不变（脚本 / 同步调用点 / 既有测试
+# 不受影响）。bcrypt 的 C 实现在哈希期间释放 GIL，因此线程池在多核上是真并行；
+# 单核机器也不会更差（等价串行，但不阻塞事件循环）。
+
+async def hash_password_async(password: str, salt: str = "") -> str:
+    """`hash_password` 的线程池版本（不阻塞事件循环）。"""
+    return await asyncio.to_thread(hash_password, password, salt)
+
+
+async def verify_password_async(password: str, password_hash: str,
+                                 salt: str = "") -> bool:
+    """`verify_password` 的线程池版本（密码校验语义 / 错误返回完全一致）。"""
+    if not password_hash:
+        return False
+    return await asyncio.to_thread(verify_password, password, password_hash, salt)
 
 
 # ==========================================

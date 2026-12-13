@@ -16,6 +16,8 @@ import signal
 import logging
 import threading
 import subprocess
+import contextvars
+import tempfile
 from typing import Dict, List, Set
 
 from config import settings
@@ -40,6 +42,22 @@ from .network_isolation import NetworkIsolationManager
 # Q21/M13：沙箱单流输出上限（结果边界截断；完整流式封顶见报告残余项）
 _MAX_OUTPUT_CHARS = 1_000_000
 
+
+class _ConcurrencyLimitExceeded(ExecResult):
+    """并发槽位已满的拒绝结果（L-1）。
+
+    继承 :class:`ExecResult` 保持**向后兼容**：`stdout/stderr/exit_code/sandbox_id`
+    一个都不变（旧客户端、旧调用点、旧断言照旧）。新增的只有机器可读的
+    ``error_code`` —— 此前唯一的信号是中文 stderr 文本，于是
+    `/api/sandbox/execute` 把「平台限流、可重试」当成 HTTP 200 + exit_code=1
+    的「代码执行失败」返回，chat 层也因此把整个 run 记成 succeeded。
+
+    三个并发拒绝点（``exec_code`` / ``_exec_bash_via_sandbox`` /
+    ``start_background_task``）统一用它，避免同一语义三种写法。
+    """
+
+    error_code = "sandbox_concurrency_limit"
+
 # T03a：`signal.SIGSYS` 只在 Linux 存在。Windows 上访问它会 AttributeError ——
 # 而这行在 `_make_result()` 的错误报告路径里，等于「沙箱刚被杀，汇报结果时自己
 # 又崩一次」，上层只能看到 500 而不是真实原因。用常量兜住平台差异（31 是 Linux
@@ -62,6 +80,272 @@ _BWRAP_MIN_ENV = {
 from .tool_log_service import is_tool_log_cos_key
 
 logger = logging.getLogger(__name__)
+
+
+def _vfs_uds_bind_opts() -> List[str]:
+    """UDS 模式下把 VFS socket bind 进沙箱（socket 必须真实存在才加）。
+
+    seccomp 只放行 AF_UNIX，且沙箱 netns 里没有宿主端口 —— 沙箱内的
+    VFSBootstrap 只能走同进程 UDS listener。FUSE 分支不受影响。
+    """
+    try:
+        from services.vfs_uds_server import get_active_uds_path
+
+        path = get_active_uds_path()
+    except Exception:  # noqa: BLE001 - UDS 模块异常不能拖垮 bwrap 构建
+        return []
+    if path and os.path.exists(path):
+        return ["--bind", path, path]
+    return []
+
+
+def _vfs_uds_path_for_bootstrap() -> str:
+    """注入 bootstrap 的 UDS 路径；listener 不可用时返回配置候选路径，
+    让沙箱内报出明确的「UDS socket 缺失」错误（而不是静默退回 TCP）。"""
+    try:
+        from services.vfs_uds_server import get_sandbox_uds_path
+
+        return get_sandbox_uds_path()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _restrict_script_permissions(path: str) -> None:
+    """注入脚本含 sandbox token，尽量收紧为 0600；失败只告警（平台/测试桩）。"""
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        logger.warning("[Sandbox] chmod 0600 %s 失败: %s", path, exc)
+
+
+# ============================================================================
+# E-9：每个用户的 VFS 磁盘缓存目录必须「首次就能用」
+# ============================================================================
+#
+# 真机：新账号第一次调用工具报 ``Permission denied: '/tmp/vfs-cache/<uid>/'``，
+# 重试即好。根因方向是目录「已存在但属主/权限不对」（上一次部署用另一个账号创建 /
+# 创建竞态 / umask 收紧）：``DiskCache.__init__`` 的
+# ``os.makedirs(path, exist_ok=True)`` 只保证存在、不修复属主权限，等真正写缓存才炸。
+# 这里在建目录后显式收敛属主/权限，用 probe 文件**真实验证**可写；修不好（无权限改
+# 别人的目录）就退到 ``tempfile.mkdtemp`` 语义的独立目录，保证首次调用不失败。
+_VFS_CACHE_PARENT = "/tmp/vfs-cache"
+_VFS_CACHE_DIR_MODE = 0o700
+_vfs_cache_lock = threading.Lock()
+_vfs_cache_overrides: Dict[str, str] = {}
+
+
+def _safe_path_component(value) -> str:
+    """把 user_id 收敛成安全的单段目录名（不允许分隔符 / 空值）。"""
+    text = re.sub(r"[^A-Za-z0-9_.-]", "_", str(value))
+    return (text or "user")[:64]
+
+
+def _dir_writable(path: str) -> bool:
+    """真实写一个 probe 文件验证目录可写（比 os.access 可靠，Windows 也适用）。"""
+    try:
+        fd, probe = tempfile.mkstemp(prefix=".feclaw-writable-", dir=path)
+    except OSError:
+        return False
+    try:
+        os.close(fd)
+        os.unlink(probe)
+    except OSError:
+        return False
+    return True
+
+
+def _repair_cache_dir(path: str) -> None:
+    """把已存在但属主/权限不对的目录收敛到「服务账号 0700」（best-effort）。
+
+    非 root 改不了别人的目录时这里会静默失败；真正的可用性由 probe 判定，
+    修不好由 :func:`_ensure_user_cache_root` 走降级目录。
+    """
+    try:
+        if not os.path.isdir(path):
+            return
+        st = os.stat(path)
+    except OSError:
+        return
+    # 属主不是当前服务账号时，只有 root 能 chown 回来；失败继续试 chmod。
+    if hasattr(os, "chown") and hasattr(os, "geteuid") and hasattr(os, "getegid"):
+        try:
+            if st.st_uid != os.geteuid():
+                os.chown(path, os.geteuid(), os.getegid())
+        except OSError:
+            pass
+    try:
+        os.chmod(path, _VFS_CACHE_DIR_MODE)
+    except OSError:
+        pass
+
+
+def _ensure_user_cache_root(user_id) -> str:
+    """返回一个**首次访问就能写**的 per-user VFS 缓存目录（E-9）。
+
+    语义：优先稳定路径 ``/tmp/vfs-cache/<uid>/``（创建后修复属主/权限并 probe
+    可写）；该路径修不好时退到 ``tempfile.mkdtemp`` 独立目录，同进程内按 uid
+    复用，避免每次首调都换目录。返回的路径保证存在且当前账号可写。
+    """
+    key = str(user_id)
+    with _vfs_cache_lock:
+        cached = _vfs_cache_overrides.get(key)
+    if cached and _dir_writable(cached):
+        return cached
+
+    primary = f"{_VFS_CACHE_PARENT}/{key}/"
+    try:
+        os.makedirs(primary, mode=_VFS_CACHE_DIR_MODE, exist_ok=True)
+        _repair_cache_dir(primary)
+        if _dir_writable(primary):
+            return primary
+        logger.warning(
+            "[Sandbox] VFS 缓存目录不可写（属主/权限不匹配），降级到临时目录: %s",
+            primary,
+        )
+    except OSError as exc:
+        logger.warning(
+            "[Sandbox] VFS 缓存目录创建失败 uid=%s: %s；降级到临时目录",
+            key, exc,
+        )
+
+    fallback = tempfile.mkdtemp(prefix=f"vfs-cache-{_safe_path_component(key)}-")
+    _repair_cache_dir(fallback)
+    with _vfs_cache_lock:
+        _vfs_cache_overrides[key] = fallback
+    return fallback
+
+
+# ============================================================================
+# T07 / R6：受管理进程登记（取消后必须能证明“没有残留写进程”）
+# ============================================================================
+#
+# 只用于**能确认停止**的进程（后台 python 任务等 Popen 句柄）。同步
+# `subprocess.run`（前台沙箱执行）不可取消：它在线程里阻塞，取消线程 ≠ 停止进程，
+# 这种路径**不登记**，调用方只能标 unknown，不得宣称 cancelled。
+#
+# 归属：进程登记时默认取当前 run 账本的 run_id（contextvar），保证取消父 run 时
+# 能找到它；没有 run 上下文时 run_id=None，只能由显式 task_id 停止。
+
+class ManagedProcessRegistry:
+    """按 run_id 登记/终止受管理进程，终止结果区分 confirmed / unknown。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries: Dict[str, dict] = {}
+
+    def register(self, process, *, run_id=None, label: str = "") -> str:
+        handle = uuid.uuid4().hex[:12]
+        if run_id is None:
+            try:
+                from services.execution_policy import current_budget_ledger
+                ledger = current_budget_ledger()
+                run_id = ledger.run_id if ledger is not None else None
+            except Exception:
+                run_id = None
+        entry = {
+            "handle": handle,
+            "process": process,
+            "run_id": run_id,
+            "label": label,
+            "started_at": time.time(),
+        }
+        with self._lock:
+            self._entries[handle] = entry
+        try:
+            setattr(process, "_feclaw_managed_handle", handle)
+        except Exception:
+            pass
+        return handle
+
+    def unregister(self, handle: str) -> bool:
+        with self._lock:
+            return self._entries.pop(handle, None) is not None
+
+    def unregister_process(self, process) -> bool:
+        with self._lock:
+            for handle, entry in list(self._entries.items()):
+                if entry["process"] is process:
+                    self._entries.pop(handle, None)
+                    return True
+        return False
+
+    def terminate_for_run(self, run_id, *, timeout: float = 5.0) -> dict:
+        """终止归属 run_id 的受管理进程，逐个确认；确认不了就报 unknown。"""
+        if run_id is None:
+            return {
+                "run_id": None, "confirmed": [], "unknown": [],
+                "confirmed_count": 0, "unknown_count": 0,
+                "outcome": "unknown", "reason": "missing_run_id",
+            }
+        with self._lock:
+            entries = [e for e in self._entries.values() if e["run_id"] == run_id]
+        confirmed, unknown = [], []
+        for entry in entries:
+            process = entry["process"]
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        try:
+                            process.wait(timeout=timeout)
+                        except subprocess.TimeoutExpired:
+                            unknown.append(entry["handle"])
+                            continue
+                confirmed.append(entry["handle"])
+                self.unregister(entry["handle"])
+            except Exception:
+                # 终止失败：只有 poll() 明确非 None 才算确认停止
+                try:
+                    if process.poll() is not None:
+                        confirmed.append(entry["handle"])
+                        self.unregister(entry["handle"])
+                    else:
+                        unknown.append(entry["handle"])
+                except Exception:
+                    unknown.append(entry["handle"])
+        return {
+            "run_id": run_id,
+            "confirmed": confirmed,
+            "unknown": unknown,
+            "confirmed_count": len(confirmed),
+            "unknown_count": len(unknown),
+            "outcome": "cancelled" if not unknown else "unknown",
+        }
+
+    def snapshot(self) -> List[dict]:
+        with self._lock:
+            return [
+                {
+                    "handle": entry["handle"],
+                    "run_id": entry["run_id"],
+                    "label": entry["label"],
+                    "started_at": entry["started_at"],
+                }
+                for entry in self._entries.values()
+            ]
+
+
+_managed_processes = ManagedProcessRegistry()
+
+
+def register_managed_process(process, *, run_id=None, label: str = "") -> str:
+    return _managed_processes.register(process, run_id=run_id, label=label)
+
+
+def unregister_managed_process(handle: str) -> bool:
+    return _managed_processes.unregister(handle)
+
+
+def terminate_managed_processes_for_run(run_id, *, timeout: float = 5.0) -> dict:
+    """R6 取消清理入口：返回 confirmed/unknown，调用方据此决定 cancelled/unknown。"""
+    return _managed_processes.terminate_for_run(run_id, timeout=timeout)
+
+
+def managed_process_snapshot() -> List[dict]:
+    return _managed_processes.snapshot()
 
 
 # ============================================================================
@@ -101,7 +385,10 @@ class SandboxManager:
 
         # 缓存层
         self.mem_cache = MemoryCache(max_size_mb=64)
-        self.disk_cache = DiskCache(path=f"/tmp/vfs-cache/{user_id}/", max_size_mb=512)
+        # E-9：首调即保证目录存在、属主/权限正确且真实可写；修不好则 mkdtemp 降级。
+        self.disk_cache = DiskCache(
+            path=_ensure_user_cache_root(self.user_id), max_size_mb=512
+        )
         self.meta_cache = MetadataCache(ttl_seconds=60)
 
         # 速率限制器
@@ -175,7 +462,8 @@ class SandboxManager:
 
         # 3. 检查全局并发限制
         if not _global_concurrency_limiter.acquire(sandbox_id):
-            return ExecResult(
+            # L-1：并发拒绝 ≠ 代码执行失败 —— 用带 error_code 的类型让路由能回 429。
+            return _ConcurrencyLimitExceeded(
                 stdout="",
                 stderr=f"Error: 沙箱并发已达上限 ({_global_concurrency_limiter.max_concurrent})，请稍后重试",
                 exit_code=1,
@@ -208,7 +496,8 @@ class SandboxManager:
                     user_id=self.user_id,
                     agent_hash=self.agent_hash,
                     max_file_size=settings.SANDBOX_MAX_FILE_SIZE,
-                    sandbox_token=sandbox_token
+                    sandbox_token=sandbox_token,
+                    vfs_uds_path=_vfs_uds_path_for_bootstrap(),
                 )
                 full_code = bootstrap + "\n\n" + SECCOMP_SETUP_CODE_SHORT + "\n\n# === User Code ===\n" + code
 
@@ -324,7 +613,7 @@ class SandboxManager:
             timeout = 30
 
         if not _global_concurrency_limiter.acquire(sandbox_id):
-            return ExecResult(
+            return _ConcurrencyLimitExceeded(
                 stdout="", stderr="Error: sandbox concurrency limit reached",
                 exit_code=1, sandbox_id=sandbox_id
             )
@@ -601,6 +890,8 @@ class SandboxManager:
             os.makedirs(os.path.dirname(script_path), exist_ok=True)
             with open(script_path, "w", encoding="utf-8") as f:
                 f.write(code)
+            # 注入脚本含 sandbox token（可调用 VFS API），不能给宿主其它用户读
+            _restrict_script_permissions(script_path)
 
             # 构建 bwrap 命令
             bwrap_cmd = self._build_bwrap_command(script_path, timeout, cwd)
@@ -676,7 +967,13 @@ class SandboxManager:
             _py_mounts.add(os.path.dirname(_py_lib))
 
         opts = [
-            "bwrap", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+            # 2026-12-06 红队：显式 unshare-user。bwrap 以非 root 运行时默认会建
+            # userns，但以 root 运行时**不会**——那样沙箱内就是宿主 root + 全部
+            # capability（实测 CapEff=000001ffffffffff，可 mount、可 setrlimit
+            # 解除全部资源限制）。显式声明后与运行身份无关，始终进 userns。
+            # 配套：main.py 默认拒绝 root 启动（FECLAW_ALLOW_ROOT=1 才放行）。
+            "bwrap", "--unshare-user",
+            "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--unshare-cgroup", "--die-with-parent",
             # Q20/H6：清空继承自服务端的全部环境变量（含 JWT_SECRET / DB 口令 / API Key）。
             # 注意：--clearenv 需要 bwrap ≥0.5，本机 0.4.0 不支持 —— 改由
@@ -727,6 +1024,10 @@ class SandboxManager:
             self._ensure_sandbox_fuse()
             opts += ["--bind", self._get_fuse_bind_source(), "/workspace"]
             # FECLAW_USE_FUSE 改由 _build_sandbox_env() 统一注入（env -i 白名单）
+        else:
+            # 非 FUSE 模式：把同进程 VFS UDS listener 的 socket bind 进沙箱。
+            # 沙箱内 seccomp 只放行 AF_UNIX；bootstrap 的 httpx 走 UDS。
+            opts += _vfs_uds_bind_opts()
 
         # /public 只读挂载（独立于 workspace，只要全局 FUSE 存活即可）
         if _global_fuse_ok:
@@ -844,7 +1145,8 @@ class SandboxManager:
                     user_id=self.user_id,
                     agent_hash=self.agent_hash,
                     max_file_size=settings.SANDBOX_MAX_FILE_SIZE,
-                    sandbox_token=sandbox_token
+                    sandbox_token=sandbox_token,
+                    vfs_uds_path=_vfs_uds_path_for_bootstrap(),
                 )
                 full_code = bootstrap + "\n\n" + SECCOMP_SETUP_CODE_SHORT + "\n\n# === Background Task ===\n" + code
 
@@ -852,6 +1154,8 @@ class SandboxManager:
             os.makedirs(os.path.dirname(script_path), exist_ok=True)
             with open(script_path, "w", encoding="utf-8") as f:
                 f.write(full_code)
+            # 注入脚本含 sandbox token（可调用 VFS API），不能给宿主其它用户读
+            _restrict_script_permissions(script_path)
 
             # Q20/H4：与前台同构 —— 走 bwrap（含 env -i 白名单 + netns 前缀）
             bwrap_cmd = self._build_bwrap_command(script_path, None)
@@ -865,6 +1169,13 @@ class SandboxManager:
             )
 
             task = BackgroundTask(id=task_id, name=name, process=process, port=port, sandbox_token=sandbox_token)
+            # T07：登记受管理进程（归属当前 run），取消父任务时可确认终止。
+            try:
+                task._managed_handle = register_managed_process(
+                    process, label=f"background:{task_id}")
+            except Exception as _me:  # 登记失败不得阻断启动
+                task._managed_handle = ""
+                logger.warning("[Sandbox] managed process register failed: %s", _me)
 
             # 启动输出读取线程
             def _read_output(stream, buffer, prefix=""):
@@ -886,8 +1197,12 @@ class SandboxManager:
             # Q21/M14：任务**自然结束**（进程退出）时释放并发槽 + 注销 token。
             # 原实现只在 stop_background 里释放 —— 任务自然结束后槽位永久泄漏，
             # 5 个槽位被耗尽即平台级 DoS。reaper 只在任务仍被追踪时动手。
+            # B3: _reap_background → _release_background_slot → concurrency.py
+            # DELETE SandboxToken（SessionLocal 写），需携带调用方 context。
             threading.Thread(
-                target=self._reap_background, args=(task_id, process), daemon=True
+                target=contextvars.copy_context().run,
+                args=(self._reap_background, task_id, process),
+                daemon=True,
             ).start()
 
             self._background_tasks[task_id] = task
@@ -909,6 +1224,7 @@ class SandboxManager:
         t = self._background_tasks.get(task_id)
         if t is not None and t.process is process:
             t.status = "exited"
+            _managed_processes.unregister_process(process)
             self._release_background_slot(task_id, t)
             logger.info(f"[Sandbox] Background task {task_id} exited, slot released")
 
@@ -948,6 +1264,7 @@ class SandboxManager:
                     task.process.wait()
 
             del self._background_tasks[task_id]
+            _managed_processes.unregister_process(task.process)
             self._release_background_slot(task_id, task)
             logger.info(f"[Sandbox] Stopped background task {task_id}")
             return True
