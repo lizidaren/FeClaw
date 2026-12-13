@@ -324,6 +324,10 @@ class Settings(BaseSettings):
     # 注册时勾选同意后写入 users.agreement_version；修改协议文本时同步改这里。
     AGREEMENT_VERSION: str = "2026-12-13"
 
+    # ─── 数据出境单独同意（Part 1.6）────────────────────────────────
+    # 调用海外模型前的单独同意版本；写入 users.cross_border_consent_version。
+    CROSS_BORDER_CONSENT_VERSION: str = "2026-12-13"
+
     # ─── CSRF / Origin（T18a）──────────────────────────────────────
     # 总开关。关闭只应用于「已确认所有客户端都是非浏览器」的场景。
     CSRF_ENABLED: bool = True

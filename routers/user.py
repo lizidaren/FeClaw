@@ -925,8 +925,9 @@ async def register_user(
             "csrf_token": csrf_token,
             # 兼容字段：未升级的移动端/桌面端仍可从这里取 token（一次性过渡）
             "token": token,
-            # 学生认证（Part 1）：注册成功后前端跳转到认证页（页面 Part 2 用）
-            "redirect": "/verify-student",
+            # 学生认证（Part 1）：注册后先询问数据出境单独同意，再进入认证页
+            # （同意/拒绝页在 Part 2；本字段只记录同意，不做模型路由）。
+            "redirect": "/onboarding/cross-border",
         })
         set_session_cookie(resp, token, request)
         set_csrf_cookie(resp, csrf_token, request)
@@ -1177,6 +1178,55 @@ async def change_password(
     set_session_cookie(resp, new_token, request)
     set_csrf_cookie(resp, csrf_token, request)
     return resp
+
+
+# ==========================================
+# 数据出境单独同意（Part 1.6）
+# ==========================================
+
+class CrossBorderConsentRequest(BaseModel):
+    accepted: bool
+
+
+def _cross_border_consent_status(user: User) -> dict:
+    """把三列（NULL/True/False）归一成前端可判定的状态。"""
+    if user.cross_border_consent is None:
+        status = "unset"
+    else:
+        status = "accepted" if bool(user.cross_border_consent) else "declined"
+    accepted_at = user.cross_border_consent_at
+    return {
+        "status": status,
+        "version": user.cross_border_consent_version,
+        "accepted_at": accepted_at.isoformat() if accepted_at else None,
+    }
+
+
+@router.get("/cross-border-consent")
+async def get_cross_border_consent(user: User = Depends(get_current_user)):
+    """查询当前用户的数据出境同意状态（未询问为 ``unset``）。"""
+    return _cross_border_consent_status(user)
+
+
+@router.post("/cross-border-consent")
+async def set_cross_border_consent(
+    body: CrossBorderConsentRequest,
+    user: User = Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+    db: Session = Depends(get_db),
+):
+    """记录同意/拒绝（登录 + CSRF）。
+
+    - 参数顺序有意为之：``get_current_user`` 在 ``csrf_protect`` 之前，
+      匿名请求得 401（不是 403），与既有路由口径一致。
+    - 允许之后再次调用覆盖（设置页用）；拒绝不影响使用，只是不使用海外模型。
+    """
+    user.cross_border_consent = bool(body.accepted)
+    user.cross_border_consent_version = settings.CROSS_BORDER_CONSENT_VERSION
+    user.cross_border_consent_at = datetime.utcnow()
+    db.commit()
+    db.refresh(user)
+    return _cross_border_consent_status(user)
 
 # ==========================================
 # Desktop API (Phase 4a)

@@ -8,10 +8,12 @@
     python scripts/migrate_student_verification.py --plan --database-url sqlite:///./tmp.db
 
 只做 expand：建 3 张新表（invite_codes / student_verifications /
-student_verification_attempts）+ 给 ``users`` 补 6 列 + 唯一索引（student_no）。
+student_verification_attempts）+ 给 ``users`` 补 9 列 + 唯一索引（student_no）。
 **不 DROP、不回填、不改旧列**。MySQL / SQLite 均可；缺表/缺列才动。
 
 账号级协议字段 ``agreement_version`` / ``agreement_accepted_at`` 在此一并补齐；
+数据出境单独同意 ``cross_border_consent`` / ``_version`` / ``_at`` 亦在此补齐
+（Part 1.6；NULL=未询问，只记录同意，不做模型路由）。
 旧库若残留 ``users.privacy_consent_at`` 不主动 DROP（开发库手工处理即可），
 逐次认证同意仍在 ``student_verifications.privacy_consent_at``。
 
@@ -47,6 +49,10 @@ USERS_COLUMNS = (
     # 账号级协议同意（Part 1.5）：版本号 + 同意时间。
     ("agreement_version", "VARCHAR(32) NULL"),
     ("agreement_accepted_at", "DATETIME NULL"),
+    # 数据出境单独同意（Part 1.6）：NULL=未询问；1=同意；0=拒绝。
+    ("cross_border_consent", "BOOLEAN NULL"),
+    ("cross_border_consent_version", "VARCHAR(32) NULL"),
+    ("cross_border_consent_at", "DATETIME NULL"),
 )
 
 # users.student_no 唯一索引（一个学号只能绑一个账号；NULL 不参与唯一性）。

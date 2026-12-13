@@ -55,12 +55,15 @@ def test_plan_is_read_only(_mod, sqlite_engine):
     from sqlalchemy import inspect
 
     rows = _mod.plan(sqlite_engine)
-    # 全新库：3 表 pending、6 列 pending、唯一索引 pending
+    # 全新库：3 表 pending、9 列 pending、唯一索引 pending
     states = _states(rows)
     assert states["create_table.invite_codes"] == "pending"
     assert states["add_column.users.student_verified"] == "pending"
     assert states["add_column.users.agreement_version"] == "pending"
     assert states["add_column.users.agreement_accepted_at"] == "pending"
+    assert states["add_column.users.cross_border_consent"] == "pending"
+    assert states["add_column.users.cross_border_consent_version"] == "pending"
+    assert states["add_column.users.cross_border_consent_at"] == "pending"
     assert states["add_index.uq_users_student_no"] == "pending"
     # 账号级 privacy_consent_at 已从 users 迁移清单移除（逐次认证同意留在
     # student_verifications 表，不迁移 users 列）
@@ -82,6 +85,9 @@ def test_apply_is_idempotent(_mod, sqlite_engine):
     assert "users.student_no" in first["columns_added"]
     assert "users.agreement_version" in first["columns_added"]
     assert "users.agreement_accepted_at" in first["columns_added"]
+    assert "users.cross_border_consent" in first["columns_added"]
+    assert "users.cross_border_consent_version" in first["columns_added"]
+    assert "users.cross_border_consent_at" in first["columns_added"]
     assert "users.privacy_consent_at" not in first["columns_added"]
     assert "uq_users_student_no" in first["indexes_created"]
 

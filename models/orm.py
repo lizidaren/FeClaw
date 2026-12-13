@@ -73,6 +73,12 @@ class User(Base):
     # student_verifications.privacy_consent_at（两张表语义独立，互不复用）。
     agreement_version = Column(String(32), nullable=True)
     agreement_accepted_at = Column(DateTime, nullable=True)
+    # 数据出境单独同意（Part 1.6）：可能调用海外模型 ⇒ PIPL 要求单独同意，
+    # 不能并入总协议。NULL=未询问；True=同意；False=拒绝（拒绝不影响使用，
+    # 只是不使用海外模型 —— 本字段只记录同意，不做路由）。
+    cross_border_consent = Column(Boolean, nullable=True)
+    cross_border_consent_version = Column(String(32), nullable=True)
+    cross_border_consent_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # 关系
