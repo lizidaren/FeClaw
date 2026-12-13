@@ -83,10 +83,10 @@
             <button class="btn btn-primary" onclick="verifyTOTP()" id="loginBtn">验证并登录</button>
         </div>
 
-        <div class="divider" id="loginDivider" style="{{ 'display:none' if oauth_enabled else '' }}">
+        <div class="divider" id="loginDivider" style="{{ 'display:none' if not oauth_enabled else '' }}">
             <span class="divider-text">其他方式</span>
         </div>
-        <button class="btn btn-secondary" id="switchBtn" onclick="window.location.href='{{ oauth_login_url }}'" style="{{ 'display:none' if oauth_enabled else '' }}">
+        <button class="btn btn-secondary" id="switchBtn" onclick="window.location.href='{{ oauth_login_url }}'" style="{{ 'display:none' if not oauth_enabled else '' }}">
             使用 {{ oauth_provider_name }} 登录
         </button>
 
