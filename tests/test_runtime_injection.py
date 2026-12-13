@@ -42,10 +42,12 @@ import pytest
 # T-1 删除重复且已坏的 `/api/workspace/totp/{generate,verify}` ⇒ normal 288 → 286；
 # FIX-B 有意新增 GET /api/totp/me（Agent 作用域 TOTP 会话的页面探测，routers/totp.py）
 # ⇒ normal 286 → 287；
+# 学生认证（Part 1）有意新增 POST /api/student-verification + GET
+# /api/student-verification/status ⇒ normal 287 → 289；
 # cold 仍 17、指纹不变。这里固定的是**精确新值**，不是「任意数量都通过」。
-_NORMAL_ROUTE_COUNT = 287
+_NORMAL_ROUTE_COUNT = 289
 _COLD_ROUTE_COUNT = 17
-_NORMAL_FINGERPRINT = "ecb3d4ed56241b4689ec882bf4d97b7ecb90d498c73464d7c7c94ba7f2974884"
+_NORMAL_FINGERPRINT = "25dc1a23d1b0ba11eef9217c60611febc8c767142c0762ea19c27ce0b2b785ee"
 _COLD_FINGERPRINT = "52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f"
 _EXPECTED_TOOL_COUNT = 63
 

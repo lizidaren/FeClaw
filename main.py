@@ -93,6 +93,7 @@ from routers.agent_config_ui import router as agent_config_ui_router
 from routers.agent_config import router as agent_config_router
 from routers.agent_config_chat import router as agent_config_chat_router
 from routers.user import router as user_router
+from routers.student_verification import router as student_verification_router  # 学生认证（Part 1）
 from routers.admin import router as admin_router
 from routers.admin_panel import router as admin_panel_router
 from routers.group import router as group_router
@@ -423,10 +424,24 @@ async def lifespan(app: FastAPI):
                 logger.warning(f"Periodic tool log cleanup failed: {e}")
             await asyncio.sleep(86400)  # 每天
 
+    # 学生认证自动重试（Part 1）：每 5 分钟跑一次，找 pending 且到期的记录重试。
+    # 只在 normal 模式启动（本协程定义在 start_background_tasks 守卫之后，测试 app 不进入）。
+    async def periodic_student_verification_retry():
+        while True:
+            await asyncio.sleep(300)  # 每 5 分钟
+            try:
+                from services.student_verification_retry import retry_due
+                processed = await retry_due(limit=10)
+                if processed:
+                    logger.info("[StudentVerify] retried %s due verification(s)", processed)
+            except Exception as e:
+                logger.warning(f"Periodic student verification retry failed: {type(e).__name__}")
+
     # B2：纳入本 app 的 TaskSupervisor（create_task 自动 copy_context，shutdown
     # 时统一 cancel+await），关闭一个 app 不影响另一个 app 的任务。
     runtime.tasks.spawn(periodic_share_ref_cleanup())
     runtime.tasks.spawn(periodic_tool_log_cleanup())
+    runtime.tasks.spawn(periodic_student_verification_retry())
 
     # R5c：单进程 Runner（缺省关闭）。开启后，accept 出的持久 run 由**本 app 的**
     # RunSupervisor claim，并在独立 asyncio task 里执行；SSE/WS 只订阅事件
@@ -1086,6 +1101,7 @@ def _normal_router_plan(desktop_enabled: bool):
         ("wechat", wechat.router),
         ("console", console.router),
         ("user", user_router),
+        ("student_verification", student_verification_router),  # 学生认证（Part 1）
         ("group", group_router),
         ("approval", approval_router),
         ("organization", organization_router),

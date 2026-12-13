@@ -13,7 +13,7 @@ import logging
 import hashlib
 import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Any, Dict, Optional, List
 from datetime import datetime
@@ -725,6 +725,22 @@ async def chat_stream(
                 f"Allowed: {sorted(ALLOWED_STREAM_CHANNELS)}"
             ),
         )
+
+    # 学生认证（Part 1）：在返回 StreamingResponse 之前做一次只读配额预检，
+    # 超额直接返回 429（不进入 SSE，也不改变 SSE 内部错误语义）。
+    try:
+        from services.point_service import PointService
+        if not PointService.check_quota(user_id):
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "status": "quota_exceeded",
+                    "message": "今日对话次数已达上限，完成学生认证后可提升额度（/verify-student）",
+                    "verification_url": "/verify-student",
+                },
+            )
+    except Exception:  # noqa: BLE001 - 预检失败不阻塞，真实扣减仍在流内兜底
+        pass
 
     # body 优先，query 仅作为兼容输入。WebChannelService 负责统一 ownership 校验，
     # 不再回退到用户默认 Agent。

@@ -38,9 +38,11 @@ import main
 # FIX-B 有意新增 GET /api/totp/me（Agent 作用域 TOTP 会话的页面探测端点，
 # 见 routers/totp.py：`/api/oauth/me` 只认 typ=session，子域 TOTP 会话必然 401）
 # ⇒ normal 286 → 287；cold 仍 17（新 router 只挂 normal 表，指纹不变）。
-_NORMAL_ROUTE_COUNT = 287
+# 学生认证（Part 1）有意新增 POST /api/student-verification + GET
+# /api/student-verification/status ⇒ normal 287 → 289；cold 仍 17。
+_NORMAL_ROUTE_COUNT = 289
 _COLD_ROUTE_COUNT = 17
-_NORMAL_FINGERPRINT = "ecb3d4ed56241b4689ec882bf4d97b7ecb90d498c73464d7c7c94ba7f2974884"
+_NORMAL_FINGERPRINT = "25dc1a23d1b0ba11eef9217c60611febc8c767142c0762ea19c27ce0b2b785ee"
 _COLD_FINGERPRINT = "52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f"
 
 # 让路由表完全由代码 + 显式参数决定，不受偶然 .env / 环境变量影响。
