@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FeClaw MySQL 每日备份 → 腾讯云 COS（保留 30 天）。
+"""FeClaw MySQL 每日备份 → 腾讯云 COS（保留 180 天）。
 
 - `mysqldump --single-transaction` 导出 FeClaw 主库；
 - gzip 校验 + 表数量核对 + 临时库恢复校验（默认开启）；
@@ -27,7 +27,7 @@ REPO = Path(__file__).resolve().parent.parent
 ENV_FILE = REPO / ".env"
 LOCAL_DIR = Path("/home/ubuntu/backups/feclaw-db")
 COS_PREFIX = "feclaw-db-backup/"
-RETENTION_DAYS = 30
+RETENTION_DAYS = 180
 LOCAL_KEEP_DAYS = 7
 VERIFY_DB = "feclaw_backup_verify"
 
