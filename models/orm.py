@@ -63,6 +63,13 @@ class User(Base):
     is_active = Column(Boolean, nullable=False, default=True, server_default="1")
     # T18a：新用户默认 free（旧行的值不自动改写；服务端默认值由迁移调整）。
     tier = Column(String(20), default="free")  # "free" | "pro" | "enterprise"
+    # 学生认证（Part 1）：是否已通过学生身份认证；配额分档据此切换。
+    student_verified = Column(Boolean, nullable=False, default=False, server_default="0")
+    student_verified_at = Column(DateTime, nullable=True)
+    # 一个学号只能绑一个账号；未认证为 NULL（MySQL 唯一索引允许多个 NULL）。
+    student_no = Column(String(32), nullable=True, unique=True)
+    verification_source = Column(String(16), nullable=True)  # api / manual
+    privacy_consent_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # 关系
@@ -564,6 +571,10 @@ INTERRUPT_RECORD_MODULES = ("interrupt_record",)
 # 刻意分开：通知去重 ≠ 投递存储。
 REPLY_DELIVERY_MODULES = ("reply_delivery",)
 
+# 学生认证（Part 1）：邀请码 + 认证尝试 + 限速计数三张表的独立**严格**注册元组。
+# 同 R4/R7/R8b/R9：不扩写冻结的 REQUIRED_MODEL_MODULES，以 strict 语义注册、缺模块即抛。
+STUDENT_VERIFICATION_MODULES = ("student_verification",)
+
 
 def load_all_modules(strict: bool = True) -> None:
     """把所有 model 模块 import 一遍，确保 ``Base.metadata`` 里的 FK 目标表齐全。
@@ -586,6 +597,7 @@ def load_all_modules(strict: bool = True) -> None:
         + APPROVAL_RECORD_MODULES
         + INTERRUPT_RECORD_MODULES
         + REPLY_DELIVERY_MODULES
+        + STUDENT_VERIFICATION_MODULES
     ):
         try:
             importlib.import_module(f"models.{name}")

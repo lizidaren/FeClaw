@@ -29,15 +29,18 @@ _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 # 断言语句（set(...) == _BASELINE_TABLES）逐字不变。
 # R9 外部投递账本新增 1 张（reply_deliveries）→ 43 张。此处只更新冻结基线数据，
 # 断言语句（set(...) == _BASELINE_TABLES）逐字不变。
+# 学生认证（Part 1）新增 3 张（invite_codes / student_verifications /
+# student_verification_attempts）→ 46 张。同样只更新冻结基线数据，断言逐字不变。
 _BASELINE_TABLES = frozenset({
     "agent_buffers", "agent_config", "agent_profiles", "agent_runs", "agent_templates",
     "agent_usage_log", "app_data", "approval_records", "chat_history",
     "conversation_sessions",
     "fe_publishes", "file_permissions", "group_members", "group_messages",
-    "group_moments", "groups", "interrupt_records", "llm_stats", "organizations",
-    "sandbox_tokens",
+    "group_moments", "groups", "interrupt_records", "invite_codes", "llm_stats",
+    "organizations", "sandbox_tokens",
     "reply_deliveries", "scheduled_tasks", "schema_version", "share_mappings", "share_references",
     "static_site_usage", "static_site_visit_logs", "static_sites",
+    "student_verification_attempts", "student_verifications",
     "system_config", "uploaded_files", "user_links", "user_points",
     "tool_invocations", "user_workspace", "users", "vocabulary_words", "wechat_binding",
     "wechat_messages", "zentrim_blocks", "zentrim_entries", "zentrim_references",

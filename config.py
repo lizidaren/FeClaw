@@ -462,6 +462,20 @@ class Settings(BaseSettings):
     DAILY_FREE_POINTS: int = 1000
     MAX_POINTS_PER_USE: int = 10
 
+    # ─── 配额分档（学生认证 Part 1）────────────────────────────────────
+    # 每日对话次数上限由 ``users.student_verified`` 决定：已认证学生 → STUDENT，
+    # 普通用户 → GENERAL。DAILY_FREE_POINTS 不再覆盖每个人的 daily_points。
+    STUDENT_DAILY_POINTS: int = 1000
+    GENERAL_DAILY_POINTS: int = 100
+
+    # ─── 学生认证核验客户端（Part 1：不接真实食堂/希悦接口）────────────────
+    # STUDENT_VERIFY_FAKE: accept|reject|timeout（测试/开发用假结果；空 = 走真实接口）
+    STUDENT_VERIFY_FAKE: str = ""
+    # 真实核验服务地址；为空 = not_configured（ok=None）
+    STUDENT_VERIFY_URL: str = ""
+    # HMAC-SHA256 签名密钥（X-Sign = HMAC(secret, body+ts+nonce)）
+    STUDENT_VERIFY_HMAC_SECRET: str = ""
+
     # MinerU 文档解析服务 Token
     MINERU_TOKEN: str = ""
 
