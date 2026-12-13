@@ -750,6 +750,7 @@ async def register_user(
     - password: 密码（6-64字符）
     - email: 邮箱（可选）
     - invite_code: 邀请码（`REGISTRATION_MODE=invite` 时必填）
+    - agreement_accepted: 是否已阅读并同意《用户协议》《隐私政策》（必须为 true）
 
     门禁（`REGISTRATION_MODE`）：
     - `open`   —— 允许自助注册
@@ -816,6 +817,21 @@ async def register_user(
                     },
                 )
 
+        # 账号级协议同意（Part 1.5）：必须显式勾选，只影响本地注册路径；
+        # OAuth / 已有账号不受影响。逐次认证同意仍在认证 API 内单独落库。
+        agreement_accepted = body.get("agreement_accepted", False)
+        if agreement_accepted is not True:
+            _audit("register", ip=client_ip, username=username,
+                   result="agreement_required")
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "error",
+                    "error": "agreement_required",
+                    "message": "请先阅读并同意《用户协议》和《隐私政策》",
+                },
+            )
+
         # 验证用户名
         if not username:
             raise HTTPException(status_code=400, detail={"status": "error", "message": "用户名不能为空"})
@@ -865,6 +881,9 @@ async def register_user(
             salt=None,
             password_version=2,
             is_admin=False,
+            # 账号级协议同意：记录版本与时间（版本号见 settings.AGREEMENT_VERSION）
+            agreement_version=settings.AGREEMENT_VERSION,
+            agreement_accepted_at=datetime.utcnow(),
             created_at=datetime.utcnow()
         )
         if default_tier:

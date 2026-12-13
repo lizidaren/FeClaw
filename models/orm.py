@@ -69,7 +69,10 @@ class User(Base):
     # 一个学号只能绑一个账号；未认证为 NULL（MySQL 唯一索引允许多个 NULL）。
     student_no = Column(String(32), nullable=True, unique=True)
     verification_source = Column(String(16), nullable=True)  # api / manual
-    privacy_consent_at = Column(DateTime, nullable=True)
+    # 账号级协议同意（本地注册时勾选并落库）。逐次认证提交的同意见
+    # student_verifications.privacy_consent_at（两张表语义独立，互不复用）。
+    agreement_version = Column(String(32), nullable=True)
+    agreement_accepted_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # 关系

@@ -10,8 +10,9 @@
 * ``student_verification_attempts``—— 限速计数（5 次/账号/天）。
 
 ``users`` 新增列（`student_verified` / `student_verified_at` / `student_no` /
-`verification_source` / `privacy_consent_at`）在 ``models.orm.User`` 上定义，
-本模块不重复声明。
+`verification_source` / `agreement_version` / `agreement_accepted_at`）在
+``models.orm.User`` 上定义，本模块不重复声明。`privacy_consent_at` 只存在于
+本模块的 ``student_verifications``（逐次认证同意），不在 ``users`` 上。
 """
 
 from datetime import datetime

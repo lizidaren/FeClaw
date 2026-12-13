@@ -132,7 +132,8 @@ class TestRegistrationModes:
         monkeypatch.setattr(settings, "REGISTRATION_INVITE_CODE", "S3CRET-INVITE")
         before = _count_users(real_db)
 
-        resp = _register(client, username="newbie", password="pw123456", invite_code="S3CRET-INVITE")
+        resp = _register(client, username="newbie", password="pw123456",
+                         invite_code="S3CRET-INVITE", agreement_accepted=True)
 
         assert resp.status_code == 200, resp.text
         body = resp.json()
@@ -155,7 +156,8 @@ class TestRegistrationModes:
     def test_open_mode_allows_registration(self, real_db, client, monkeypatch):
         monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
 
-        resp = _register(client, username="openuser", password="pw123456")
+        resp = _register(client, username="openuser", password="pw123456",
+                         agreement_accepted=True)
 
         assert resp.status_code == 200, resp.text
         assert resp.json()["user_id"]
@@ -189,7 +191,8 @@ class TestNewUserTier:
         monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
         monkeypatch.setattr(settings, "REGISTRATION_DEFAULT_TIER", "free")
 
-        resp = _register(client, username="tierfree", password="pw123456")
+        resp = _register(client, username="tierfree", password="pw123456",
+                         agreement_accepted=True)
         assert resp.status_code == 200, resp.text
         uid = resp.json()["user_id"]
 
@@ -223,6 +226,46 @@ class TestNewUserTier:
 
 
 # ======================================================================
+# 2b. 账号级协议同意（Part 1.5）
+# ======================================================================
+
+class TestAgreementConsent:
+    @pytest.mark.parametrize("extra", [{}, {"agreement_accepted": False}])
+    def test_register_without_agreement_is_400(self, real_db, client, monkeypatch, extra):
+        monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
+        before = _count_users(real_db)
+
+        resp = _register(client, username="noagree", password="pw123456", **extra)
+
+        assert resp.status_code == 400, resp.text
+        assert resp.json() == {
+            "status": "error",
+            "error": "agreement_required",
+            "message": "请先阅读并同意《用户协议》和《隐私政策》",
+        }
+        assert _count_users(real_db) == before
+
+    def test_register_with_agreement_records_version_and_time(self, real_db, client, monkeypatch):
+        from models.database import User
+
+        monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
+
+        resp = _register(client, username="agreed", password="pw123456",
+                         agreement_accepted=True)
+        assert resp.status_code == 200, resp.text
+        uid = resp.json()["user_id"]
+
+        db = real_db()
+        try:
+            user = db.query(User).filter(User.id == uid).first()
+            assert user is not None
+            assert user.agreement_version == settings.AGREEMENT_VERSION
+            assert user.agreement_accepted_at is not None
+        finally:
+            db.close()
+
+
+# ======================================================================
 # 3. 注册限流 + 审计日志
 # ======================================================================
 
@@ -232,9 +275,12 @@ class TestRegistrationRateLimitAndAudit:
         monkeypatch.setattr(settings, "RATE_LIMIT_REGISTER_ATTEMPTS", 2)
         monkeypatch.setattr(settings, "RATE_LIMIT_REGISTER_WINDOW", 3600)
 
-        first = _register(client, username="rl_one", password="pw123456")
-        second = _register(client, username="rl_two", password="pw123456")
-        third = _register(client, username="rl_three", password="pw123456")
+        first = _register(client, username="rl_one", password="pw123456",
+                          agreement_accepted=True)
+        second = _register(client, username="rl_two", password="pw123456",
+                           agreement_accepted=True)
+        third = _register(client, username="rl_three", password="pw123456",
+                          agreement_accepted=True)
 
         assert first.status_code == 200, first.text
         assert second.status_code == 200, second.text
@@ -246,7 +292,7 @@ class TestRegistrationRateLimitAndAudit:
 
         with caplog.at_level(logging.INFO, logger="routers.user"):
             ok = _register(client, username="audituser", password="SuperSecretPW1",
-                           invite_code="AUDIT-INVITE-CODE")
+                           invite_code="AUDIT-INVITE-CODE", agreement_accepted=True)
             bad = _register(client, username="audituser2", password="SuperSecretPW1",
                             invite_code="WRONG-INVITE-CODE")
 

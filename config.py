@@ -320,6 +320,10 @@ class Settings(BaseSettings):
     # 设为 "free" 表示新用户不再默认无限 pro（spec T18「新学生不自动 pro 无限额度」）。
     REGISTRATION_DEFAULT_TIER: Optional[str] = "free"
 
+    # ─── 用户协议 / 隐私政策版本（账号级同意）────────────────────────
+    # 注册时勾选同意后写入 users.agreement_version；修改协议文本时同步改这里。
+    AGREEMENT_VERSION: str = "2026-12-13"
+
     # ─── CSRF / Origin（T18a）──────────────────────────────────────
     # 总开关。关闭只应用于「已确认所有客户端都是非浏览器」的场景。
     CSRF_ENABLED: bool = True
