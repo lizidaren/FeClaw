@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -135,7 +135,7 @@ def prune_cos(env: dict) -> int:
         Region=region, SecretId=env["TENCENT_COS_SECRET_ID"],
         SecretKey=env["TENCENT_COS_SECRET_KEY"], Scheme="https",
     ))
-    cutoff = datetime.utcnow() - timedelta(days=RETENTION_DAYS)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)
     deleted = 0
     marker = ""
     while True:
@@ -145,7 +145,9 @@ def prune_cos(env: dict) -> int:
         for item in resp.get("Contents", []):
             lm = item.get("LastModified", "")
             try:
-                dt = datetime.strptime(lm, "%Y-%m-%dT%H:%M:%S.%fZ")
+                dt = datetime.strptime(lm, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+                    tzinfo=timezone.utc
+                )
             except ValueError:
                 continue
             if dt < cutoff:
@@ -210,13 +212,27 @@ def main() -> int:
         key = f"{COS_PREFIX}{now.strftime('%Y/%m')}/{name}"
         if not args.dry_run:
             upload(env, out, key)
-        deleted_cos = 0 if args.dry_run else prune_cos(env)
-        deleted_local = 0 if args.dry_run else prune_local()
-        print(json.dumps({
+        # 清理失败只告警，不影响"本次备份已成功"的结论（边界 2）。
+        deleted_cos = 0
+        deleted_local = 0
+        prune_warnings = []
+        if not args.dry_run:
+            try:
+                deleted_cos = prune_cos(env)
+            except Exception as exc:  # noqa: BLE001
+                prune_warnings.append(f"cos_prune: {type(exc).__name__}")
+            try:
+                deleted_local = prune_local()
+            except Exception as exc:  # noqa: BLE001
+                prune_warnings.append(f"local_prune: {type(exc).__name__}")
+        payload = {
             "ok": True, "db": db, "file": name, "size": size,
             "tables": tables, "restored_tables": restored,
             "key": key, "deleted_cos": deleted_cos, "deleted_local": deleted_local,
-        }, ensure_ascii=False))
+        }
+        if prune_warnings:
+            payload["prune_warnings"] = prune_warnings
+        print(json.dumps(payload, ensure_ascii=False))
         return 0
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"},
