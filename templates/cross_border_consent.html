@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>关于数据出境 - FeClaw</title>
+    <link rel="stylesheet" href="/static/css/base.css">
+    <link rel="stylesheet" href="/static/css/glass.css">
+    {# token-sync：同源 POST 自动补 X-CSRF-Token #}
+    <script src="/static/js/token-sync.js"></script>
+    <style>
+        body {
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 32px 16px;
+        }
+        .consent-card {
+            position: relative;
+            width: 100%;
+            max-width: 560px;
+            padding: 36px 36px 30px;
+            overflow: hidden;
+            border-radius: var(--radius-xl);
+            background:
+                linear-gradient(160deg, rgba(255, 255, 255, 0.075), rgba(255, 255, 255, 0.035)),
+                rgba(20, 22, 40, 0.82);
+            border: 1px solid var(--border-light);
+            box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+            backdrop-filter: blur(var(--glass-blur));
+            -webkit-backdrop-filter: blur(var(--glass-blur));
+        }
+        /* 纸底质感：细密纹理 + 边缘轻微暗角，纯 CSS，不引入图片资源 */
+        .consent-card::after {
+            content: '';
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            border-radius: inherit;
+            background-image:
+                repeating-linear-gradient(0deg,
+                    rgba(255, 255, 255, 0.020) 0,
+                    rgba(255, 255, 255, 0.020) 1px,
+                    transparent 1px,
+                    transparent 3px),
+                repeating-linear-gradient(90deg,
+                    rgba(255, 255, 255, 0.012) 0,
+                    rgba(255, 255, 255, 0.012) 1px,
+                    transparent 1px,
+                    transparent 4px),
+                radial-gradient(120% 90% at 50% 0%, transparent 55%, rgba(0, 0, 0, 0.30) 100%);
+            opacity: 0.9;
+        }
+        .consent-inner {
+            position: relative;
+            z-index: 1;
+        }
+        .consent-header {
+            margin-bottom: 22px;
+        }
+        .consent-header h1 {
+            font-size: var(--text-2xl);
+            margin: 0 0 6px;
+        }
+        .consent-subtitle {
+            color: var(--text-hint);
+            font-size: var(--text-sm);
+            margin: 0;
+        }
+        .consent-text {
+            color: var(--text-secondary);
+            font-size: var(--text-base);
+            line-height: 1.85;
+            margin: 0 0 16px;
+        }
+        .current-choice {
+            display: inline-block;
+            margin: 4px 0 18px;
+            padding: 6px 12px;
+            border-radius: var(--radius-full);
+            background: rgba(0, 217, 255, 0.10);
+            border: 1px solid rgba(0, 217, 255, 0.28);
+            color: var(--accent-blue);
+            font-size: var(--text-sm);
+        }
+        .consent-actions {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            margin-top: 8px;
+        }
+        .submit-status {
+            color: #f87171;
+            font-size: var(--text-sm);
+            min-height: 20px;
+            margin-top: 12px;
+            text-align: center;
+        }
+        .glass-button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+            transform: none;
+        }
+    </style>
+</head>
+<body>
+    <main class="consent-card" aria-labelledby="consentTitle">
+        <div class="consent-inner">
+            <header class="consent-header">
+                <h1 id="consentTitle">关于数据出境</h1>
+                <p class="consent-subtitle">FeClaw · 透明说明</p>
+            </header>
+
+            <p class="consent-text">为了提供更快的 AI 响应，我们可能使用由海外服务商（例如 OpenRouter）提供的大模型推理服务。使用该服务时，你发送的消息，以及被选为对话上下文的工作区信息，会被传输到境外处理。</p>
+            <p class="consent-text">我们不会发送你的账号、密码或学生认证信息（姓名、学号），除非你在对话中主动提及。</p>
+            <p class="consent-text">你可以拒绝。拒绝不影响基础功能，只是不使用海外模型；之后也可以在设置里修改。</p>
+
+            {% if consent_state == 'accepted' %}
+            <div class="current-choice" id="currentChoice">当前选择：已同意</div>
+            {% elif consent_state == 'declined' %}
+            <div class="current-choice" id="currentChoice">当前选择：已拒绝</div>
+            {% endif %}
+
+            <div class="consent-actions">
+                <button type="button" class="glass-button glass-button-primary glass-button-full" id="acceptBtn">同意并继续</button>
+                <button type="button" class="glass-button glass-button-secondary glass-button-full" id="declineBtn">暂不同意，继续</button>
+            </div>
+            <div class="submit-status" id="submitStatus" role="alert"></div>
+        </div>
+    </main>
+
+    <script>
+        (function () {
+            'use strict';
+
+            var acceptBtn = document.getElementById('acceptBtn');
+            var declineBtn = document.getElementById('declineBtn');
+            var statusEl = document.getElementById('submitStatus');
+
+            function setBusy(busy) {
+                acceptBtn.disabled = busy;
+                declineBtn.disabled = busy;
+            }
+
+            async function submitConsent(accepted) {
+                statusEl.textContent = '';
+                setBusy(true);
+                try {
+                    var res = await fetch('/api/user/cross-border-consent', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ accepted: accepted }),
+                        credentials: 'same-origin'
+                    });
+
+                    if (res.status === 200) {
+                        // TODO(Part 2): 学生认证页完成后改为 '/verify-student'
+                        window.location.href = '/';
+                        return;
+                    }
+                    if (res.status === 401) {
+                        window.location.href = '/login';
+                        return;
+                    }
+
+                    var message = '提交失败，请稍后重试';
+                    try {
+                        var data = await res.json();
+                        if (data && data.detail) {
+                            if (typeof data.detail === 'string') {
+                                message = data.detail;
+                            } else if (data.detail.message) {
+                                message = data.detail.message;
+                            }
+                        }
+                    } catch (e) { /* 非 JSON 响应：保留通用提示 */ }
+                    statusEl.textContent = message;
+                    setBusy(false);
+                } catch (e) {
+                    statusEl.textContent = '网络错误，请稍后重试';
+                    setBusy(false);
+                }
+            }
+
+            acceptBtn.addEventListener('click', function () { submitConsent(true); });
+            declineBtn.addEventListener('click', function () { submitConsent(false); });
+        })();
+    </script>
+</body>
+</html>

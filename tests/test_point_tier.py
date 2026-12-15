@@ -49,6 +49,8 @@ def _small_limits(monkeypatch):
     """用可控的小额上限，避免用真实 100/1000 逐条扣。"""
     monkeypatch.setattr(settings, "STUDENT_DAILY_POINTS", 50)
     monkeypatch.setattr(settings, "GENERAL_DAILY_POINTS", 3)
+    # 既有分档用例测的是「开关打开」时的部署行为
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", True)
 
 
 def test_student_and_general_get_distinct_limits(isolated_runtime):
@@ -128,3 +130,34 @@ def test_check_quota_is_readonly_and_false_when_exhausted(isolated_runtime):
 def test_new_user_check_quota_true(isolated_runtime):
     uid = _seed_user(isolated_runtime, student_verified=False)
     assert PointService.check_quota(uid) is True
+
+
+def test_flag_off_uses_daily_free_points_for_everyone(
+    isolated_runtime, monkeypatch
+):
+    """STUDENT_VERIFICATION_ENABLED=False（默认）：所有用户同一额度
+    DAILY_FREE_POINTS，不再按 student_verified 分档。"""
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
+    assert settings.DAILY_FREE_POINTS == 1000
+
+    student_uid = _seed_user(isolated_runtime, student_verified=True)
+    general_uid = _seed_user(isolated_runtime, student_verified=False)
+
+    assert PointService.try_deduct(student_uid) is True
+    assert PointService.try_deduct(general_uid) is True
+
+    expected = settings.DAILY_FREE_POINTS
+    assert expected != settings.GENERAL_DAILY_POINTS
+    assert _points_row(isolated_runtime, student_uid).daily_points == expected
+    assert _points_row(isolated_runtime, general_uid).daily_points == expected
+
+
+def test_flag_off_quota_check_uses_daily_free_points(isolated_runtime, monkeypatch):
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
+    monkeypatch.setattr(settings, "DAILY_FREE_POINTS", 2)
+
+    uid = _seed_user(isolated_runtime, student_verified=False)
+    assert PointService.check_quota(uid) is True
+    assert PointService.try_deduct(uid) is True
+    assert PointService.try_deduct(uid) is True
+    assert PointService.check_quota(uid) is False

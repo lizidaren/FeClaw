@@ -77,6 +77,8 @@ def api(isolated_runtime):
 def _reset_verify_settings(monkeypatch):
     monkeypatch.setattr(settings, "STUDENT_VERIFY_FAKE", "")
     monkeypatch.setattr(settings, "STUDENT_VERIFY_URL", "")
+    # 既有认证 API 用例测的是「开关打开」时的部署行为
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", True)
     yield
 
 
@@ -84,6 +86,36 @@ def _post(api, **body):
     payload = {"real_name": "张三", "student_no": "20240001", "privacy_consent": True}
     payload.update(body)
     return api.client.post("/api/student-verification", json=payload)
+
+
+def test_endpoints_404_when_flag_off(api, monkeypatch):
+    """STUDENT_VERIFICATION_ENABLED=False（默认）：两个端点均为 404。"""
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
+
+    posted = _post(api)
+    assert posted.status_code == 404, posted.text
+
+    got = api.client.get("/api/student-verification/status")
+    assert got.status_code == 404, got.text
+
+
+def test_endpoints_404_anonymous_when_flag_off(isolated_runtime, monkeypatch):
+    _seed_user(isolated_runtime.db.session_factory)
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
+    app = main.create_app(
+        mode="normal", expose_docs=False, desktop_enabled=False,
+        start_background_tasks=False, runtime=isolated_runtime,
+    )
+    client = TestClient(app)
+
+    posted = client.post(
+        "/api/student-verification",
+        json={"real_name": "张三", "student_no": "20240001", "privacy_consent": True},
+    )
+    assert posted.status_code == 404, posted.text
+
+    got = client.get("/api/student-verification/status")
+    assert got.status_code == 404, got.text
 
 
 def test_anonymous_is_401(isolated_runtime):

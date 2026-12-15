@@ -45,6 +45,13 @@ def chat_api(isolated_runtime):
 _BODY = {"content": "hi", "channel": "web", "agent_hash": "abcd"}
 
 
+@pytest.fixture(autouse=True)
+def _student_verification_enabled(monkeypatch):
+    """既有 429 文案用例测的是「开关打开」时的部署行为。"""
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", True)
+    yield
+
+
 def _set_exhausted(chat_api):
     db = chat_api.session()
     try:
@@ -72,3 +79,20 @@ def test_with_quota_does_not_return_429(chat_api, monkeypatch):
     # 不写 user_points（新用户 check_quota=True）→ 预检放行，走到归属校验（403/404）
     resp = chat_api.client.post("/api/chat/stream", json=_BODY)
     assert resp.status_code != 429, resp.text
+
+
+def test_quota_exceeded_429_without_verify_url_when_flag_off(
+    chat_api, monkeypatch
+):
+    """STUDENT_VERIFICATION_ENABLED=False（默认）：429 文案不再提及学生认证。"""
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
+    monkeypatch.setattr(settings, "DAILY_FREE_POINTS", 2)
+    _set_exhausted(chat_api)
+
+    resp = chat_api.client.post("/api/chat/stream", json=_BODY)
+    assert resp.status_code == 429, resp.text
+    body = resp.json()
+    assert body["status"] == "quota_exceeded"
+    assert body["message"] == "今日对话次数已达上限"
+    assert "/verify-student" not in body["message"]
+    assert "verification_url" not in body

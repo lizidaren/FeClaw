@@ -45,6 +45,8 @@ def _registration_settings(monkeypatch):
     monkeypatch.setattr(settings, "OAUTH_ENABLED", False)
     monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
     monkeypatch.setattr(settings, "REGISTRATION_DEFAULT_TIER", "free")
+    # 既有出境同意用例测的是「开关打开」时的部署行为
+    monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", True)
     yield
 
 
@@ -199,3 +201,32 @@ def test_repost_overrides_previous_choice(real_db, client):
 
     user = _user_row(real_db, uid)
     assert user.cross_border_consent is False
+
+
+# ======================================================================
+# 6. LEGAL_ONBOARDING_ENABLED=False（默认关闭）
+# ======================================================================
+
+def test_consent_endpoints_404_when_legal_flag_off(real_db, client, monkeypatch):
+    _seed_user(real_db)
+    headers = _login_headers(client)
+    monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", False)
+
+    got = client.get("/api/user/cross-border-consent", headers=headers)
+    assert got.status_code == 404, got.text
+
+    posted = _post_consent(client, headers, True)
+    assert posted.status_code == 404, posted.text
+
+
+def test_consent_endpoints_404_anonymous_when_legal_flag_off(client, monkeypatch):
+    """开关关闭时，未登录也先得到 404（而不是 401）。"""
+    monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", False)
+
+    got = client.get("/api/user/cross-border-consent")
+    assert got.status_code == 404, got.text
+
+    posted = client.post(
+        "/api/user/cross-border-consent", json={"accepted": True}
+    )
+    assert posted.status_code == 404, posted.text

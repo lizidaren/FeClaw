@@ -819,18 +819,23 @@ async def register_user(
 
         # 账号级协议同意（Part 1.5）：必须显式勾选，只影响本地注册路径；
         # OAuth / 已有账号不受影响。逐次认证同意仍在认证 API 内单独落库。
-        agreement_accepted = body.get("agreement_accepted", False)
-        if agreement_accepted is not True:
-            _audit("register", ip=client_ip, username=username,
-                   result="agreement_required")
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "status": "error",
-                    "error": "agreement_required",
-                    "message": "请先阅读并同意《用户协议》和《隐私政策》",
-                },
-            )
+        # LEGAL_ONBOARDING_ENABLED=False（开源默认）时不要求勾选、不写协议字段。
+        legal_onboarding_enabled = bool(
+            getattr(settings, "LEGAL_ONBOARDING_ENABLED", False)
+        )
+        if legal_onboarding_enabled:
+            agreement_accepted = body.get("agreement_accepted", False)
+            if agreement_accepted is not True:
+                _audit("register", ip=client_ip, username=username,
+                       result="agreement_required")
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "error": "agreement_required",
+                        "message": "请先阅读并同意《用户协议》和《隐私政策》",
+                    },
+                )
 
         # 验证用户名
         if not username:
@@ -882,8 +887,12 @@ async def register_user(
             password_version=2,
             is_admin=False,
             # 账号级协议同意：记录版本与时间（版本号见 settings.AGREEMENT_VERSION）
-            agreement_version=settings.AGREEMENT_VERSION,
-            agreement_accepted_at=datetime.utcnow(),
+            agreement_version=(
+                settings.AGREEMENT_VERSION if legal_onboarding_enabled else None
+            ),
+            agreement_accepted_at=(
+                datetime.utcnow() if legal_onboarding_enabled else None
+            ),
             created_at=datetime.utcnow()
         )
         if default_tier:
@@ -927,7 +936,9 @@ async def register_user(
             "token": token,
             # 学生认证（Part 1）：注册后先询问数据出境单独同意，再进入认证页
             # （同意/拒绝页在 Part 2；本字段只记录同意，不做模型路由）。
-            "redirect": "/onboarding/cross-border",
+            "redirect": (
+                "/onboarding/cross-border" if legal_onboarding_enabled else "/"
+            ),
         })
         set_session_cookie(resp, token, request)
         set_csrf_cookie(resp, csrf_token, request)
@@ -1202,8 +1213,19 @@ def _cross_border_consent_status(user: User) -> dict:
     }
 
 
+# TODO(legal): 后续 /legal/* 页面（用户协议/隐私政策条款页）同样受
+# settings.LEGAL_ONBOARDING_ENABLED 控制；开关关闭时返回 404。
+def _require_legal_onboarding_enabled() -> None:
+    """LEGAL_ONBOARDING_ENABLED=False 时，协议/出境同意端点一律 404。"""
+    if not getattr(settings, "LEGAL_ONBOARDING_ENABLED", False):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
 @router.get("/cross-border-consent")
-async def get_cross_border_consent(user: User = Depends(get_current_user)):
+async def get_cross_border_consent(
+    _legal: None = Depends(_require_legal_onboarding_enabled),
+    user: User = Depends(get_current_user),
+):
     """查询当前用户的数据出境同意状态（未询问为 ``unset``）。"""
     return _cross_border_consent_status(user)
 
@@ -1211,6 +1233,7 @@ async def get_cross_border_consent(user: User = Depends(get_current_user)):
 @router.post("/cross-border-consent")
 async def set_cross_border_consent(
     body: CrossBorderConsentRequest,
+    _legal: None = Depends(_require_legal_onboarding_enabled),
     user: User = Depends(get_current_user),
     _csrf: None = Depends(csrf_protect),
     db: Session = Depends(get_db),

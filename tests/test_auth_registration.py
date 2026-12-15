@@ -56,6 +56,10 @@ def _default_registration_settings(monkeypatch):
     monkeypatch.setattr(settings, "REGISTRATION_MODE", "invite")
     monkeypatch.setattr(settings, "REGISTRATION_INVITE_CODE", "")
     monkeypatch.setattr(settings, "REGISTRATION_DEFAULT_TIER", "free")
+    # 避免开发机 .env 的公开域名把 cookie 绑到别的 host（TestClient 用 testserver）
+    monkeypatch.setattr(settings, "FECLAW_PUBLIC_URL", "")
+    # 既有协议同意用例测的是「开关打开」时的部署行为
+    monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", True)
     yield
 
 
@@ -263,6 +267,47 @@ class TestAgreementConsent:
             assert user.agreement_accepted_at is not None
         finally:
             db.close()
+
+    def test_register_without_agreement_when_legal_flag_off(
+        self, real_db, client, monkeypatch
+    ):
+        """LEGAL_ONBOARDING_ENABLED=False（默认）：不要求勾选，协议字段保持 NULL，
+        redirect 为 /。"""
+        from models.database import User
+
+        monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
+        monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", False)
+
+        resp = _register(client, username="noagreeflag", password="pw123456")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["status"] == "success"
+        assert body["redirect"] == "/"
+
+        db = real_db()
+        try:
+            user = db.query(User).filter(User.id == body["user_id"]).first()
+            assert user is not None
+            assert user.agreement_version is None
+            assert user.agreement_accepted_at is None
+        finally:
+            db.close()
+
+    def test_register_requires_agreement_and_redirects_when_flag_on(
+        self, real_db, client, monkeypatch
+    ):
+        """LEGAL_ONBOARDING_ENABLED=True：保持现有行为。"""
+        monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
+        monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", True)
+
+        rejected = _register(client, username="needagree", password="pw123456")
+        assert rejected.status_code == 400, rejected.text
+        assert rejected.json()["error"] == "agreement_required"
+
+        ok = _register(client, username="okagree", password="pw123456",
+                       agreement_accepted=True)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["redirect"] == "/onboarding/cross-border"
 
 
 # ======================================================================

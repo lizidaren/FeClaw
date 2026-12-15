@@ -320,9 +320,18 @@ class Settings(BaseSettings):
     # 设为 "free" 表示新用户不再默认无限 pro（spec T18「新学生不自动 pro 无限额度」）。
     REGISTRATION_DEFAULT_TIER: Optional[str] = "free"
 
+    # ─── 部署功能开关（开源默认关闭）─────────────────────────────────
+    # 默认 False：开源运行不出现「我们的协议/出境页/学生认证」，只有配置显式
+    # 打开（.env 设 true）才启用。我们的部署在 .env 打开。
+    LEGAL_ONBOARDING_ENABLED: bool = False   # 协议勾选/条款页/出境同意页
+    STUDENT_VERIFICATION_ENABLED: bool = False  # 学生认证/配额分档/重试
+
     # ─── 用户协议 / 隐私政策版本（账号级同意）────────────────────────
     # 注册时勾选同意后写入 users.agreement_version；修改协议文本时同步改这里。
     AGREEMENT_VERSION: str = "2026-12-13"
+    # 运营者信息（协议/隐私政策页面渲染用；不要硬编码在模板或文档里）
+    OPERATOR_NAME: str = "FeClaw 内测项目组"
+    OPERATOR_CONTACT_EMAIL: str = ""
 
     # ─── 数据出境单独同意（Part 1.6）────────────────────────────────
     # 调用海外模型前的单独同意版本；写入 users.cross_border_consent_version。

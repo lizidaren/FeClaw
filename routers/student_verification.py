@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from config import settings
 from models.database import SessionLocal, User, get_db
 from models.student_verification import (
     StudentVerification,
@@ -52,10 +53,17 @@ def _today_start(now: datetime) -> datetime:
     return datetime.combine(now.date(), datetime.min.time())
 
 
+def _require_student_verification_enabled() -> None:
+    """STUDENT_VERIFICATION_ENABLED=False 时，学生认证端点一律 404。"""
+    if not getattr(settings, "STUDENT_VERIFICATION_ENABLED", False):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
 @router.post("")
 async def create_student_verification(
     body: VerifyRequest,
     request: Request,
+    _enabled: None = Depends(_require_student_verification_enabled),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     _csrf: None = Depends(csrf_protect),
@@ -203,6 +211,7 @@ async def create_student_verification(
 
 @router.get("/status")
 async def get_student_verification_status(
+    _enabled: None = Depends(_require_student_verification_enabled),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

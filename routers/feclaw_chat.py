@@ -731,14 +731,18 @@ async def chat_stream(
     try:
         from services.point_service import PointService
         if not PointService.check_quota(user_id):
-            return JSONResponse(
-                status_code=429,
-                content={
+            if getattr(settings, "STUDENT_VERIFICATION_ENABLED", False):
+                content = {
                     "status": "quota_exceeded",
                     "message": "今日对话次数已达上限，完成学生认证后可提升额度（/verify-student）",
                     "verification_url": "/verify-student",
-                },
-            )
+                }
+            else:
+                content = {
+                    "status": "quota_exceeded",
+                    "message": "今日对话次数已达上限",
+                }
+            return JSONResponse(status_code=429, content=content)
     except Exception:  # noqa: BLE001 - 预检失败不阻塞，真实扣减仍在流内兜底
         pass
 

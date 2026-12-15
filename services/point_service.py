@@ -23,8 +23,12 @@ logger = logging.getLogger(__name__)
 def _tier_limit(db, user_id) -> int:
     """按用户当前 ``student_verified`` 返回当日上限。
 
+    STUDENT_VERIFICATION_ENABLED=False（开源默认）时回到旧行为：所有用户
+    同一额度 ``settings.DAILY_FREE_POINTS``，不再按认证状态分档。
     用户不存在 / user_id 非法一律按普通用户处理（fail-safe，绝不误给高额度）。
     """
+    if not getattr(settings, "STUDENT_VERIFICATION_ENABLED", False):
+        return int(settings.DAILY_FREE_POINTS)
     try:
         uid = int(user_id)
     except (TypeError, ValueError):

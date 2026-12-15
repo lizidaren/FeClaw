@@ -94,6 +94,7 @@ from routers.agent_config import router as agent_config_router
 from routers.agent_config_chat import router as agent_config_chat_router
 from routers.user import router as user_router
 from routers.student_verification import router as student_verification_router  # 学生认证（Part 1）
+from routers.onboarding import router as onboarding_router  # 入门引导（Part 1.7 数据出境页）
 from routers.admin import router as admin_router
 from routers.admin_panel import router as admin_panel_router
 from routers.group import router as group_router
@@ -441,7 +442,8 @@ async def lifespan(app: FastAPI):
     # 时统一 cancel+await），关闭一个 app 不影响另一个 app 的任务。
     runtime.tasks.spawn(periodic_share_ref_cleanup())
     runtime.tasks.spawn(periodic_tool_log_cleanup())
-    runtime.tasks.spawn(periodic_student_verification_retry())
+    if getattr(settings, "STUDENT_VERIFICATION_ENABLED", False):
+        runtime.tasks.spawn(periodic_student_verification_retry())
 
     # R5c：单进程 Runner（缺省关闭）。开启后，accept 出的持久 run 由**本 app 的**
     # RunSupervisor claim，并在独立 asyncio task 里执行；SSE/WS 只订阅事件
@@ -1102,6 +1104,7 @@ def _normal_router_plan(desktop_enabled: bool):
         ("console", console.router),
         ("user", user_router),
         ("student_verification", student_verification_router),  # 学生认证（Part 1）
+        ("onboarding", onboarding_router),  # 入门引导页面（Part 1.7）
         ("group", group_router),
         ("approval", approval_router),
         ("organization", organization_router),
