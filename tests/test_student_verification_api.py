@@ -246,22 +246,20 @@ def test_already_verified_returns_409(api):
     assert resp.json()["detail"]["status"] == "already_verified"
 
 
-def test_status_endpoint_only_echoes_own_student_no(api, monkeypatch):
-    # 未认证：student_no 为 null
+def test_status_endpoint_does_not_return_student_no(api, monkeypatch):
     resp = api.client.get("/api/student-verification/status")
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["verified"] is False
-    assert body["student_no"] is None
+    assert "student_no" not in body
 
-    # 认证成功后：回显本人学号
     monkeypatch.setattr(settings, "STUDENT_VERIFY_FAKE", "accept")
     assert _post(api).status_code == 200
 
     resp = api.client.get("/api/student-verification/status")
     body = resp.json()
     assert body["verified"] is True
-    assert body["student_no"] == "20240001"
+    assert "student_no" not in body
 
 
 def test_commit_race_returns_409_not_500(api, monkeypatch):

@@ -292,7 +292,7 @@
                 <span class="divider-text">或者</span>
             </div>
             <button class="glass-button glass-button-secondary glass-button-full" onclick="showLocalLogin()">
-                使用本地账号登录
+                使用账号密码登录
             </button>
         </div>
 
@@ -306,7 +306,7 @@
                 </svg>
             </span>
             <h2 class="hero-title" style="font-size:var(--text-xl);">FeClaw</h2>
-            <p class="text-secondary">本地账号登录</p>
+            <p class="text-secondary">账号密码登录</p>
 
             <form id="localLoginForm" onsubmit="return doLocalLogin(event)" style="margin-top:24px;">
                 <div class="input-group">
@@ -334,8 +334,15 @@
             <p style="margin-top:20px;font-size:var(--text-sm);color:var(--text-muted);line-height:1.8;">
                 {% if oauth_enabled %}
                 没有账号？<a href="{{ oauth_register_url }}" style="color:var(--accent-blue);">在 {{ oauth_provider_name }} 注册</a>
+                {% elif registration_mode == 'closed' %}
+                没有账号？账号由管理员开通，如需账号请联系
+                {% if operator_contact_email %}
+                <a href="mailto:{{ operator_contact_email }}" style="color:var(--accent-blue);">{{ operator_contact_email }}</a>
                 {% else %}
-                没有账号？账号由管理员开通，如需账号请联系 <a href="mailto:lizidaren@firstentrance.net" style="color:var(--accent-blue);">lizidaren@firstentrance.net</a>
+                管理员
+                {% endif %}
+                {% else %}
+                没有账号？<a href="/register{% if invite_code %}?invite={{ invite_code|urlencode }}{% endif %}" style="color:var(--accent-blue);">去注册</a>
                 {% endif %}
                 <br>忘记密码？暂不支持自助找回，请联系管理员协助重置。
             </p>
@@ -452,7 +459,7 @@
         // URL 参数中的错误提示
         var errorFromUrl = new URLSearchParams(window.location.search).get('error');
         if (errorFromUrl === 'oauth_not_configured') {
-            document.getElementById('oauthStatusText').textContent = 'OAuth 未配置，请使用本地账号登录';
+            document.getElementById('oauthStatusText').textContent = 'OAuth 未配置，请使用账号密码登录';
         }
     </script>
 {% endif %}

@@ -109,7 +109,6 @@
         <div class="consent-inner">
             <header class="consent-header">
                 <h1 id="consentTitle">关于数据出境</h1>
-                <p class="consent-subtitle">FeClaw · 透明说明</p>
             </header>
 
             <p class="consent-text">为了提供更快的 AI 响应，我们可能使用由海外服务商（例如 OpenRouter）提供的大模型推理服务。使用该服务时，你发送的消息，以及被选为对话上下文的工作区信息，会被传输到境外处理。</p>
@@ -155,8 +154,7 @@
                     });
 
                     if (res.status === 200) {
-                        // TODO(Part 2): 学生认证页完成后改为 '/verify-student'
-                        window.location.href = '/';
+                        window.location.href = {{ next_url | tojson }};
                         return;
                     }
                     if (res.status === 401) {

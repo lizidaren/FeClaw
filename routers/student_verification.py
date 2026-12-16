@@ -215,10 +215,7 @@ async def get_student_verification_status(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """查询当前用户认证状态。
-
-    学号只在已认证时回显给本人；未认证返回 null（不泄露用户曾尝试的学号）。
-    """
+    """查询当前用户认证状态（不返回学号）。"""
     sv = (
         db.query(StudentVerification)
         .filter(StudentVerification.user_id == user.id)
@@ -228,7 +225,6 @@ async def get_student_verification_status(
     verified = bool(user.student_verified)
     return {
         "verified": verified,
-        "student_no": (user.student_no if verified else None),
         "status": (sv.status if sv else None),
         "last_error": (sv.last_error if sv else None),
         "next_retry_at": (

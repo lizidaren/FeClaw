@@ -108,6 +108,7 @@ def test_registration_redirects_to_cross_border(real_db, client):
             "username": "cb_newbie",
             "password": "pw123456",
             "agreement_accepted": True,
+            "age_14_confirmed": True,
         },
     )
     assert resp.status_code == 200, resp.text

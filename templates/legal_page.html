@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ title }} - FeClaw</title>
+    <link rel="stylesheet" href="/static/css/base.css">
+    <style>
+        body {
+            background: #050510;
+            color: #e0e0e0;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+            margin: 0;
+            padding: 0;
+            -webkit-font-smoothing: antialiased;
+        }
+        .legal-wrap {
+            max-width: 860px;
+            margin: 0 auto;
+            padding: 40px 20px 64px;
+        }
+        body.embed .legal-wrap {
+            padding: 20px 20px 28px;
+        }
+        body.embed .legal-card {
+            padding: 24px 24px 28px;
+            box-shadow: none;
+            border: 0;
+            background: transparent;
+        }
+        .legal-topbar {
+            margin-bottom: 20px;
+        }
+        .legal-back {
+            color: #7dd3fc;
+            text-decoration: none;
+            font-size: 14px;
+        }
+        .legal-back:hover { text-decoration: underline; }
+        .legal-card {
+            padding: 36px 36px 40px;
+            border-radius: 20px;
+            background: rgba(20, 22, 40, 0.82);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+            line-height: 1.85;
+            font-size: 15px;
+        }
+        .legal-card h1 { font-size: 26px; margin: 0 0 20px; color: #fff; }
+        .legal-card h2 { font-size: 20px; margin: 28px 0 12px; color: #fff; }
+        .legal-card h3 { font-size: 17px; margin: 22px 0 10px; color: #fff; }
+        .legal-card p { margin: 0 0 14px; color: #d0d0da; }
+        .legal-card ul, .legal-card ol { margin: 0 0 14px; padding-left: 24px; color: #d0d0da; }
+        .legal-card li { margin-bottom: 8px; }
+        .legal-card a { color: #7dd3fc; }
+        .legal-card strong { color: #fff; }
+        .legal-card hr { border: none; border-top: 1px solid rgba(255,255,255,0.1); margin: 24px 0; }
+        .legal-card code {
+            background: rgba(255,255,255,0.08);
+            padding: 2px 6px;
+            border-radius: 6px;
+            font-size: 90%;
+        }
+        @media (max-width: 600px) {
+            .legal-card { padding: 24px 20px 28px; }
+        }
+    </style>
+</head>
+<body class="{% if embed %}embed{% endif %}">
+    <div class="legal-wrap">
+        {% if not embed %}
+        <div class="legal-topbar">
+            <a class="legal-back" href="{{ back_url }}" onclick="if (document.referrer && document.referrer.indexOf(location.origin) === 0) { history.back(); return false; }">← 返回</a>
+        </div>
+        {% endif %}
+        <main class="legal-card">
+            {{ content_html | safe }}
+        </main>
+    </div>
+</body>
+</html>

@@ -64,6 +64,7 @@ def _default_registration_settings(monkeypatch):
 
 
 def _register(client, **body):
+    body.setdefault("age_14_confirmed", True)
     return client.post("/api/user/register", json=body)
 
 
@@ -308,6 +309,60 @@ class TestAgreementConsent:
                        agreement_accepted=True)
         assert ok.status_code == 200, ok.text
         assert ok.json()["redirect"] == "/onboarding/cross-border"
+
+    @pytest.mark.parametrize("extra", [{"age_14_confirmed": False}, {}])
+    def test_register_without_age_confirmation_is_400_when_legal_flag_on(
+        self, real_db, client, monkeypatch, extra
+    ):
+        monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
+        monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", True)
+        before = _count_users(real_db)
+
+        body = {
+            "username": "noage",
+            "password": "pw123456",
+            "agreement_accepted": True,
+        }
+        body.update(extra)
+        resp = client.post("/api/user/register", json=body)
+
+        assert resp.status_code == 400, resp.text
+        assert resp.json() == {
+            "status": "error",
+            "error": "age_required",
+            "message": "请确认你已年满 14 周岁",
+        }
+        assert _count_users(real_db) == before
+
+    def test_register_with_age_confirmation_succeeds_when_legal_flag_on(
+        self, real_db, client, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
+        monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", True)
+
+        resp = client.post(
+            "/api/user/register",
+            json={
+                "username": "withage",
+                "password": "pw123456",
+                "agreement_accepted": True,
+                "age_14_confirmed": True,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "success"
+
+    def test_register_without_age_when_legal_flag_off_succeeds(
+        self, real_db, client, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
+        monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", False)
+
+        resp = client.post(
+            "/api/user/register",
+            json={"username": "noageflagoff", "password": "pw123456"},
+        )
+        assert resp.status_code == 200, resp.text
 
 
 # ======================================================================

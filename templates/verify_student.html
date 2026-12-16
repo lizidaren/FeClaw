@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>学生认证 - FeClaw</title>
+    <link rel="stylesheet" href="/static/css/base.css">
+    <link rel="stylesheet" href="/static/css/glass.css">
+    {# token-sync：同源 POST 自动补 X-CSRF-Token #}
+    <script src="/static/js/token-sync.js"></script>
+    <style>
+        body {
+            background: #050510;
+            color: #e0e0e0;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 32px 16px;
+            margin: 0;
+            -webkit-font-smoothing: antialiased;
+        }
+        .verify-card {
+            width: 100%;
+            max-width: 520px;
+            padding: 36px 36px 30px;
+            border-radius: 20px;
+            background: rgba(20, 22, 40, 0.82);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+        }
+        .verify-header { margin-bottom: 20px; }
+        .verify-header h1 { font-size: 24px; margin: 0 0 6px; color: #fff; }
+        .verify-subtitle { color: #888; font-size: 13px; margin: 0; }
+        .verify-intro {
+            color: #c0c0cc;
+            font-size: 14px;
+            line-height: 1.8;
+            margin: 0 0 18px;
+        }
+        .status-line {
+            display: inline-block;
+            margin: 0 0 16px;
+            padding: 6px 12px;
+            border-radius: 999px;
+            background: rgba(0, 217, 255, 0.10);
+            border: 1px solid rgba(0, 217, 255, 0.28);
+            color: #7dd3fc;
+            font-size: 13px;
+        }
+        .quota-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 0 0 20px;
+            font-size: 14px;
+        }
+        .quota-table th,
+        .quota-table td {
+            padding: 10px 12px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            text-align: left;
+        }
+        .quota-table th { color: #aaa; font-weight: 500; }
+        .quota-table tr.current {
+            background: rgba(102, 126, 234, 0.14);
+            color: #fff;
+        }
+        .quota-badge {
+            display: inline-block;
+            margin-left: 8px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: rgba(102, 126, 234, 0.28);
+            color: #c7d2fe;
+            font-size: 12px;
+        }
+        .input-group { margin-bottom: 16px; text-align: left; }
+        .input-group label {
+            display: block;
+            color: #aaa;
+            font-size: 13px;
+            margin-bottom: 6px;
+        }
+        .input-group input[type="text"] {
+            width: 100%;
+            box-sizing: border-box;
+            padding: 10px 14px;
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            border-radius: 10px;
+            color: #fff;
+            font-size: 16px;
+            outline: none;
+        }
+        .input-group input[type="text"]:focus { border-color: #667eea; }
+        .check-row {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            margin-bottom: 16px;
+            font-size: 13px;
+            color: #c0c0cc;
+            line-height: 1.6;
+        }
+        .check-row input[type="checkbox"] { margin-top: 3px; flex-shrink: 0; }
+        .actions { display: flex; flex-direction: column; gap: 10px; }
+        .result-message {
+            color: #f87171;
+            font-size: 13px;
+            min-height: 20px;
+            margin-top: 12px;
+            text-align: center;
+        }
+        .result-message.success { color: #22c55e; }
+        .result-message.hint { color: #7dd3fc; }
+        .success-box {
+            padding: 18px;
+            border-radius: 14px;
+            background: rgba(34, 197, 94, 0.10);
+            border: 1px solid rgba(34, 197, 94, 0.28);
+            margin-bottom: 16px;
+        }
+        .success-box h2 { font-size: 18px; margin: 0 0 8px; color: #fff; }
+        .success-box p { margin: 0 0 4px; color: #c0c0cc; font-size: 14px; }
+        .link-row {
+            display: flex;
+            gap: 12px;
+            justify-content: center;
+            margin-top: 14px;
+        }
+        .link-row a { color: #7dd3fc; font-size: 14px; text-decoration: none; }
+        .link-row a:hover { text-decoration: underline; }
+        .glass-button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+    </style>
+</head>
+<body>
+    <main class="verify-card">
+        <header class="verify-header">
+            <h1>学生认证</h1>
+        </header>
+
+        <p class="verify-intro">如果您是深圳中学（高中部）学生，完成认证可提升内测用量限额，并且忘记密码可更快找回。</p>
+
+        <div class="status-line" id="statusLine">当前状态：<span id="statusText">{% if student_verified %}已认证{% else %}未认证{% endif %}</span></div>
+
+        <table class="quota-table" aria-label="配额对比">
+            <thead>
+                <tr>
+                    <th>身份</th>
+                    <th>每日对话次数</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr class="{% if not student_verified %}current{% endif %}">
+                    <td>普通用户{% if not student_verified %}<span class="quota-badge">当前身份</span>{% endif %}</td>
+                    <td>每天 {{ general_daily_points }} 次</td>
+                </tr>
+                <tr class="{% if student_verified %}current{% endif %}">
+                    <td>学生认证{% if student_verified %}<span class="quota-badge">当前身份</span>{% endif %}</td>
+                    <td>每天 {{ student_daily_points }} 次</td>
+                </tr>
+            </tbody>
+        </table>
+
+        {% if student_verified %}
+        <div class="success-box" id="verifiedBox">
+            <h2>已完成学生认证</h2>
+        </div>
+        <div class="link-row">
+            <a href="/">返回首页</a>
+            <a href="/settings">去设置</a>
+        </div>
+        {% else %}
+        <form id="verifyForm">
+            <div class="input-group">
+                <label for="realNameInput">姓名</label>
+                <input type="text" id="realNameInput" name="real_name" placeholder="请输入真实姓名" autocomplete="name" required>
+            </div>
+            <div class="input-group">
+                <label for="studentNoInput">学号</label>
+                <input type="text" id="studentNoInput" name="student_no" placeholder="请输入学号" autocomplete="off" required>
+            </div>
+            <label class="check-row" for="privacyConsentInput">
+                <input type="checkbox" id="privacyConsentInput" name="privacy_consent">
+                <span>我授权 FeClaw 收集并核验我的姓名和学号</span>
+            </label>
+            <div class="actions">
+                <button type="submit" class="glass-button glass-button-primary glass-button-full" id="submitBtn">提交认证</button>
+                <button type="button" class="glass-button glass-button-secondary glass-button-full" id="skipBtn">跳过</button>
+            </div>
+        </form>
+        <div class="result-message" id="resultMessage" role="status"></div>
+        <div class="result-message hint" id="skipHint" style="display:none;">以后可以在设置中重新认证</div>
+        <div class="link-row" id="successLinks" style="display:none;">
+            <a href="/">返回首页</a>
+            <a href="/settings">去设置</a>
+        </div>
+        {% endif %}
+    </main>
+
+    <script>
+        (function () {
+            'use strict';
+
+            var statusTextEl = document.getElementById('statusText');
+
+            // 页面加载时同步最新认证状态
+            async function refreshStatus() {
+                try {
+                    var res = await fetch('/api/student-verification/status', {
+                        method: 'GET',
+                        credentials: 'same-origin'
+                    });
+                    if (!res.ok) return;
+                    var data = await res.json();
+                    if (!data) return;
+                    if (data.verified) {
+                        statusTextEl.textContent = '已认证';
+                    } else if (data.status === 'pending') {
+                        statusTextEl.textContent = '核验中，稍后自动重试';
+                    } else if (data.status === 'rejected') {
+                        statusTextEl.textContent = '未通过，可重新提交';
+                    } else {
+                        statusTextEl.textContent = '未认证';
+                    }
+                } catch (e) { /* 静默失败：保留服务端渲染的初始状态 */ }
+            }
+            if (statusTextEl) {
+                refreshStatus();
+            }
+
+            var form = document.getElementById('verifyForm');
+            if (!form) return;
+
+            var submitBtn = document.getElementById('submitBtn');
+            var skipBtn = document.getElementById('skipBtn');
+            var resultEl = document.getElementById('resultMessage');
+            var skipHint = document.getElementById('skipHint');
+            var successLinks = document.getElementById('successLinks');
+
+            function setResult(text, cls) {
+                resultEl.textContent = text || '';
+                resultEl.className = 'result-message' + (cls ? ' ' + cls : '');
+            }
+
+            function extractMessage(data) {
+                if (!data) return '';
+                if (typeof data.detail === 'string') return data.detail;
+                if (data.detail && typeof data.detail === 'object') {
+                    if (data.detail.message) return data.detail.message;
+                    if (data.detail.error) return data.detail.error;
+                }
+                if (data.message) return data.message;
+                return '';
+            }
+
+            form.addEventListener('submit', async function (event) {
+                event.preventDefault();
+                setResult('', '');
+                skipHint.style.display = 'none';
+
+                var realName = document.getElementById('realNameInput').value.trim();
+                var studentNo = document.getElementById('studentNoInput').value.trim();
+                var privacyConsent = !!document.getElementById('privacyConsentInput').checked;
+
+                if (!realName || !studentNo) {
+                    setResult('请填写姓名和学号');
+                    return;
+                }
+                if (!privacyConsent) {
+                    setResult('请先勾选同意将姓名和学号用于身份核验');
+                    return;
+                }
+
+                submitBtn.disabled = true;
+                skipBtn.disabled = true;
+                submitBtn.textContent = '提交中...';
+                try {
+                    var res = await fetch('/api/student-verification', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            real_name: realName,
+                            student_no: studentNo,
+                            privacy_consent: privacyConsent
+                        }),
+                        credentials: 'same-origin'
+                    });
+
+                    if (res.status === 401) {
+                        window.location.href = '/login';
+                        return;
+                    }
+                    var data = await res.json().catch(function () { return {}; });
+
+                    if (res.status === 200) {
+                        statusTextEl.textContent = '已认证';
+                        form.style.display = 'none';
+                        setResult('认证成功', 'success');
+                        successLinks.style.display = 'flex';
+                        submitBtn.disabled = false;
+                        skipBtn.disabled = false;
+                        submitBtn.textContent = '提交认证';
+                        // 重新加载，让服务端按已认证状态重绘配额对比表的“当前身份”
+                        setTimeout(function () { window.location.reload(); }, 700);
+                        return;
+                    }
+                    if (res.status === 202) {
+                        statusTextEl.textContent = '核验中，稍后自动重试';
+                        setResult('校验服务暂不可用，稍后自动重试');
+                    } else if (res.status === 422) {
+                        setResult('姓名或学号校验失败');
+                    } else if (res.status === 429 || res.status === 409) {
+                        setResult(extractMessage(data) || '提交失败，请稍后重试');
+                    } else {
+                        setResult(extractMessage(data) || '提交失败，请稍后重试');
+                    }
+                    submitBtn.disabled = false;
+                    skipBtn.disabled = false;
+                    submitBtn.textContent = '提交认证';
+                } catch (e) {
+                    setResult('网络错误，请稍后重试');
+                    submitBtn.disabled = false;
+                    skipBtn.disabled = false;
+                    submitBtn.textContent = '提交认证';
+                }
+            });
+
+            skipBtn.addEventListener('click', function () {
+                skipHint.style.display = 'block';
+                setTimeout(function () { window.location.href = '/'; }, 800);
+            });
+        })();
+    </script>
+</body>
+</html>

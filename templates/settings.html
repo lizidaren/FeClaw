@@ -86,6 +86,24 @@
                             </div>
                         </div>
 
+                        <!-- 学生认证 -->
+                        {% if student_verification_enabled %}
+                        <div class="glass-card" id="student-verification-card">
+                            <div class="card-header">
+                                <h4 class="card-title">学生认证</h4>
+                            </div>
+                            <div class="card-body">
+                                {% if student_verified %}
+                                <p class="text-secondary mb-md">已认证</p>
+                                {% elif student_verification_status == 'pending' %}
+                                <p class="text-secondary mb-md">核验中，稍后自动重试</p>
+                                {% else %}
+                                <p class="text-secondary mb-md">未认证 · <a href="/verify-student">去认证</a></p>
+                                {% endif %}
+                            </div>
+                        </div>
+                        {% endif %}
+
                         <!-- 退出登录 -->
                         <div class="glass-card">
                             <div class="card-header">

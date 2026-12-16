@@ -92,6 +92,26 @@ def test_anonymous_redirects_to_login(page):
     assert resp.headers["location"] == "/login"
 
 
+def test_next_url_defaults_to_home(page, monkeypatch):
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
+    user_id, username = _seed_user(page.session)
+    _login(page, user_id, username)
+
+    resp = page.client.get(PAGE_PATH)
+    assert resp.status_code == 200, resp.text
+    assert 'window.location.href = "/"' in resp.text
+
+
+def test_next_url_points_to_verify_student_when_enabled(page, monkeypatch):
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", True)
+    user_id, username = _seed_user(page.session)
+    _login(page, user_id, username)
+
+    resp = page.client.get(PAGE_PATH)
+    assert resp.status_code == 200, resp.text
+    assert 'window.location.href = "/verify-student"' in resp.text
+
+
 def test_logged_in_renders_consent_page(page):
     user_id, username = _seed_user(page.session)
     _login(page, user_id, username)

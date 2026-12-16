@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>注册 - FeClaw</title>
+    <link rel="stylesheet" href="/static/css/base.css">
+    <link rel="stylesheet" href="/static/css/glass.css">
+    <script src="/static/js/token-sync.js"></script>
+    <style>
+        body {
+            background: #050510;
+            color: #e0e0e0;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 32px 16px;
+            margin: 0;
+            -webkit-font-smoothing: antialiased;
+        }
+        .register-card {
+            width: 100%;
+            max-width: 440px;
+            padding: 36px 36px 30px;
+            border-radius: 20px;
+            background: rgba(20, 22, 40, 0.82);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+        }
+        .register-header { margin-bottom: 22px; }
+        .register-header h1 { font-size: 24px; margin: 0 0 6px; color: #fff; }
+        .register-subtitle { color: #888; font-size: 13px; margin: 0; }
+        .input-group { margin-bottom: 16px; text-align: left; }
+        .input-group label {
+            display: block;
+            color: #aaa;
+            font-size: 13px;
+            margin-bottom: 6px;
+        }
+        .input-group input[type="text"],
+        .input-group input[type="password"],
+        .input-group input[type="email"] {
+            width: 100%;
+            box-sizing: border-box;
+            padding: 10px 14px;
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            border-radius: 10px;
+            color: #fff;
+            font-size: 16px;
+            outline: none;
+        }
+        .input-group input:focus { border-color: #667eea; }
+        .check-row {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            margin-bottom: 12px;
+            font-size: 13px;
+            color: #c0c0cc;
+            line-height: 1.6;
+        }
+        .check-row input[type="checkbox"] {
+            margin-top: 3px;
+            flex-shrink: 0;
+        }
+        .check-row a { color: #7dd3fc; }
+        .register-error {
+            color: #f87171;
+            font-size: 13px;
+            min-height: 20px;
+            margin-top: 12px;
+            text-align: center;
+        }
+        .glass-button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+        .register-footer {
+            margin-top: 18px;
+            font-size: 13px;
+            color: #888;
+            text-align: center;
+        }
+        .register-footer a { color: #7dd3fc; }
+
+        /* 法律文档弹层：不离开注册页，表单内容不丢 */
+        .legal-modal {
+            position: fixed;
+            inset: 0;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            background: rgba(0, 0, 0, 0.68);
+            z-index: 1000;
+        }
+        .legal-modal.open { display: flex; }
+        .legal-modal-box {
+            width: min(860px, 100%);
+            height: min(82vh, 760px);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            border-radius: 16px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: #0f0f23;
+            box-shadow: 0 24px 80px rgba(0, 0, 0, 0.6);
+        }
+        .legal-modal-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 10px 14px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+            color: #fff;
+            font-size: 14px;
+        }
+        .legal-modal-close {
+            border: 0;
+            background: none;
+            color: #aaa;
+            font-size: 24px;
+            line-height: 1;
+            cursor: pointer;
+            padding: 0 4px;
+        }
+        .legal-modal-close:hover { color: #fff; }
+        .legal-modal iframe {
+            flex: 1;
+            width: 100%;
+            border: 0;
+            background: #050510;
+        }
+    </style>
+</head>
+<body>
+    <main class="register-card">
+        <header class="register-header">
+            <h1>注册 FeClaw</h1>
+        </header>
+
+        <form id="registerForm" onsubmit="return submitRegister(event)">
+            <div class="input-group">
+                <label for="usernameInput">用户名</label>
+                <input type="text" id="usernameInput" name="username" placeholder="3-32 位字母、数字或下划线" autocomplete="username" required>
+            </div>
+            <div class="input-group">
+                <label for="passwordInput">密码</label>
+                <input type="password" id="passwordInput" name="password" placeholder="6-64 位" autocomplete="new-password" required>
+            </div>
+            <div class="input-group">
+                <label for="emailInput">邮箱（可选）</label>
+                <input type="email" id="emailInput" name="email" placeholder="name@example.com" autocomplete="email">
+            </div>
+            {% if invite_from_url %}
+            <input type="hidden" id="inviteCodeInput" name="invite_code" value="{{ invite_code }}">
+            {% else %}
+            <div class="input-group">
+                <label for="inviteCodeInput">邀请码</label>
+                <input type="text" id="inviteCodeInput" name="invite_code" placeholder="请输入邀请码" autocomplete="off">
+            </div>
+            {% endif %}
+
+            {% if legal_onboarding_enabled %}
+            <label class="check-row" for="age14Input">
+                <input type="checkbox" id="age14Input" name="age_14_confirmed">
+                <span>我已年满 14 周岁</span>
+            </label>
+            <label class="check-row" for="agreementInput">
+                <input type="checkbox" id="agreementInput" name="agreement_accepted">
+                <span>我已阅读并同意<a href="/legal/terms" target="_blank" rel="noopener" onclick="openLegal('terms'); return false;">《用户协议》</a>和<a href="/legal/privacy" target="_blank" rel="noopener" onclick="openLegal('privacy'); return false;">《隐私政策》</a></span>
+            </label>
+            {% endif %}
+
+            <button type="submit" class="glass-button glass-button-primary glass-button-full" id="registerBtn">注册</button>
+            <div class="register-error" id="registerError" role="alert"></div>
+        </form>
+
+        <div class="register-footer">
+            已有账号？<a href="/login{% if invite_from_url %}?invite={{ invite_code|urlencode }}{% endif %}">去登录</a>
+        </div>
+    </main>
+
+    <script>
+        (function () {
+            'use strict';
+
+            window.submitRegister = async function (event) {
+                event.preventDefault();
+                var errorEl = document.getElementById('registerError');
+                var btn = document.getElementById('registerBtn');
+                errorEl.textContent = '';
+
+                var username = document.getElementById('usernameInput').value.trim();
+                var password = document.getElementById('passwordInput').value;
+                var email = document.getElementById('emailInput').value.trim();
+                var inviteEl = document.getElementById('inviteCodeInput');
+                var inviteCode = inviteEl ? inviteEl.value.trim() : '';
+                var ageEl = document.getElementById('age14Input');
+                var agreementEl = document.getElementById('agreementInput');
+
+                var payload = {
+                    username: username,
+                    password: password,
+                    email: email,
+                    invite_code: inviteCode,
+                    agreement_accepted: !!(agreementEl && agreementEl.checked),
+                    age_14_confirmed: !!(ageEl && ageEl.checked)
+                };
+
+                btn.disabled = true;
+                btn.textContent = '注册中...';
+                try {
+                    var res = await fetch('/api/user/register', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload),
+                        credentials: 'same-origin'
+                    });
+                    var data = await res.json().catch(function () { return {}; });
+                    if (res.ok) {
+                        window.location.href = (data && data.redirect) ? data.redirect : '/';
+                        return;
+                    }
+                    var message = data.error && data.message ? data.message : null;
+                    if (!message) {
+                        var detail = data.detail;
+                        if (typeof detail === 'string') {
+                            message = detail;
+                        } else if (detail && detail.message) {
+                            message = detail.message;
+                        }
+                    }
+                    errorEl.textContent = message || '注册失败，请稍后重试';
+                    btn.disabled = false;
+                    btn.textContent = '注册';
+                } catch (e) {
+                    errorEl.textContent = '网络错误，请稍后重试';
+                    btn.disabled = false;
+                    btn.textContent = '注册';
+                }
+                return false;
+            };
+        })();
+    </script>
+    <div class="legal-modal" id="legalModal" aria-hidden="true">
+        <div class="legal-modal-box" role="dialog" aria-modal="true" aria-labelledby="legalModalTitle">
+            <div class="legal-modal-bar">
+                <span id="legalModalTitle">用户协议</span>
+                <button type="button" class="legal-modal-close" id="legalModalClose" aria-label="关闭">×</button>
+            </div>
+            <iframe id="legalFrame" title="协议内容"></iframe>
+        </div>
+    </div>
+
+    <script>
+        (function () {
+            'use strict';
+            var modal = document.getElementById('legalModal');
+            var frame = document.getElementById('legalFrame');
+            var title = document.getElementById('legalModalTitle');
+            var closeBtn = document.getElementById('legalModalClose');
+
+            window.openLegal = function (kind) {
+                var isTerms = kind === 'terms';
+                title.textContent = isTerms ? '用户协议' : '隐私政策';
+                frame.src = isTerms ? '/legal/terms?embed=1' : '/legal/privacy?embed=1';
+                modal.classList.add('open');
+                modal.setAttribute('aria-hidden', 'false');
+                document.body.style.overflow = 'hidden';
+            };
+            function closeLegal() {
+                modal.classList.remove('open');
+                modal.setAttribute('aria-hidden', 'true');
+                document.body.style.overflow = '';
+                frame.src = 'about:blank';
+            }
+            closeBtn.addEventListener('click', closeLegal);
+            modal.addEventListener('click', function (e) {
+                if (e.target === modal) closeLegal();
+            });
+            document.addEventListener('keydown', function (e) {
+                if (e.key === 'Escape' && modal.classList.contains('open')) closeLegal();
+            });
+        })();
+    </script>
+</body>
+</html>

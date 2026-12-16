@@ -1392,6 +1392,13 @@ async def login_page(request: Request):
         "oauth_provider_name": settings.OAUTH_PROVIDER_NAME,
         "oauth_register_url": settings.OAUTH_PROVIDER_URL + "/register",
         "totp_strict_ownership": settings.TOTP_STRICT_OWNERSHIP,
+        "registration_mode": str(
+            getattr(settings, "REGISTRATION_MODE", "invite") or "invite"
+        ).strip().lower(),
+        "operator_contact_email": str(
+            getattr(settings, "OPERATOR_CONTACT_EMAIL", "") or ""
+        ).strip(),
+        "invite_code": (request.query_params.get("invite") or "").strip(),
     })
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return resp
@@ -1554,23 +1561,53 @@ async def settings_page(request: Request):
     # Q20/H2 附带修复：原 `get_current_user_id(request)` 漏 await（协程恒为真），
     # 这里直接用上面已解析出的 user_id 查库。
     is_admin = False
+    student_verification_enabled = bool(
+        getattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
+    )
+    student_verified = False
+    student_no = None
+    student_verification_status = None
     try:
         from models.database import SessionLocal, User
         db = SessionLocal()
         try:
             u = db.query(User).filter(User.id == int(user_id)).first()
             is_admin = bool(u and getattr(u, "is_admin", False))
+            if u is not None and student_verification_enabled:
+                student_verified = bool(getattr(u, "student_verified", False))
+                student_no = (
+                    getattr(u, "student_no", None) if student_verified else None
+                )
+                from models.student_verification import StudentVerification
+                sv = (
+                    db.query(StudentVerification)
+                    .filter(StudentVerification.user_id == int(user_id))
+                    .order_by(StudentVerification.id.desc())
+                    .first()
+                )
+                student_verification_status = sv.status if sv is not None else None
         finally:
             db.close()
     except Exception:
-        pass
+        student_verification_status = None
 
     if agent_hash:
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
             return _forbidden_page(request)
         return templates.TemplateResponse(request, "agent_settings_main.html", {"request": request, "agent_hash": agent_hash, "is_admin": is_admin})
-    return templates.TemplateResponse(request, "settings.html", {"request": request, "is_admin": is_admin})
+    return templates.TemplateResponse(
+        request,
+        "settings.html",
+        {
+            "request": request,
+            "is_admin": is_admin,
+            "student_verification_enabled": student_verification_enabled,
+            "student_verified": student_verified,
+            "student_no": student_no,
+            "student_verification_status": student_verification_status,
+        },
+    )
 
 
 @router.get("/configure", response_class=HTMLResponse)

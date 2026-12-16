@@ -836,6 +836,18 @@ async def register_user(
                         "message": "请先阅读并同意《用户协议》和《隐私政策》",
                     },
                 )
+            age_14_confirmed = body.get("age_14_confirmed", False)
+            if age_14_confirmed is not True:
+                _audit("register", ip=client_ip, username=username,
+                       result="age_required")
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "error": "age_required",
+                        "message": "请确认你已年满 14 周岁",
+                    },
+                )
 
         # 验证用户名
         if not username:
@@ -937,7 +949,13 @@ async def register_user(
             # 学生认证（Part 1）：注册后先询问数据出境单独同意，再进入认证页
             # （同意/拒绝页在 Part 2；本字段只记录同意，不做模型路由）。
             "redirect": (
-                "/onboarding/cross-border" if legal_onboarding_enabled else "/"
+                "/onboarding/cross-border"
+                if legal_onboarding_enabled
+                else (
+                    "/verify-student"
+                    if getattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
+                    else "/"
+                )
             ),
         })
         set_session_cookie(resp, token, request)
