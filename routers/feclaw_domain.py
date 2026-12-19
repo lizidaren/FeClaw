@@ -1507,7 +1507,6 @@ async def files_page(request: Request, path: str = ""):
         rendered = templates.TemplateResponse(request, "agent_files.html", {
             "request": request,
             "agent_hash": agent_hash,
-            "home_url": "/",
         })
         # CDN 不要缓存动态页面
         rendered.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0"
@@ -1764,9 +1763,7 @@ async def agent_files(agent_hash: str, request: Request):
     sub = _redirect_to_subdomain(agent_hash, "/files")
     if sub:
         return sub
-    domain = settings.FECLAW_PUBLIC_URL
-    home_url = f"https://{agent_hash}.{domain}" if domain else f"/agent/{agent_hash}"
-    return templates.TemplateResponse(request, "agent_files.html", {"request": request, "agent_hash": agent_hash, "home_url": home_url})
+    return templates.TemplateResponse(request, "agent_files.html", {"request": request, "agent_hash": agent_hash})
 
 
 @router.get("/agent/{agent_hash}/settings", response_class=HTMLResponse)

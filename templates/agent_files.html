@@ -353,9 +353,8 @@
             <h1>📁 FeClaw 文件管理</h1>
             <span class="agent" id="agentHash">加载中...</span>
         </div>
-        <button onclick="logout()">🚪 退出</button>
     </header>
-    <a href="{{ home_url }}" class="back-link">← 返回主页</a>
+    <a href="/agent/{{ agent_hash }}/info" class="back-link">← 返回聊天信息</a>
     <nav class="breadcrumb" id="breadcrumb" aria-label="路径导航"></nav>
     <main class="files-main">
     <div class="toolbar">
@@ -564,14 +563,6 @@
             el.insertAdjacentHTML('beforeend', tag);
         }
 
-        function logout() {
-            // 等后端吊销完成（jwt_version +1）再跳转，避免请求被跳转取消
-            if (typeof Auth !== 'undefined') {
-                Auth.clearAuth().then(function() { window.location.href = '/login'; });
-            } else {
-                window.location.href = '/login';
-            }
-        }
 
         // --- VFS API ---
 
