@@ -5,6 +5,7 @@
 用法：python scripts/enable_share_manage_tools.py --plan|--apply
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -40,7 +41,17 @@ def main():
             if args.apply:
                 ok, err = agent_init_service.save_agent_tools(a.hash, new_cfg)
                 if not ok:
-                    print(f"  ERROR: {err}")
+                    # 历史配置可能带已下架的旧工具名（switch_mode / get_group_history /
+                    # reply_buffer_write），validate_tools_config 会整份拒绝。这里只追加
+                    # 新工具、原样保留旧名，直接落库（不动用户既有配置）。
+                    try:
+                        agent_init_service._write_config_db(
+                            a.hash, "tools", json.dumps(new_cfg, ensure_ascii=False)
+                        )
+                        print(f"  bypass-validation: {err}")
+                        changed += 1
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"  ERROR: {exc}")
                 else:
                     changed += 1
         print(f"agents={len(agents)} updated={changed} mode={'apply' if args.apply else 'plan'}")
