@@ -325,6 +325,7 @@ class Settings(BaseSettings):
     # 打开（.env 设 true）才启用。我们的部署在 .env 打开。
     LEGAL_ONBOARDING_ENABLED: bool = False   # 协议勾选/条款页/出境同意页
     STUDENT_VERIFICATION_ENABLED: bool = False  # 学生认证/配额分档/重试
+    AGENT_ONBOARDING_ENABLED: bool = False   # 注册收尾引导：创建第一个智能体（学习向导/自定义）
 
     # ─── 用户协议 / 隐私政策版本（账号级同意）────────────────────────
     # 注册时勾选同意后写入 users.agreement_version；修改协议文本时同步改这里。

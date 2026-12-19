@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>高级设置 · {{ agent.name }}</title>
+<script src="/static/js/token-sync.js"></script>
+<script src="/static/js/auth.js"></script>
+<link rel="stylesheet" href="/static/css/agent_ui.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="back-btn icon-only" href="/agent/{{ agent.hash }}/info" aria-label="返回聊天信息">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </a>
+    </div>
+    <div class="topbar-title">高级设置</div>
+    <div class="topbar-right"></div>
+  </header>
+
+  <main class="content">
+    <section class="group">
+      <a class="row click" href="/agent/{{ agent.hash }}/advanced/model">
+        <span class="row-label">模型与生成</span>
+        <span class="row-value">{{ model_name }} · 深度思考 · 流式 · 工具调用</span>
+        <span class="chev">›</span>
+      </a>
+      <a class="row click" href="/agent/{{ agent.hash }}/advanced/tools">
+        <span class="row-label">工具与能力</span>
+        <span class="row-value">{{ tools_enabled_count }} 个已启用</span>
+        <span class="chev">›</span>
+      </a>
+      <a class="row click" href="/agent/{{ agent.hash }}/advanced/channels">
+        <span class="row-label">通道与分享</span>
+        <span class="row-value">{{ shares_count }} 个分享 · TOTP · 心跳 · 会话</span>
+        <span class="chev">›</span>
+      </a>
+    </section>
+    <p class="muted">高级设置只放和这个智能体行为有关的东西。</p>
+  </main>
+</div>
+</body>
+</html>

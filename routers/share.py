@@ -842,3 +842,95 @@ async def unlock_share_by_token(token: str, request: Request, db: Session = Depe
     if not mapping:
         raise HTTPException(status_code=404, detail="分享链接无效或已过期")
     return await _unlock_share(mapping, request, token=token)
+
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 分享链接管理 API（/api/agent/{agent_hash}/shares）
+# ══════════════════════════════════════════════════════════════════════════
+from fastapi import Query
+from utils.auth import get_current_user
+from utils.csrf import csrf_protect
+from models.database import AgentProfile
+from pydantic import BaseModel as _ShareBaseModel
+from typing import Optional as _ShareOptional
+
+
+class _CreateShareBody(_ShareBaseModel):
+    path: str
+    password: _ShareOptional[str] = None
+    expires_hours: _ShareOptional[int] = None
+
+
+def _owned_agent_or_404(db: Session, agent_hash: str, user_id: int) -> AgentProfile:
+    agent = db.query(AgentProfile).filter(
+        AgentProfile.hash == str(agent_hash),
+        AgentProfile.user_id == int(user_id),
+    ).first()
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return agent
+
+
+@router.get("/api/agent/{agent_hash}/shares")
+async def list_agent_shares_api(
+    agent_hash: str,
+    status: str = Query("active"),
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    _owned_agent_or_404(db, agent_hash, user.id)
+    return share_svc.list_agent_shares(
+        db, agent_hash=agent_hash, user_id=user.id,
+        status=status, limit=limit, offset=offset,
+    )
+
+
+@router.post("/api/agent/{agent_hash}/shares", status_code=201)
+async def create_agent_share_api(
+    agent_hash: str,
+    body: _CreateShareBody,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
+    _owned_agent_or_404(db, agent_hash, user.id)
+    result = share_svc.create_share_link(
+        vfs_path=body.path,
+        mode="share",
+        password=body.password,
+        user_id=str(user.id),
+        expires_hours=body.expires_hours,
+        agent_hash=agent_hash,
+        db=db,
+    )
+    if not result or (isinstance(result, dict) and result.get("_error")):
+        err = (result or {}).get("_error", "create_failed")
+        code = 404 if err == "not_found" else 400
+        raise HTTPException(status_code=code, detail={"error": err, "message": (result or {}).get("message", "创建失败")})
+    from models.database import ShareMapping
+    m = db.query(ShareMapping).filter(
+        ShareMapping.agent_hash == str(agent_hash),
+        ShareMapping.user_id == str(user.id),
+        ShareMapping.slug == result.get("slug"),
+    ).order_by(ShareMapping.id.desc()).first()
+    return share_svc._share_item(m) if m is not None else result
+
+
+@router.delete("/api/agent/{agent_hash}/shares/{share_id}")
+async def revoke_agent_share_api(
+    agent_hash: str,
+    share_id: int,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+    _csrf: None = Depends(csrf_protect),
+):
+    _owned_agent_or_404(db, agent_hash, user.id)
+    item = share_svc.revoke_agent_share(
+        db, share_id=share_id, agent_hash=agent_hash, user_id=user.id
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return {"status": "revoked", "item": item}

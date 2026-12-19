@@ -921,3 +921,110 @@ def create_share_link(
         "mode": "share",
         "vfs_path": vfs_path,
     }
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 分享链接管理（列表 / 撤销）—— HTTP API 与 Agent 工具共用
+# ══════════════════════════════════════════════════════════════════════════
+
+def _iso_utc(dt) -> Optional[str]:
+    if dt is None:
+        return None
+    return dt.isoformat() + "Z" if not dt.isoformat().endswith("Z") else dt.isoformat()
+
+
+def _share_status(mapping, now: Optional[datetime] = None) -> str:
+    if getattr(mapping, "revoked_at", None) is not None:
+        return "revoked"
+    if getattr(mapping, "expires_at", None) is not None and (now or _utcnow()) > mapping.expires_at:
+        return "expired"
+    return "active"
+
+
+def share_url_for(mapping) -> str:
+    """按 create_share_link 的同一规则生成 URL。"""
+    agent_hash = (getattr(mapping, "agent_hash", "") or "").strip()
+    sub = f"{agent_hash}." if agent_hash else ""
+    base = str(_cfg("FECLAW_PUBLIC_URL", "") or "").strip().rstrip("/")
+    slug = getattr(mapping, "slug", None)
+    if slug:
+        return f"https://{sub}{base}/s/{slug}"
+    token = getattr(mapping, "share_hash", "") or ""
+    return f"https://{sub}{base}/share/{token}"
+
+
+def _share_item(mapping, now: Optional[datetime] = None) -> dict:
+    return {
+        "id": int(mapping.id),
+        "slug": mapping.slug,
+        "url": share_url_for(mapping),
+        "path": mapping.vfs_path,
+        "mode": mapping.mode,
+        "has_password": bool(mapping.password),
+        "status": _share_status(mapping, now),
+        "created_at": _iso_utc(mapping.created_at),
+        "expires_at": _iso_utc(mapping.expires_at),
+    }
+
+
+def list_agent_shares(db, *, agent_hash: str, user_id, status: str = "active",
+                      limit: int = 50, offset: int = 0) -> dict:
+    """列出某个 Agent 的分享链接（只查本人、当前 agent）。"""
+    from models.database import ShareMapping
+
+    status = (status or "active").strip().lower()
+    if status not in ("active", "expired", "revoked", "all"):
+        status = "active"
+    try:
+        limit = max(1, min(100, int(limit)))
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        offset = max(0, int(offset))
+    except (TypeError, ValueError):
+        offset = 0
+
+    now = _utcnow()
+    q = db.query(ShareMapping).filter(
+        ShareMapping.agent_hash == str(agent_hash),
+        ShareMapping.user_id == str(user_id),
+    )
+    if status == "active":
+        q = q.filter(ShareMapping.revoked_at.is_(None)).filter(
+            (ShareMapping.expires_at.is_(None)) | (ShareMapping.expires_at > now)
+        )
+    elif status == "expired":
+        q = q.filter(ShareMapping.revoked_at.is_(None)).filter(
+            ShareMapping.expires_at.isnot(None), ShareMapping.expires_at <= now
+        )
+    elif status == "revoked":
+        q = q.filter(ShareMapping.revoked_at.isnot(None))
+
+    total = q.count()
+    rows = (
+        q.order_by(ShareMapping.created_at.desc(), ShareMapping.id.desc())
+        .offset(offset).limit(limit).all()
+    )
+    return {"items": [_share_item(m, now) for m in rows], "total": int(total)}
+
+
+def revoke_agent_share(db, *, share_id, agent_hash: str, user_id) -> Optional[dict]:
+    """软删除：写 revoked_at；不属于当前 agent/user 返回 None。"""
+    from models.database import ShareMapping
+
+    try:
+        sid = int(share_id)
+    except (TypeError, ValueError):
+        return None
+    m = db.query(ShareMapping).filter(
+        ShareMapping.id == sid,
+        ShareMapping.agent_hash == str(agent_hash),
+        ShareMapping.user_id == str(user_id),
+    ).first()
+    if m is None:
+        return None
+    if m.revoked_at is None:
+        m.revoked_at = _utcnow()
+        db.commit()
+        db.refresh(m)
+    return _share_item(m)

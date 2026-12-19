@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>管理分享链接 · {{ agent.name }}</title>
+<script src="/static/js/token-sync.js"></script>
+<script src="/static/js/auth.js"></script>
+<link rel="stylesheet" href="/static/css/agent_ui.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="back-btn icon-only" href="/agent/{{ agent.hash }}/info" aria-label="返回聊天信息">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </a>
+    </div>
+    <div class="topbar-title">管理分享链接</div>
+    <div class="topbar-right"></div>
+  </header>
+
+  <main class="content">
+    <section class="card">
+      <h2>分享此智能体</h2>
+      <p class="muted" style="margin-bottom:12px;">生成该智能体的登录链接，对方使用你在 Authenticator 中看到的 6 位验证码登录。</p>
+      <button class="btn" id="genShareBtn" type="button">生成分享链接</button>
+      <div id="shareLinkResult" style="display:none;margin-top:12px;">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input class="input-box" id="shareLinkInput" type="text" readonly aria-label="分享链接">
+          <button class="btn ghost sm" id="copyAgentShareBtn" type="button">复制</button>
+        </div>
+        <div class="qr-box" id="shareCode"></div>
+      </div>
+    </section>
+
+    <section class="group" id="fileSharesGroup">
+      <div class="group-title" id="fileSharesCount">文件分享链接</div>
+      <div id="fileSharesList" class="list" style="padding:10px;">
+        {% if not shares %}
+        <div class="empty">暂无文件分享链接</div>
+        {% endif %}
+        {% for share in shares %}
+        <div class="list-card" data-share-hash="{{ share.share_hash }}" data-share-id="{{ share.id }}">
+          <div class="list-main">
+            <div class="list-title">{{ share.vfs_path }}</div>
+            <div class="list-sub">
+              {% if share.url %}<span class="share-url">{{ share.url }}</span>{% endif %}
+              <span>{% if share.expired %}已过期{% else %}有效期至 {{ share.expires_at_text }}{% endif %}</span>
+            </div>
+          </div>
+          <div class="list-actions">
+            {% if share.url %}
+            <button class="btn ghost sm share-copy-btn" type="button" data-url="{{ share.url }}">复制</button>
+            {% endif %}
+            <button class="btn ghost sm share-cancel-btn" type="button" data-share-id="{{ share.id }}">取消</button>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+    </section>
+    <p class="inline-error" id="pageError" style="display:none;"></p>
+  </main>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script>
+  const AGENT_HASH = {{ agent.hash|tojson }};
+  const SHARES_API = '/api/agent/{{ agent.hash }}/shares';
+
+  function showError(msg) {
+    const el = document.getElementById('pageError');
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
+  }
+
+  function showToast(msg, kind) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'toast show' + (kind ? ' ' + kind : '');
+    setTimeout(function () { t.className = 'toast'; }, 2500);
+  }
+
+  function copyText(text) {
+    const value = String(text || '').trim();
+    if (!value) { showToast('没有可复制的链接', 'error'); return; }
+    function fallback() {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = value;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(ok ? '已复制' : '复制失败，请手动复制', ok ? 'success' : 'error');
+      } catch (e) {
+        showToast('复制失败，请手动复制', 'error');
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(value).then(function () {
+        showToast('已复制', 'success');
+      }, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  document.getElementById('genShareBtn').addEventListener('click', async function () {
+    const btn = this;
+    btn.disabled = true;
+    btn.textContent = '生成中...';
+    showError('');
+    try {
+      const res = await Auth.fetch('/api/totp/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_hash: AGENT_HASH, code: '' })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error((data && (data.detail || data.message)) || ('HTTP ' + res.status));
+      document.getElementById('shareLinkInput').value = data.login_url || '';
+      const codeEl = document.getElementById('shareCode');
+      if (data.qr_data_url) {
+        codeEl.innerHTML = '<img src="' + String(data.qr_data_url) + '" alt="TOTP QR">';
+      } else {
+        codeEl.textContent = '（未生成绑定二维码）';
+      }
+      document.getElementById('shareLinkResult').style.display = 'block';
+    } catch (e) {
+      showError('生成失败：' + (e && e.message ? e.message : '请稍后重试'));
+    }
+    btn.disabled = false;
+    btn.textContent = '生成分享链接';
+  });
+
+  document.getElementById('copyAgentShareBtn').addEventListener('click', function () {
+    copyText(document.getElementById('shareLinkInput').value);
+  });
+
+  document.querySelectorAll('.share-copy-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      copyText(btn.getAttribute('data-url'));
+    });
+  });
+
+  async function cancelShare(shareId, card) {
+    if (!shareId) return;
+    if (!confirm('确定取消这个分享链接吗？')) return;
+    try {
+      const res = await Auth.fetch(SHARES_API + '/' + encodeURIComponent(shareId), {
+        method: 'DELETE'
+      });
+      if (!res.ok) {
+        let data = null;
+        try { data = await res.json(); } catch (e) { data = null; }
+        throw new Error((data && (data.detail || data.message)) || ('HTTP ' + res.status));
+      }
+      if (card && card.parentNode) card.parentNode.removeChild(card);
+      showToast('已取消分享', 'success');
+    } catch (e) {
+      showError('取消分享失败：' + (e && e.message ? e.message : '请稍后重试'));
+    }
+  }
+
+  document.querySelectorAll('.share-cancel-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      cancelShare(btn.getAttribute('data-share-id'), btn.closest('.list-card'));
+    });
+  });
+</script>
+</body>
+</html>

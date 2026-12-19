@@ -954,7 +954,11 @@ async def register_user(
                 else (
                     "/verify-student"
                     if getattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
-                    else "/"
+                    else (
+                        "/onboarding/create-agent"
+                        if getattr(settings, "AGENT_ONBOARDING_ENABLED", False)
+                        else "/"
+                    )
                 )
             ),
         })

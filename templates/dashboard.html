@@ -174,6 +174,56 @@
             font-size: var(--text-sm, 0.875rem);
             padding: 1.5rem 0;
         }
+        /* 创建 Agent 二选一卡片（学习向导 / 自定义） */
+        .create-option-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+            gap: 12px;
+            margin-top: 4px;
+        }
+        .create-option-card {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 6px;
+            padding: 14px 12px;
+            border-radius: 10px;
+            border: 1px solid rgba(255,255,255,0.08);
+            background: rgba(255,255,255,0.03);
+            cursor: pointer;
+            text-align: left;
+            color: inherit;
+            transition: border-color 0.15s ease, background 0.15s ease;
+        }
+        .create-option-card:hover {
+            border-color: rgba(255,255,255,0.25);
+            background: rgba(255,255,255,0.06);
+        }
+        .create-option-card.selected {
+            border-color: var(--accent-blue, #60a5fa);
+            background: rgba(96,165,250,0.12);
+            box-shadow: 0 0 0 1px rgba(96,165,250,0.4) inset;
+        }
+        .create-option-title {
+            font-size: var(--text-sm, 0.875rem);
+            font-weight: 600;
+            color: var(--text-primary, #fff);
+        }
+        .create-option-badge {
+            display: inline-block;
+            margin-left: 6px;
+            padding: 1px 7px;
+            border-radius: 999px;
+            background: rgba(96,165,250,0.25);
+            color: #c7d2fe;
+            font-size: 11px;
+            font-weight: 500;
+        }
+        .create-option-desc {
+            font-size: var(--text-xs, 0.75rem);
+            color: var(--text-muted, #999);
+            line-height: 1.4;
+        }
     </style>
     <!-- 认证检查（必须在页面渲染前执行） -->
     <script>window.ROOT_DOMAIN = "{{ feclaw_domain }}";</script>
@@ -306,11 +356,23 @@
                 <!-- 创建表单 -->
                 <div id="createStep-form">
                     <div class="form-group">
-                        <label class="form-label" for="agentNameInput">Agent 名称</label>
-                        <input type="text" id="agentNameInput" class="glass-input" placeholder="输入 Agent 名称..." maxlength="50">
+                        <label class="form-label" for="agentNameInput">Agent 名称（可留空）</label>
+                        <input type="text" id="agentNameInput" class="glass-input" placeholder="留空：学习向导默认“学习向导”，自定义默认“我的助手”" maxlength="50">
                     </div>
-                    <div class="template-section-label">选择模板 <span style="color:var(--text-muted);font-weight:400;">（必选）</span></div>
-                    <div id="templateGrid" class="template-grid" data-selected-id="">
+                    <div class="template-section-label">选择创建方式</div>
+                    <div id="createModeOptions" class="create-option-grid">
+                        <button type="button" class="create-option-card selected" id="createModeLearning" data-mode="learning">
+                            <span class="create-option-title">学习向导<span class="create-option-badge">推荐</span></span>
+                            <span class="create-option-desc">帮你分析题目、整理知识，直接开始对话</span>
+                        </button>
+                        <button type="button" class="create-option-card" id="createModeCustom" data-mode="custom">
+                            <span class="create-option-title">自定义</span>
+                            <span class="create-option-desc">自己配置人格与指令</span>
+                        </button>
+                    </div>
+                    <!-- 旧模板网格保留但不再显示（/api/console/templates 后端保留） -->
+                    <div class="template-section-label" style="display:none;">选择模板</div>
+                    <div id="templateGrid" class="template-grid" data-selected-id="" style="display:none;">
                         <div class="template-card-loading">模板加载中...</div>
                     </div>
                     <div id="createError" class="text-danger" style="display:none;margin-top:10px;"></div>
@@ -326,7 +388,7 @@
             </div>
             <div class="modal-footer">
                 <button class="glass-button" onclick="closeCreateModal()" id="createCancelBtn">取消</button>
-                <button class="glass-button glass-button-primary" onclick="submitCreateAgent()" id="createSubmitBtn" disabled>创建</button>
+                <button class="glass-button glass-button-primary" onclick="submitCreateAgent()" id="createSubmitBtn">创建并开始对话</button>
                 <button class="glass-button glass-button-primary" id="createDoneBtn" style="display:none;">继续配置</button>
             </div>
         </div>
@@ -336,10 +398,31 @@
         // === Create Agent Modal ===
         const createModalEl = document.getElementById('createAgentModal');
 
-        // 当前选中的模板 id（null = 未选）
+        // 当前选中的创建方式："learning"（默认，学习向导）| "custom"（自定义）
+        let _createMode = 'learning';
+        const LEARNING_TEMPLATE_ID = 'internal::learning';
+        // 旧的模板网格变量保留（网格已隐藏，不再作为必经步骤）
         let _selectedTemplateId = null;
         // 缓存从 API 加载到的模板列表，避免每次打开弹窗都重新请求
         let _cachedTemplates = null;
+
+        function createLabelForMode(mode) {
+            return mode === 'custom' ? '创建并进入配置' : '创建并开始对话';
+        }
+
+        function selectCreateMode(mode) {
+            _createMode = (mode === 'custom') ? 'custom' : 'learning';
+            const cards = document.querySelectorAll('#createModeOptions .create-option-card');
+            cards.forEach(c => {
+                const isSelected = c.getAttribute('data-mode') === _createMode;
+                c.classList.toggle('selected', isSelected);
+                c.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+            });
+            const submitBtn = document.getElementById('createSubmitBtn');
+            if (submitBtn && submitBtn.style.display !== 'none') {
+                submitBtn.textContent = createLabelForMode(_createMode);
+            }
+        }
 
         function escapeHtml(str) {
             if (str == null) return '';
@@ -401,22 +484,26 @@
             document.getElementById('createError').style.display = 'none';
             document.getElementById('createError').textContent = '';
             document.getElementById('agentNameInput').value = '';
+            document.getElementById('agentNameInput').disabled = false;
             document.getElementById('createSubmitBtn').style.display = '';
-            document.getElementById('createSubmitBtn').disabled = true;  // 必选模板
-            document.getElementById('createSubmitBtn').textContent = '创建';
+            document.getElementById('createSubmitBtn').disabled = false;
+            document.getElementById('createSubmitBtn').textContent = createLabelForMode('learning');
             document.getElementById('createCancelBtn').style.display = '';
             document.getElementById('createDoneBtn').style.display = 'none';
+            _createAgentRef = null;
+            _pendingCreateMode = null;
             _selectedTemplateId = null;
-            const grid = document.getElementById('templateGrid');
-            if (grid) {
-                grid.setAttribute('data-selected-id', '');
-                grid.querySelectorAll('.template-card').forEach(c => c.classList.remove('selected'));
-            }
+            selectCreateMode('learning');
             createModalEl.style.display = 'flex';
             document.getElementById('agentNameInput').focus();
-            // 每次打开都从缓存渲染；首次打开会触发 fetch
-            loadTemplateList(false);
         }
+
+        // 创建方式卡片点击切换（学习向导 / 自定义）
+        document.querySelectorAll('#createModeOptions .create-option-card').forEach(card => {
+            card.addEventListener('click', function () {
+                selectCreateMode(card.getAttribute('data-mode'));
+            });
+        });
 
         function closeCreateModal() {
             createModalEl.style.display = 'none';
@@ -436,66 +523,63 @@
         });
 
         let _createAgentRef = null;  // preserved agent reference for init retry
+        let _pendingCreateMode = null;
 
         async function submitCreateAgent() {
-            const name = document.getElementById('agentNameInput').value.trim();
+            const rawName = document.getElementById('agentNameInput').value.trim();
+            const mode = _createMode;
+            const name = rawName || (mode === 'custom' ? '我的助手' : '学习向导');
             const submitBtn = document.getElementById('createSubmitBtn');
             const errorEl = document.getElementById('createError');
-
-            if (!_selectedTemplateId) {
-                errorEl.textContent = '请先选择一个模板';
-                errorEl.style.display = 'block';
-                return;
-            }
 
             submitBtn.disabled = true;
             submitBtn.textContent = '创建中...';
             errorEl.style.display = 'none';
 
             try {
-                // Step 1: Create agent (带 template_id)
-                const createResp = await fetch('/api/console/agents', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name: name, template_id: _selectedTemplateId })
-                });
-                const createData = await createResp.json();
-                if (!createResp.ok) {
-                    throw new Error(createData.detail || '创建失败');
+                let agent = null;
+                if (_createAgentRef && _pendingCreateMode === mode) {
+                    // 上次已创建但初始化失败：重试只重新初始化
+                    agent = _createAgentRef;
+                } else {
+                    // Step 1: Create agent（学习向导带 template_id，自定义不带）
+                    const createBody = mode === 'learning'
+                        ? { name: name, template_id: LEARNING_TEMPLATE_ID }
+                        : { name: name };
+                    const createResp = await fetch('/api/console/agents', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(createBody)
+                    });
+                    const createData = await createResp.json();
+                    if (!createResp.ok) {
+                        throw new Error(createData.detail || '创建失败');
+                    }
+                    agent = createData.agent;
+                    _createAgentRef = agent;
+                    _pendingCreateMode = mode;
                 }
-                const agent = createData.agent;
-                _createAgentRef = agent;
 
-                // Step 2: Initialize agent（把 template_id 一并传给 init，让它加载模板的 persona）
-                await doInitializeAgent(agent, _selectedTemplateId);
+                // Step 2: Initialize agent（学习向导加载模板 persona 并 mark_configured）
+                await doInitializeAgent(agent, mode);
 
             } catch(e) {
                 errorEl.textContent = e.message;
                 errorEl.style.display = 'block';
                 submitBtn.disabled = false;
-                submitBtn.textContent = '创建';
+                submitBtn.textContent = createLabelForMode(mode);
                 // If agent was created but init failed, offer retry
-                if (_createAgentRef && e.message.includes('初始化')) {
+                if (_createAgentRef && _pendingCreateMode === mode) {
                     submitBtn.textContent = '重试初始化';
-                    submitBtn.onclick = async function() {
-                        submitBtn.disabled = true;
-                        submitBtn.textContent = '初始化中...';
-                        errorEl.style.display = 'none';
-                        try {
-                            await doInitializeAgent(_createAgentRef, _selectedTemplateId);
-                        } catch(retryErr) {
-                            errorEl.textContent = retryErr.message;
-                            errorEl.style.display = 'block';
-                            submitBtn.disabled = false;
-                            submitBtn.textContent = '重试初始化';
-                        }
-                    };
                 }
             }
         }
 
-        async function doInitializeAgent(agent, templateId) {
-            const initBody = templateId ? JSON.stringify({ template_id: templateId }) : '{}';
+        async function doInitializeAgent(agent, mode) {
+            const resolvedMode = mode === 'custom' ? 'custom' : 'learning';
+            const initBody = resolvedMode === 'learning'
+                ? JSON.stringify({ template_id: LEARNING_TEMPLATE_ID, mark_configured: true })
+                : '{}';
             const initResp = await fetch(`/api/console/agents/${agent.id}/initialize`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -506,19 +590,24 @@
                 throw new Error(initData.detail || '初始化失败');
             }
 
-            // Show success and redirect to configure
+            // 学习向导：直接进对话；自定义：进配置页
+            const targetUrl = resolvedMode === 'learning'
+                ? `/chat?agent=${agent.id}`
+                : `/agent/${agent.hash}/configure`;
+
+            // Show success and redirect
             document.getElementById('createStep-form').style.display = 'none';
             document.getElementById('createStep-success').style.display = 'block';
             document.getElementById('createSubmitBtn').style.display = 'none';
             document.getElementById('createCancelBtn').style.display = 'none';
             const doneBtn = document.getElementById('createDoneBtn');
             doneBtn.style.display = '';
+            doneBtn.textContent = resolvedMode === 'learning' ? '开始对话' : '继续配置';
             doneBtn.onclick = function() {
-                window.location.href = `/agent/${agent.hash}/configure`;
+                window.location.href = targetUrl;
             };
-            // Auto-redirect to configure page
             setTimeout(() => {
-                window.location.href = `/agent/${agent.hash}/configure`;
+                window.location.href = targetUrl;
             }, 1500);
         }
 

@@ -204,6 +204,10 @@
             'use strict';
 
             var statusTextEl = document.getElementById('statusText');
+            // 跳过按钮目标：开启 Agent 引导 → /onboarding/create-agent，否则 /
+            var NEXT_URL = {{ next_url | default('/') | tojson }};
+            // 认证成功后：若开启 Agent 引导且用户还没有 Agent → 去创建页；否则刷新本页
+            var NEXT_AFTER_VERIFIED = {{ next_after_verified | default(none) | tojson }};
 
             // 页面加载时同步最新认证状态
             async function refreshStatus() {
@@ -302,8 +306,13 @@
                         submitBtn.disabled = false;
                         skipBtn.disabled = false;
                         submitBtn.textContent = '提交认证';
-                        // 重新加载，让服务端按已认证状态重绘配额对比表的“当前身份”
-                        setTimeout(function () { window.location.reload(); }, 700);
+                        // 若开启了注册收尾引导且尚无 Agent，认证成功直接去创建页；
+                        // 否则重新加载，让服务端按已认证状态重绘配额对比表的“当前身份”
+                        if (NEXT_AFTER_VERIFIED) {
+                            setTimeout(function () { window.location.href = NEXT_AFTER_VERIFIED; }, 700);
+                        } else {
+                            setTimeout(function () { window.location.reload(); }, 700);
+                        }
                         return;
                     }
                     if (res.status === 202) {
@@ -329,7 +338,7 @@
 
             skipBtn.addEventListener('click', function () {
                 skipHint.style.display = 'block';
-                setTimeout(function () { window.location.href = '/'; }, 800);
+                setTimeout(function () { window.location.href = NEXT_URL; }, 800);
             });
         })();
     </script>

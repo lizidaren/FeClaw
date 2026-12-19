@@ -1542,7 +1542,8 @@ async def chat_page(request: Request, agent: Optional[int] = Query(None)):
             return _forbidden_page(request)
         return templates.TemplateResponse(request, "agent_chat.html", {
             "request": request,
-            "agent_hash": agent_hash
+            "agent_hash": agent_hash,
+            "agent_name": _agent_page_name(agent_hash),
         })
     return RedirectResponse(url="/dashboard", status_code=302)
 
@@ -1690,6 +1691,18 @@ def _check_agent_configured(agent_hash: str) -> bool:
         db.close()
 
 
+def _agent_page_name(agent_hash: str) -> str:
+    """页面标题用的 Agent 显示名（真实数据；不存在时回退 hash）。"""
+    db = SessionLocal()
+    try:
+        agent = db.query(AgentProfile).filter(AgentProfile.hash == agent_hash).first()
+        if not agent:
+            return f"Agent {agent_hash}"
+        return (agent.name or "").strip() or f"Agent {agent.hash}"
+    finally:
+        db.close()
+
+
 def _redirect_to_subdomain(agent_hash: str, path: str = "") -> RedirectResponse:
     """将根域名 agent 路径重定向到子域名
 
@@ -1731,7 +1744,11 @@ async def agent_chat(agent_hash: str, request: Request):
     sub = _redirect_to_subdomain(agent_hash, "/chat")
     if sub:
         return sub
-    return templates.TemplateResponse(request, "agent_chat.html", {"request": request, "agent_hash": agent_hash})
+    return templates.TemplateResponse(request, "agent_chat.html", {
+        "request": request,
+        "agent_hash": agent_hash,
+        "agent_name": _agent_page_name(agent_hash),
+    })
 
 
 @router.get("/agent/{agent_hash}/files", response_class=HTMLResponse)

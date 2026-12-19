@@ -17,6 +17,7 @@ from models.database import get_db, User, AgentProfile
 from models.agent_profile import status_label_for, status_tone_for
 from services.agent_jwt_service import agent_jwt_service
 from services.agent_init_service import agent_init_service
+from services.agent_welcome import ensure_welcome_session
 from utils.auth import get_current_user
 from utils.agent_access import agent_belongs_to_user
 from utils.csrf import csrf_protect
@@ -64,6 +65,67 @@ def _derived_status_fields(agent: AgentProfile) -> dict:
         "status_label": status_label_for(raw_status),
         "status_tone": status_tone_for(raw_status),
     }
+
+
+async def _read_optional_json_body(request: Request) -> dict:
+    """读取可选 JSON body；空 body / 非法 JSON 一律按空字典处理。
+
+    修复（2026-12-06，实机发现）：POST 无 body 时是 `Content-Length: 0`，
+    字符串 "0" 为真值，原先会去 `await request.json()` 解析空 body 并抛
+    JSONDecodeError → 500。
+    """
+    _cl = (request.headers.get("content-length") or "").strip()
+    if not _cl or _cl == "0":
+        return {}
+    try:
+        _parsed = await request.json()
+        if isinstance(_parsed, dict):
+            return _parsed
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        pass
+    return {}
+
+
+def _maybe_mark_configured(db: Session, agent: AgentProfile, mark_configured: bool) -> None:
+    """初始化成功后可选标记 configured_at（仅当原本为 None 时写一次）。"""
+    if not mark_configured:
+        return
+    if getattr(agent, "configured_at", None) is not None:
+        return
+    agent.configured_at = datetime.utcnow()
+    db.commit()
+    db.refresh(agent)
+
+
+LEARNING_TEMPLATE_ID = "internal::learning"
+
+
+def _maybe_ensure_welcome_session(
+    db: Session,
+    *,
+    user: User,
+    agent: AgentProfile,
+    mark_configured: bool,
+    template_id: str = None,
+) -> None:
+    """学习向导初始化完成后写入欢迎会话（幂等）；失败只记日志、不阻断。"""
+    if not mark_configured:
+        return
+    effective_template_id = template_id or getattr(agent, "template_id", None)
+    if effective_template_id != LEARNING_TEMPLATE_ID:
+        return
+    try:
+        ensure_welcome_session(db, user=user, agent=agent)
+    except Exception:
+        logger.exception(
+            "ensure_welcome_session failed (agent=%s, user=%s)",
+            getattr(agent, "hash", None),
+            getattr(user, "id", None),
+        )
+        try:
+            db.rollback()
+        except Exception:
+            pass
 
 
 # ==========================================
@@ -244,7 +306,14 @@ async def initialize_agent_by_hash(
     """
     agent = _get_owned_agent(db, agent_hash=agent_hash, user_id=user.id)
 
+    body = await _read_optional_json_body(request)
+    mark_configured = body.get("mark_configured", False) is True
+
     if agent.status == "initialized":
+        _maybe_mark_configured(db, agent, mark_configured)
+        _maybe_ensure_welcome_session(
+            db, user=user, agent=agent, mark_configured=mark_configured,
+        )
         return JSONResponse(content={
             "status": "already_initialized",
             "message": "Agent already initialized",
@@ -252,18 +321,6 @@ async def initialize_agent_by_hash(
         })
 
     # 获取可选的自定义配置
-    # 修复（2026-12-06，实机发现）：POST 无 body 时是 `Content-Length: 0`，
-    # 字符串 "0" 为真值，原先会去 `await request.json()` 解析空 body 并抛
-    # JSONDecodeError → 500。改为「长度非空且非 0 才尝试解析，解析失败按空字典」。
-    _cl = (request.headers.get("content-length") or "").strip()
-    body: dict = {}
-    if _cl and _cl != "0":
-        try:
-            _parsed = await request.json()
-            if isinstance(_parsed, dict):
-                body = _parsed
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            body = {}
     persona = body.get("persona", None)
     tools_config = body.get("tools", None)
     agent_config = body.get("config", None)
@@ -284,6 +341,12 @@ async def initialize_agent_by_hash(
         tools_config,
         agent_config,
         template_id,
+    )
+
+    _maybe_mark_configured(db, agent, mark_configured)
+    _maybe_ensure_welcome_session(
+        db, user=user, agent=agent, mark_configured=mark_configured,
+        template_id=template_id,
     )
 
     return JSONResponse(content={
@@ -654,7 +717,14 @@ async def initialize_agent(
     """
     agent = _get_owned_agent(db, agent_id=agent_id, user_id=user.id)
 
+    body = await _read_optional_json_body(request)
+    mark_configured = body.get("mark_configured", False) is True
+
     if agent.status == "initialized":
+        _maybe_mark_configured(db, agent, mark_configured)
+        _maybe_ensure_welcome_session(
+            db, user=user, agent=agent, mark_configured=mark_configured,
+        )
         return JSONResponse(content={
             "status": "already_initialized",
             "message": "Agent already initialized",
@@ -662,18 +732,6 @@ async def initialize_agent(
         })
 
     # 获取可选的自定义配置
-    # 修复（2026-12-06，实机发现）：POST 无 body 时是 `Content-Length: 0`，
-    # 字符串 "0" 为真值，原先会去 `await request.json()` 解析空 body 并抛
-    # JSONDecodeError → 500。改为「长度非空且非 0 才尝试解析，解析失败按空字典」。
-    _cl = (request.headers.get("content-length") or "").strip()
-    body: dict = {}
-    if _cl and _cl != "0":
-        try:
-            _parsed = await request.json()
-            if isinstance(_parsed, dict):
-                body = _parsed
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            body = {}
     persona = body.get("persona", None)
     tools_config = body.get("tools", None)
     agent_config = body.get("config", None)
@@ -692,6 +750,12 @@ async def initialize_agent(
         tools_config,
         agent_config,
         template_id,
+    )
+
+    _maybe_mark_configured(db, agent, mark_configured)
+    _maybe_ensure_welcome_session(
+        db, user=user, agent=agent, mark_configured=mark_configured,
+        template_id=template_id,
     )
 
     return JSONResponse(content={

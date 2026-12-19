@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>通道与分享 · {{ agent.name }}</title>
+<script src="/static/js/token-sync.js"></script>
+<script src="/static/js/auth.js"></script>
+<link rel="stylesheet" href="/static/css/agent_ui.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="back-btn" id="cancelBtn" type="button">取消</button>
+    </div>
+    <div class="topbar-title">通道与分享</div>
+    <div class="topbar-right">
+      <button class="top-action" id="saveBtn" type="button">保存</button>
+    </div>
+  </header>
+
+  <main class="content">
+    <section class="card">
+      <div class="field-row">
+        <span>微信绑定</span>
+        <span class="muted" id="wechatBoundText">{{ "已绑定" if agent.wechat_bound else "未绑定" }}</span>
+      </div>
+      <div class="field-row">
+        <span>分享此 Agent</span>
+        <span class="muted"><a href="/agent/{{ agent.hash }}/shares">{{ shares_count }} 个分享链接 ›</a></span>
+      </div>
+      <div class="field-row">
+        <span>TOTP 权限码</span>
+        <span class="muted" id="totpText">{{ "已生成" if agent.totp_configured else "未生成" }}</span>
+      </div>
+      <div class="field-row">
+        <span>活跃会话</span>
+        <span class="muted" id="activeSessionText">{{ active_session_count }} 个</span>
+      </div>
+      <div class="field-row">
+        <span>心跳间隔（秒）</span>
+        <input class="num" id="heartbeat_interval" type="number" min="60" max="3600" aria-label="心跳间隔（秒）">
+      </div>
+      <div class="field-row">
+        <span>会话摘要触发消息数</span>
+        <input class="num" id="session_summary_trigger_count" type="number" min="10" max="500" aria-label="会话摘要触发消息数">
+      </div>
+      <div class="field-row">
+        <span>自动加载会话</span>
+        <label class="switch"><input type="checkbox" id="session_auto_load" aria-label="自动加载会话"><span class="slider"></span></label>
+      </div>
+      <p class="inline-error" id="pageError" style="display:none;"></p>
+    </section>
+
+    <section class="group" id="activeSessionsGroup" style="display:none;">
+      <div class="group-title">最近会话</div>
+      <div id="activeSessionsList" class="list" style="padding:10px;"></div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script>
+  const AGENT_HASH = {{ agent.hash|tojson }};
+  const AGENT_ID = {{ agent.id|tojson }};
+  const RETURN_URL = '/agent/{{ agent.hash }}/advanced';
+  const SESSIONS_API = '/api/console/agents/{{ agent.id }}/sessions?limit=100';
+  let configRevision = null;
+
+  const CONFIG_FIELD_MAP = [
+    { key: 'heartbeat.interval', channel: null, id: 'heartbeat_interval', type: 'int' },
+    { key: 'session.summary_trigger_count', channel: null, id: 'session_summary_trigger_count', type: 'int' },
+    { key: 'session.auto_load', channel: null, id: 'session_auto_load', type: 'bool' }
+  ];
+
+  function goBack() {
+    if (window.history && window.history.length > 1) window.history.back();
+    else window.location.href = RETURN_URL;
+  }
+
+  function showError(msg) {
+    const el = document.getElementById('pageError');
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
+  }
+
+  function showToast(msg, kind) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'toast show' + (kind ? ' ' + kind : '');
+    setTimeout(function () { t.className = 'toast'; }, 2500);
+  }
+
+  function fieldOf(fields, spec) {
+    return fields.find(function (f) {
+      return f.key === spec.key && (f.channel || null) === spec.channel;
+    }) || null;
+  }
+
+  function failureText(data) {
+    if (data && data.conflict) return '未保存：配置已被其他会话修改，请刷新后重试';
+    const failed = (data && data.failed) || [];
+    if (!failed.length) return '未保存：' + ((data && (data.message || data.error)) || '未知错误');
+    return '未保存（' + failed.length + ' 项失败）：' + failed.map(function (item) {
+      return (item.channel ? item.channel + '.' : '') + item.key + (item.error ? '（' + item.error + '）' : '');
+    }).join('；');
+  }
+
+  async function loadConfig() {
+    try {
+      const res = await Auth.fetch('/api/ui/settings/agent?agent_hash=' + encodeURIComponent(AGENT_HASH));
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (data.ok !== true || !data.fields) {
+        configRevision = null;
+        showError('加载配置失败：' + ((data && data.message) || '服务端未返回配置'));
+        return;
+      }
+      CONFIG_FIELD_MAP.forEach(function (spec) {
+        const field = fieldOf(data.fields, spec);
+        const el = document.getElementById(spec.id);
+        if (!el || !field) return;
+        if (spec.type === 'bool') el.checked = field.value === true;
+        else el.value = field.value;
+      });
+      configRevision = data.revision || null;
+      showError('');
+    } catch (e) {
+      configRevision = null;
+      showError('加载配置失败：' + (e && e.message ? e.message : '请稍后重试'));
+    }
+  }
+
+  async function loadWechatStatus() {
+    try {
+      const res = await Auth.fetch('/api/wechat/binding?agent_hash=' + encodeURIComponent(AGENT_HASH));
+      if (!res.ok) return;
+      const data = await res.json();
+      document.getElementById('wechatBoundText').textContent = data.bound ? '已绑定' : '未绑定';
+    } catch (e) { /* 保留服务端渲染值 */ }
+  }
+
+  async function loadActiveSessions() {
+    try {
+      const res = await Auth.fetch(SESSIONS_API);
+      if (!res.ok) return;
+      const data = await res.json();
+      const sessions = (data && Array.isArray(data.sessions)) ? data.sessions : [];
+      const active = sessions.filter(function (s) { return !s.is_archived; });
+      document.getElementById('activeSessionText').textContent = active.length + ' 个';
+      const group = document.getElementById('activeSessionsGroup');
+      const list = document.getElementById('activeSessionsList');
+      list.innerHTML = '';
+      if (!active.length) { group.style.display = 'none'; return; }
+      group.style.display = 'block';
+      active.slice(0, 5).forEach(function (s) {
+        const link = document.createElement('a');
+        link.className = 'list-card';
+        link.href = '/agent/{{ agent.hash }}/chat?session=' + encodeURIComponent(s.session_id);
+        const main = document.createElement('div');
+        main.className = 'list-main';
+        const title = document.createElement('div');
+        title.className = 'list-title';
+        title.textContent = String(s.topic || '新对话').replace(/^\[(web|mobile)\]\s*/i, '') || '新对话';
+        const sub = document.createElement('div');
+        sub.className = 'list-sub';
+        sub.textContent = (s.message_count || 0) + ' 条消息';
+        main.appendChild(title);
+        main.appendChild(sub);
+        link.appendChild(main);
+        list.appendChild(link);
+      });
+    } catch (e) { /* 保留服务端渲染值 */ }
+  }
+
+  document.getElementById('cancelBtn').addEventListener('click', goBack);
+
+  document.getElementById('saveBtn').addEventListener('click', async function () {
+    if (configRevision === null) {
+      showError('配置尚未加载完成，请刷新后重试');
+      return;
+    }
+    const btn = this;
+    btn.disabled = true;
+    btn.textContent = '保存中...';
+    const updates = CONFIG_FIELD_MAP.map(function (spec) {
+      const el = document.getElementById(spec.id);
+      const value = spec.type === 'bool' ? (el.checked ? 'true' : 'false') : el.value;
+      return { key: spec.key, channel: spec.channel, value: value };
+    });
+    try {
+      const res = await Auth.fetch('/api/ui/settings/agent', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_hash: AGENT_HASH, updates: updates, base_revision: configRevision })
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      if (res.status === 409 || (data && data.conflict)) {
+        const msg = failureText(data);
+        showError(msg);
+        showToast(msg, 'error');
+      } else if (!res.ok) {
+        showError('未保存：HTTP ' + res.status);
+        showToast('保存失败', 'error');
+      } else if (data && data.ok === true && !(data.failed && data.failed.length)) {
+        if (data.revision) configRevision = data.revision;
+        showError('');
+        showToast('已保存', 'success');
+      } else {
+        if (data && data.revision) configRevision = data.revision;
+        const msg = failureText(data);
+        showError(msg);
+        showToast(msg, 'error');
+      }
+    } catch (e) {
+      showError('保存失败：' + (e && e.message ? e.message : '请稍后重试'));
+      showToast('保存失败', 'error');
+    }
+    btn.disabled = false;
+    btn.textContent = '保存';
+  });
+
+  loadConfig();
+  loadWechatStatus();
+  loadActiveSessions();
+</script>
+</body>
+</html>

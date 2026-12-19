@@ -94,6 +94,9 @@ class CreateSessionRequest(BaseModel):
     agent_hash: str
     # 可选：会话主题。Mobile 端通常不传，前端按空 topic 显示占位文案。
     topic: Optional[str] = None
+    # 可选渠道：默认 mobile（兼容既有 Mobile 调用方）；Web 新建对话传 "web"，
+    # 否则后续 /api/chat/stream(channel=web) 会因 topic 前缀不匹配拒绝该会话。
+    channel: Optional[str] = None
 
 
 class CreateSessionResponse(BaseModel):
@@ -1516,6 +1519,9 @@ async def create_chat_session(
     require_totp_scope(req, agent_hash)
 
     # 创建新会话（topic 保留渠道前缀，主题内容留空 → 客户端走占位文案）
+    req_channel = (request.channel or CHANNEL_MOBILE).strip().lower()
+    if req_channel not in ("web", "mobile"):
+        raise HTTPException(status_code=400, detail="channel must be 'web' or 'mobile'")
     new_session_id = f"sess_{_uuid.uuid4().hex[:16]}"
     now = datetime.utcnow()
     session = ConversationSession(
@@ -1530,7 +1536,7 @@ async def create_chat_session(
         is_archived=False,
     )
     # 渠道信息存在 topic 字段（与 Web/WeChat 一致）
-    session.topic = f"[{CHANNEL_MOBILE}]" if not request.topic else f"[{CHANNEL_MOBILE}]{request.topic}"
+    session.topic = f"[{req_channel}]" if not request.topic else f"[{req_channel}]{request.topic}"
     db.add(session)
     db.commit()
     db.refresh(session)

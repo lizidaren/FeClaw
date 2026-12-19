@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>模型与生成 · {{ agent.name }}</title>
+<script src="/static/js/token-sync.js"></script>
+<script src="/static/js/auth.js"></script>
+<link rel="stylesheet" href="/static/css/agent_ui.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="back-btn" id="cancelBtn" type="button">取消</button>
+    </div>
+    <div class="topbar-title">模型与生成</div>
+    <div class="topbar-right">
+      <button class="top-action" id="saveBtn" type="button">保存</button>
+    </div>
+  </header>
+
+  <main class="content">
+    <section class="card">
+      <div class="field-row"><span>当前模型</span><span class="muted" id="currentModel">{{ model_name }}</span></div>
+      <div class="field-row">
+        <span>Web 深度思考</span>
+        <label class="switch"><input type="checkbox" id="web_deep_thinking" aria-label="Web 深度思考"><span class="slider"></span></label>
+      </div>
+      <div class="field-row">
+        <span>Web 流式输出</span>
+        <label class="switch"><input type="checkbox" id="web_streaming" aria-label="Web 流式输出"><span class="slider"></span></label>
+      </div>
+      <div class="field-row">
+        <span>Web 显示工具调用</span>
+        <label class="switch"><input type="checkbox" id="web_show_tool_calls" aria-label="Web 显示工具调用"><span class="slider"></span></label>
+      </div>
+      <div class="field-row">
+        <span>微信 显示工具调用</span>
+        <label class="switch"><input type="checkbox" id="wechat_show_tool_calls" aria-label="微信 显示工具调用"><span class="slider"></span></label>
+      </div>
+      <div class="field-row">
+        <span>微信 深度思考</span>
+        <label class="switch"><input type="checkbox" id="wechat_deep_thinking" aria-label="微信 深度思考"><span class="slider"></span></label>
+      </div>
+      <div class="field-row">
+        <span>智能路由（Smart Router）</span>
+        <label class="switch"><input type="checkbox" id="sr_enabled" aria-label="智能路由"><span class="slider"></span></label>
+      </div>
+      <p class="inline-error" id="pageError" style="display:none;"></p>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script>
+  const AGENT_HASH = {{ agent.hash|tojson }};
+  const AGENT_ID = {{ agent.id|tojson }};
+  const RETURN_URL = '/agent/{{ agent.hash }}/advanced';
+  const CONFIG_API = '/api/console/agents/{{ agent.id }}/config';
+  let configRevision = null;
+
+  const CONFIG_FIELD_MAP = [
+    { key: 'deep_thinking', channel: 'web', id: 'web_deep_thinking' },
+    { key: 'streaming', channel: 'web', id: 'web_streaming' },
+    { key: 'show_tool_calls', channel: 'web', id: 'web_show_tool_calls' },
+    { key: 'show_tool_calls', channel: 'wechat', id: 'wechat_show_tool_calls' },
+    { key: 'deep_thinking', channel: 'wechat', id: 'wechat_deep_thinking' },
+    { key: 'sr_enabled', channel: null, id: 'sr_enabled' }
+  ];
+
+  function goBack() {
+    if (window.history && window.history.length > 1) window.history.back();
+    else window.location.href = RETURN_URL;
+  }
+
+  function showError(msg) {
+    const el = document.getElementById('pageError');
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
+  }
+
+  function showToast(msg, kind) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'toast show' + (kind ? ' ' + kind : '');
+    setTimeout(function () { t.className = 'toast'; }, 2500);
+  }
+
+  function fieldOf(fields, spec) {
+    return fields.find(function (f) {
+      return f.key === spec.key && (f.channel || null) === spec.channel;
+    }) || null;
+  }
+
+  function failureText(data) {
+    if (data && data.conflict) return '未保存：配置已被其他会话修改，请刷新后重试';
+    const failed = (data && data.failed) || [];
+    if (!failed.length) return '未保存：' + ((data && (data.message || data.error)) || '未知错误');
+    return '未保存（' + failed.length + ' 项失败）：' + failed.map(function (item) {
+      return (item.channel ? item.channel + '.' : '') + item.key + (item.error ? '（' + item.error + '）' : '');
+    }).join('；');
+  }
+
+  async function loadModel() {
+    try {
+      const res = await Auth.fetch(CONFIG_API);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.config && data.config.llm_model) {
+        document.getElementById('currentModel').textContent = data.config.llm_model;
+      }
+    } catch (e) { /* 保留服务端渲染值 */ }
+  }
+
+  async function loadConfig() {
+    try {
+      const res = await Auth.fetch('/api/ui/settings/agent?agent_hash=' + encodeURIComponent(AGENT_HASH));
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (data.ok !== true || !data.fields) {
+        configRevision = null;
+        showError('加载配置失败：' + ((data && data.message) || '服务端未返回配置'));
+        return;
+      }
+      CONFIG_FIELD_MAP.forEach(function (spec) {
+        const field = fieldOf(data.fields, spec);
+        const el = document.getElementById(spec.id);
+        if (el && field) el.checked = field.value === true;
+      });
+      configRevision = data.revision || null;
+      showError('');
+    } catch (e) {
+      configRevision = null;
+      showError('加载配置失败：' + (e && e.message ? e.message : '请稍后重试'));
+    }
+  }
+
+  document.getElementById('cancelBtn').addEventListener('click', goBack);
+
+  document.getElementById('saveBtn').addEventListener('click', async function () {
+    if (configRevision === null) {
+      showError('配置尚未加载完成，请刷新后重试');
+      return;
+    }
+    const btn = this;
+    btn.disabled = true;
+    btn.textContent = '保存中...';
+    const updates = CONFIG_FIELD_MAP.map(function (spec) {
+      const el = document.getElementById(spec.id);
+      return { key: spec.key, channel: spec.channel, value: el.checked ? 'true' : 'false' };
+    });
+    try {
+      const res = await Auth.fetch('/api/ui/settings/agent', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_hash: AGENT_HASH, updates: updates, base_revision: configRevision })
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      if (res.status === 409 || (data && data.conflict)) {
+        const msg = failureText(data);
+        showError(msg);
+        showToast(msg, 'error');
+      } else if (!res.ok) {
+        showError('未保存：HTTP ' + res.status);
+        showToast('保存失败', 'error');
+      } else if (data && data.ok === true && !(data.failed && data.failed.length)) {
+        if (data.revision) configRevision = data.revision;
+        showError('');
+        showToast('已保存', 'success');
+      } else {
+        if (data && data.revision) configRevision = data.revision;
+        const msg = failureText(data);
+        showError(msg);
+        showToast(msg, 'error');
+      }
+    } catch (e) {
+      showError('保存失败：' + (e && e.message ? e.message : '请稍后重试'));
+      showToast('保存失败', 'error');
+    }
+    btn.disabled = false;
+    btn.textContent = '保存';
+  });
+
+  loadModel();
+  loadConfig();
+</script>
+</body>
+</html>

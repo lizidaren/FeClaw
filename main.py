@@ -88,6 +88,7 @@ from models.database import init_db, SessionLocal, User, engine
 from utils.auth import generate_salt, hash_password
 from routers import static_site, static_site_public, workspace, wechat, oauth, console, health, vfs_image_dedup, sandbox, share, share_reference, vfs_view, apps_gateway, fehub, dashboard
 from routers.feclaw_domain import router as feclaw_domain_router
+from routers.agent_ui import router as agent_ui_router
 from routers.feclaw_chat import router as feclaw_chat_router
 from routers.agent_config_ui import router as agent_config_ui_router
 from routers.agent_config import router as agent_config_router
@@ -1094,6 +1095,7 @@ def _normal_router_plan(desktop_enabled: bool):
         ("apps_gateway", apps_gateway.router),  # 必须在 feclaw_domain 之前
         ("fehub", fehub.router),
         ("feclaw_domain", feclaw_domain_router),
+        ("agent_ui", agent_ui_router),  # 聊天页 info/chats/配置页（normal only）
         # FIX-B：Agent 作用域 TOTP 会话探测（紧邻 feclaw_domain 的 /api/totp/*，
         # 必须早于 static_site_public 的 catch-all；只增加一条 GET，不改既有顺序）。
         ("totp", totp_router),

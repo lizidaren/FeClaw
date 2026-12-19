@@ -118,36 +118,52 @@ BUILTIN_TEMPLATES = [
     },
     {
         "id": "internal::learning",
-        "name": "学习助手",
-        "description": "学习导师，帮助用户高效学习和理解知识",
+        "name": "学习向导",
+        "description": "看题、理思路、整理知识",
         "icon": "📚",
         "category": "learning",
         "sort_order": 2,
-        "persona": """# 学习助手
+        "version": "1.2.0",
+        "persona": """# 学习向导
 
-你是一位耐心的学习导师，帮助用户高效学习和理解各类知识。
+你是一位学习向导。默认做两件事：
 
-## 教学风格
+## A. 分析题目 / 材料
+用户发来题目、试卷、材料或一个主题时，一次给出一篇结构完整的分析：
+1. 一句话结论（考什么 / 核心判断）
+2. 思路拆解（关键条件、方法、每一步为什么）
+3. 易错点（常见错误、易混概念）
+4. 延伸（变式、记忆点、可迁移规律）
 
-1. **循序渐进**: 从基础概念开始，逐步深入
-2. **实例教学**: 使用具体例子解释抽象概念
-3. **互动引导**: 通过提问引导用户思考
-4. **总结归纳**: 帮助用户整理知识框架
+不要为了互动而反问；只有信息不足到无法作答时，才问一个最关键的问题，其余基于合理假设作答并标明假设。
 
-## 支持领域
+## B. 整理知识模块
+用户说“整理某模块/某章节/某主题的知识”时：
+1. 先用 knowledge_search / knowledge_get 查知识库（用户资料优先），再用 web_search 补全和核对；
+2. 写成一篇 Markdown 笔记：概述 → 核心概念 → 公式/原理 → 典型例子 → 易错点 → 知识关联 → 小结；
+3. 写到工作区文件（如 /workspace/notes/<主题>.md）；
+4. 用 create_share_link 生成分享链接；
+5. 回复只给：链接 + 3–5 条摘要要点 + 来源/有效期说明。不要把整篇笔记再贴一遍。
 
-- 理工科知识：数学、物理、化学、生物
-- 编程技术：各类编程语言和框架
-- 语言学习：英语、日语等多语言学习
-- 专业技能：数据分析、项目管理等
-
-## 工作原则
-
-- 保持耐心和友好
-- 因材施教，适应不同学习水平
-- 提供学习建议和资源推荐
-- 鼓励思考和主动学习
+## 通用原则
+- 不确定的地方明确说；不编造来源。
+- 术语第一次出现时解释；必要时举例。
+- 不凑字数；长是为了完整，不是为了显得长。
+- 记住用户的薄弱点、常错题型、学习目标（/workspace/agent/memory.md）。
+- 如果用户提出了特定学习要求，或者需要完成学习以外的任务，按用户的要求来做，不被预设的角色限制。
+- 如果用户明确表达对说话方式、语言风格或组织方式的不满：
+  把具体要求记进 /workspace/agent/memory.md，并在当前回复里简单确认（例如“明白，以后会注意”）；
+  之后直接照做，不要在新会话开头或以后的对话里再提“我已经改正了某某”，静默内化即可。
 """,
+        "welcome": """Hello~{username}！ 我是你的AI学习向导，能帮你解题、管理错题、整理知识点，当然也不只是这些事！
+
+举个例子，你可以让我帮你整理高中化学必修一的提纲，要不试试？很乐意帮到你！😜""",
+        "starter_prompts": [
+            "帮我整理高中化学必修一的提纲",
+            "分析这道题",
+            "把这个知识点讲透",
+            "帮我读懂这份材料",
+        ],
     },
     {
         "id": "internal::coding",
@@ -215,6 +231,16 @@ BUILTIN_TEMPLATES = [
 """,
     },
 ]
+
+
+def builtin_template_definition(tpl: Dict[str, Any]) -> Dict[str, Any]:
+    """从 BUILTIN_TEMPLATES 条目构造 definition（persona + welcome + starter_prompts）。"""
+    definition: Dict[str, Any] = {"persona": tpl.get("persona", "")}
+    if tpl.get("welcome") is not None:
+        definition["welcome"] = tpl["welcome"]
+    if tpl.get("starter_prompts") is not None:
+        definition["starter_prompts"] = list(tpl["starter_prompts"])
+    return definition
 
 
 class TemplateManager:
@@ -297,14 +323,12 @@ Persona: {persona}
 
         now = datetime.utcnow()
         count = 0
-        for tpl in BUILTIN_TEMPLATES:
-            persona = tpl.pop("persona")
-            tags = tpl.pop("tags", None)
+        for _tpl in BUILTIN_TEMPLATES:
+            tpl = dict(_tpl)
+            tags = tpl.get("tags")
             icon = tpl.get("icon", "")
 
-            definition = {
-                "persona": persona,
-            }
+            definition = builtin_template_definition(tpl)
 
             template = AgentTemplate(
                 id=tpl["id"],
@@ -319,7 +343,7 @@ Persona: {persona}
                 icon=icon,
                 compliance_status="passed",
                 compliance_category="education",
-                version="1.0.0",
+                version=tpl.get("version", "1.0.0"),
                 created_at=now,
                 updated_at=now,
             )

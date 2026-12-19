@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>管理聊天记录 · {{ agent.name }}</title>
+<script src="/static/js/token-sync.js"></script>
+<script src="/static/js/auth.js"></script>
+<link rel="stylesheet" href="/static/css/agent_ui.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="back-btn icon-only" href="/agent/{{ agent.hash }}/info" aria-label="返回聊天信息">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </a>
+    </div>
+    <div class="topbar-title">管理聊天记录</div>
+    <div class="topbar-right"></div>
+  </header>
+
+  <main class="content">
+    <div style="display:flex;gap:10px;align-items:center;">
+      <button class="btn" id="newChatBtn" type="button" style="flex:1;">新建对话</button>
+      <a class="btn ghost" href="/agent/{{ agent.hash }}/chats/search" aria-label="搜索聊天记录" style="display:inline-flex;align-items:center;justify-content:center;">搜索</a>
+    </div>
+
+    <section class="group" id="sessionGroup">
+      <div class="group-title" id="sessionCount">加载中...</div>
+      <div id="sessionList" class="list" style="padding:10px;"></div>
+    </section>
+    <p class="inline-error" id="pageError" style="display:none;"></p>
+  </main>
+</div>
+<script>
+  const AGENT_HASH = {{ agent.hash|tojson }};
+  const AGENT_NAME = {{ agent.name|tojson }};
+  const CHAT_BASE = '/agent/' + encodeURIComponent(AGENT_HASH) + '/chat';
+
+  function parseServerTime(value) {
+    if (value === null || value === undefined || value === '') return null;
+    let s = String(value).trim();
+    if (!s) return null;
+    if (/[zZ]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(s)) {
+      const d = new Date(s);
+      return isNaN(d.getTime()) ? null : d;
+    }
+    s = s.replace(/^(\d{4}-\d{2}-\d{2})[ ]+/, '$1T');
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) s += 'Z';
+    const d = new Date(s);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  function formatTime(value) {
+    const d = parseServerTime(value);
+    if (!d) return '';
+    return d.toLocaleString(undefined, {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false
+    });
+  }
+
+  function sessionTitle(s) {
+    const raw = (s && (s.topic_display || s.last_message || '')) || '';
+    const text = String(raw).replace(/\s+/g, ' ').trim();
+    if (text) return text.length > 30 ? text.slice(0, 30) + '…' : text;
+    return '新对话';
+  }
+
+  function renderSessions(sessions) {
+    const list = document.getElementById('sessionList');
+    const count = document.getElementById('sessionCount');
+    list.innerHTML = '';
+    count.textContent = '共 ' + sessions.length + ' 个会话';
+    if (!sessions.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂无聊天记录';
+      list.appendChild(empty);
+      return;
+    }
+    sessions.forEach(function (s) {
+      const card = document.createElement('div');
+      card.className = 'list-card';
+
+      const link = document.createElement('a');
+      link.className = 'list-main';
+      link.href = CHAT_BASE + '?session=' + encodeURIComponent(s.session_id);
+      const title = document.createElement('div');
+      title.className = 'list-title';
+      title.textContent = sessionTitle(s);
+      const sub = document.createElement('div');
+      sub.className = 'list-sub';
+      sub.textContent = (s.message_count || 0) + ' 条消息 · ' + (formatTime(s.updated_at) || '—');
+      link.appendChild(title);
+      link.appendChild(sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'list-actions';
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'btn ghost sm';
+      del.textContent = '归档';
+      del.addEventListener('click', async function () {
+        if (!confirm('确定要归档这个会话吗？')) return;
+        del.disabled = true;
+        try {
+          const res = await Auth.fetch('/api/chat/sessions/' + encodeURIComponent(s.session_id), { method: 'DELETE' });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          loadSessions();
+        } catch (e) {
+          del.disabled = false;
+          showError('归档失败：' + (e && e.message ? e.message : '请稍后重试'));
+        }
+      });
+      actions.appendChild(del);
+
+      card.appendChild(link);
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  }
+
+  function showError(msg) {
+    const el = document.getElementById('pageError');
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
+  }
+
+  async function loadSessions() {
+    showError('');
+    try {
+      const res = await Auth.fetch('/api/chat/sessions?agent_hash=' + encodeURIComponent(AGENT_HASH));
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      renderSessions(Array.isArray(data) ? data : []);
+    } catch (e) {
+      document.getElementById('sessionCount').textContent = '加载失败';
+      showError('加载会话列表失败：' + (e && e.message ? e.message : '请稍后重试'));
+    }
+  }
+
+  document.getElementById('newChatBtn').addEventListener('click', async function () {
+    const btn = this;
+    btn.disabled = true;
+    try {
+      const res = await Auth.fetch('/api/chat/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_hash: AGENT_HASH, channel: 'web' })
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (!data || !data.session_id) throw new Error('未返回会话 ID');
+      window.location.href = CHAT_BASE + '?session=' + encodeURIComponent(data.session_id);
+    } catch (e) {
+      btn.disabled = false;
+      showError('新建对话失败：' + (e && e.message ? e.message : '请稍后重试'));
+    }
+  });
+
+  loadSessions();
+</script>
+</body>
+</html>

@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>聊天信息 · {{ agent.name }}</title>
+<script src="/static/js/token-sync.js"></script>
+<script src="/static/js/auth.js"></script>
+<link rel="stylesheet" href="/static/css/agent_ui.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="back-btn icon-only" href="/agent/{{ agent.hash }}/chat" aria-label="返回聊天">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </a>
+    </div>
+    <div class="topbar-title">聊天信息</div>
+    <div class="topbar-right"></div>
+  </header>
+
+  <main class="content">
+    <section class="profile">
+      <div class="avatar-lg" aria-hidden="true">{{ agent.avatar_char }}</div>
+      <div>
+        <div class="profile-name">{{ agent.name }}</div>
+        <div class="profile-sub">创建于 <span id="createdAt" data-utc="{{ agent.created_at_iso }}">{{ agent.created_at_text }}</span></div>
+      </div>
+    </section>
+
+    <section class="group">
+      <a class="row click" href="/agent/{{ agent.hash }}/chats">
+        <span class="row-label">管理聊天记录</span><span class="chev">›</span>
+      </a>
+      <a class="row click" href="/agent/{{ agent.hash }}/files">
+        <span class="row-label">管理文件</span><span class="chev">›</span>
+      </a>
+      <a class="row click" href="/agent/{{ agent.hash }}/shares">
+        <span class="row-label">管理分享链接</span><span class="chev">›</span>
+      </a>
+    </section>
+
+    <section class="group">
+      <a class="row click" href="/agent/{{ agent.hash }}/wechat">
+        <span class="row-label">绑定微信</span>
+        <span class="row-value" id="wechatStatus">{{ "已绑定" if agent.wechat_bound else "未绑定" }}</span>
+        <span class="chev">›</span>
+      </a>
+    </section>
+
+    <section class="group">
+      <a class="row click" href="/agent/{{ agent.hash }}/rename">
+        <span class="row-label">修改名称</span><span class="chev">›</span>
+      </a>
+      <a class="row click" href="/agent/{{ agent.hash }}/preferences">
+        <span class="row-label">修改偏好</span><span class="chev">›</span>
+      </a>
+      <a class="row click" href="/agent/{{ agent.hash }}/advanced">
+        <span class="row-label">高级设置</span><span class="chev">›</span>
+      </a>
+    </section>
+
+    <section class="group">
+      <button class="row click danger" id="deleteAgentBtn" type="button" style="width:100%;background:none;border:0;text-align:left;color:inherit;">
+        <span class="row-label">删除智能体</span>
+      </button>
+    </section>
+  </main>
+</div>
+<script>
+  const AGENT_HASH = {{ agent.hash|tojson }};
+  const DELETE_URL = '/api/console/agents/{{ agent.id }}';
+  const CREATED_AT_UTC = {{ agent.created_at_iso|tojson }};
+
+  (function formatCreatedAt() {
+    const el = document.getElementById('createdAt');
+    if (!el) return;
+    const raw = el.getAttribute('data-utc') || CREATED_AT_UTC;
+    if (!raw) return;
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return;
+    el.textContent = d.toLocaleString(undefined, {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false
+    });
+  })();
+
+  function showError(msg) {
+    const box = document.getElementById('pageError');
+    if (box) { box.textContent = msg; box.style.display = 'block'; }
+    else { alert(msg); }
+  }
+
+  document.getElementById('deleteAgentBtn').addEventListener('click', async function () {
+    if (!confirm('确定要删除这个智能体吗？')) return;
+    if (!confirm('删除后无法恢复，相关的配置、文件与分享都会被清理。仍要删除吗？')) return;
+    const btn = this;
+    btn.disabled = true;
+    try {
+      const res = await Auth.fetch(DELETE_URL, { method: 'DELETE' });
+      if (!res.ok) {
+        let detail = '删除失败';
+        try {
+          const data = await res.json();
+          detail = (data && (data.detail || data.message)) || detail;
+        } catch (e) { /* ignore */ }
+        throw new Error(detail);
+      }
+      window.location.href = '/dashboard';
+    } catch (e) {
+      btn.disabled = false;
+      showError('删除失败：' + (e && e.message ? e.message : '请稍后重试'));
+    }
+  });
+</script>
+</body>
+</html>

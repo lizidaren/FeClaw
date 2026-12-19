@@ -24,7 +24,7 @@ _DEFAULT_EXPIRES_HOURS = 24
 class ShareToolsMixin(AgentToolsServiceBase):
     """分享/登录工具 Mixin"""
 
-    @tool(description="创建文件分享链接（默认 24 小时、只读）", category="file")
+    @tool(description="创建文件分享链接（默认 24 小时、只读）。同一个文件编辑后链接仍然有效（动态读取文件），不需要重新生成链接；只有路径变了、原链接被撤销/过期，或用户明确要新链接时才重新创建。", category="file")
     def create_share_link(
         self,
         path: str,
@@ -41,6 +41,9 @@ class ShareToolsMixin(AgentToolsServiceBase):
             password: 可选密码保护
             expires_hours: 有效期小时数，默认 24；0 表示“永久”，但只有服务端
                 显式允许（SHARE_ALLOW_PERMANENT）时才生效，否则自动降级为 24 小时
+
+        注意：链接是动态读取同一个 VFS 文件；编辑文件内容后不需要重新生成链接。
+        避免对同一文件反复创建重复链接。
 
         Returns:
             分享链接 URL（含有效期说明）
@@ -96,6 +99,64 @@ class ShareToolsMixin(AgentToolsServiceBase):
         if password:
             notes.append("密码：请把密码单独告诉对方；对方在分享页输入，不要把密码拼进链接")
         return "\n".join(notes)
+
+    @tool(description="列出当前 Agent 的分享链接（只管理自己的；默认只看有效链接）", category="file")
+    def list_share_links(self, status: str = "active", limit: int = 20) -> str:
+        """列出当前 Agent 的分享链接。
+
+        Args:
+            status: active（默认）/ expired / revoked / all
+            limit: 最多返回条数（1-100，默认 20）
+
+        Returns:
+            文本列表：id、路径、URL、状态、到期时间、是否有密码
+        """
+        from models.database import SessionLocal
+        from services.share_service import list_agent_shares
+
+        db = SessionLocal()
+        try:
+            data = list_agent_shares(
+                db, agent_hash=self.agent_hash, user_id=self.user_id,
+                status=status, limit=limit,
+            )
+        finally:
+            db.close()
+        items = data.get("items") or []
+        if not items:
+            return "当前没有分享链接。"
+        lines = [f"当前分享链接（共 {data.get('total', len(items))} 条，显示 {len(items)} 条）："]
+        for it in items:
+            pwd = "有密码" if it.get("has_password") else "无密码"
+            exp = it.get("expires_at") or "永久/未知"
+            lines.append(
+                f"- #{it['id']} | {it.get('path')} | {it.get('status')} | {pwd} | 到期(UTC): {exp} | {it.get('url')}"
+            )
+        return "\n".join(lines)
+
+    @tool(description="撤销当前 Agent 的一个分享链接（软删除，链接随后返回 410）", category="file")
+    def revoke_share_link(self, share_id: int) -> str:
+        """撤销分享链接。
+
+        Args:
+            share_id: 分享链接 id（先用 list_share_links 查）
+
+        Returns:
+            成功/失败说明
+        """
+        from models.database import SessionLocal
+        from services.share_service import revoke_agent_share
+
+        db = SessionLocal()
+        try:
+            item = revoke_agent_share(
+                db, share_id=share_id, agent_hash=self.agent_hash, user_id=self.user_id
+            )
+        finally:
+            db.close()
+        if item is None:
+            return f"Error: 找不到属于当前 Agent 的分享链接 #{share_id}"
+        return f"已撤销分享链接 #{item['id']}（{item.get('path')}）"
 
     @tool(description="解析分享页引用令牌，获取选中原文和上下文", category="file")
     def resolve_share_reference(self, ref_hash: str) -> str:

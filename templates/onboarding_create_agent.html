@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>注册完成 - FeClaw</title>
+    <link rel="stylesheet" href="/static/css/base.css">
+    <link rel="stylesheet" href="/static/css/glass.css">
+    {# token-sync：同源 POST 自动补 X-CSRF-Token #}
+    <script src="/static/js/token-sync.js"></script>
+    <style>
+        body {
+            background: #050510;
+            color: #e0e0e0;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 32px 16px;
+            margin: 0;
+            -webkit-font-smoothing: antialiased;
+        }
+        .onboarding-card {
+            width: 100%;
+            max-width: 560px;
+            padding: 36px 36px 30px;
+            border-radius: 20px;
+            background: rgba(20, 22, 40, 0.82);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+        }
+        .onboarding-header { margin-bottom: 22px; }
+        .onboarding-header h1 { font-size: 24px; margin: 0 0 6px; color: #fff; }
+        .onboarding-subtitle { color: #aaa; font-size: 15px; margin: 0; }
+        .option-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 14px;
+            margin: 0 0 20px;
+        }
+        .option-card {
+            padding: 16px;
+            border-radius: 14px;
+            background: rgba(255, 255, 255, 0.04);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+        }
+        .option-card.learning { border-color: rgba(102, 126, 234, 0.45); background: rgba(102, 126, 234, 0.12); }
+        .option-title { font-size: 16px; font-weight: 600; color: #fff; margin: 0 0 6px; }
+        .option-badge {
+            display: inline-block;
+            margin-left: 8px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: rgba(102, 126, 234, 0.28);
+            color: #c7d2fe;
+            font-size: 12px;
+            font-weight: 500;
+        }
+        .option-desc { font-size: 13px; color: #b0b0c0; line-height: 1.6; margin: 0; }
+        .input-group { margin-bottom: 18px; text-align: left; }
+        .input-group label { display: block; color: #aaa; font-size: 13px; margin-bottom: 6px; }
+        .input-group input[type="text"] {
+            width: 100%;
+            box-sizing: border-box;
+            padding: 10px 14px;
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            border-radius: 10px;
+            color: #fff;
+            font-size: 16px;
+            outline: none;
+        }
+        .input-group input[type="text"]:focus { border-color: #667eea; }
+        .actions { display: flex; flex-direction: column; gap: 10px; }
+        .glass-button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+        .result-message {
+            color: #f87171;
+            font-size: 13px;
+            min-height: 20px;
+            margin-top: 12px;
+            text-align: center;
+        }
+        .skip-link-row { text-align: center; margin-top: 18px; }
+        .skip-link-row a { color: #7dd3fc; font-size: 13px; text-decoration: none; }
+        .skip-link-row a:hover { text-decoration: underline; }
+    </style>
+</head>
+<body>
+    <main class="onboarding-card">
+        <header class="onboarding-header">
+            <h1>注册完成</h1>
+            <p class="onboarding-subtitle">要不要先创建一个智能体？</p>
+        </header>
+
+        <div class="option-grid" aria-label="智能体类型">
+            <div class="option-card learning">
+                <h2 class="option-title">学习向导<span class="option-badge">推荐</span></h2>
+                <p class="option-desc">帮你分析题目、整理知识，直接开始对话</p>
+            </div>
+            <div class="option-card">
+                <h2 class="option-title">自定义</h2>
+                <p class="option-desc">自己配置人格与指令</p>
+            </div>
+        </div>
+
+        <div class="input-group">
+            <label for="agentNameInput">智能体名称（可留空）</label>
+            <input type="text" id="agentNameInput" placeholder="留空：学习向导默认“学习向导”，自定义默认“我的助手”" maxlength="50" autocomplete="off">
+        </div>
+
+        <div class="actions">
+            <button type="button" class="glass-button glass-button-primary glass-button-full" id="learningBtn">创建并开始对话</button>
+            <button type="button" class="glass-button glass-button-secondary glass-button-full" id="customBtn">创建并进入配置</button>
+        </div>
+
+        <div class="result-message" id="resultMessage" role="status"></div>
+
+        <div class="skip-link-row">
+            <a href="/">暂时不创建，先去首页</a>
+        </div>
+    </main>
+
+    <script>
+        (function () {
+            'use strict';
+
+            var nameInput = document.getElementById('agentNameInput');
+            var learningBtn = document.getElementById('learningBtn');
+            var customBtn = document.getElementById('customBtn');
+            var resultEl = document.getElementById('resultMessage');
+
+            var LEARNING_TEMPLATE_ID = 'internal::learning';
+            var _pendingAgent = null;
+            var _pendingMode = null;
+
+            function setBusy(busy) {
+                nameInput.disabled = busy;
+                learningBtn.disabled = busy;
+                customBtn.disabled = busy;
+            }
+
+            function setResult(text) {
+                resultEl.textContent = text || '';
+            }
+
+            function extractMessage(data) {
+                if (!data) return '';
+                if (typeof data.detail === 'string') return data.detail;
+                if (data.detail && typeof data.detail === 'object') {
+                    if (data.detail.message) return data.detail.message;
+                    if (data.detail.error) return data.detail.error;
+                }
+                if (data.message) return data.message;
+                return '';
+            }
+
+            async function postJson(url, body) {
+                var resp = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'same-origin',
+                    body: JSON.stringify(body)
+                });
+                if (resp.status === 401) {
+                    window.location.href = '/login';
+                    throw new Error('请先登录');
+                }
+                var data = await resp.json().catch(function () { return {}; });
+                if (!resp.ok) {
+                    throw new Error(extractMessage(data) || '请求失败，请稍后重试');
+                }
+                return data;
+            }
+
+            async function run(mode) {
+                setResult('');
+                var rawName = nameInput.value.trim();
+                var defaultName = mode === 'learning' ? '学习向导' : '我的助手';
+                var name = rawName || defaultName;
+
+                setBusy(true);
+                try {
+                    var agent = null;
+                    if (_pendingAgent && _pendingMode === mode) {
+                        agent = _pendingAgent;
+                    } else {
+                        var createBody = mode === 'learning'
+                            ? { name: name, template_id: LEARNING_TEMPLATE_ID }
+                            : { name: name };
+                        var createData = await postJson('/api/console/agents', createBody);
+                        agent = createData.agent;
+                        _pendingAgent = agent;
+                        _pendingMode = mode;
+                    }
+
+                    var initBody = mode === 'learning'
+                        ? { template_id: LEARNING_TEMPLATE_ID, mark_configured: true }
+                        : {};
+                    await postJson('/api/console/agents/' + agent.id + '/initialize', initBody);
+
+                    if (mode === 'learning') {
+                        window.location.href = '/chat?agent=' + agent.id;
+                    } else {
+                        window.location.href = '/agent/' + agent.hash + '/configure';
+                    }
+                } catch (e) {
+                    setResult(e && e.message ? e.message : '创建失败，请稍后重试');
+                    setBusy(false);
+                }
+            }
+
+            learningBtn.addEventListener('click', function () { run('learning'); });
+            customBtn.addEventListener('click', function () { run('custom'); });
+        })();
+    </script>
+</body>
+</html>

@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>搜索聊天记录 · {{ agent.name }}</title>
+<script src="/static/js/token-sync.js"></script>
+<script src="/static/js/auth.js"></script>
+<link rel="stylesheet" href="/static/css/agent_ui.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="back-btn icon-only" href="/agent/{{ agent.hash }}/chats" aria-label="返回管理聊天记录">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </a>
+    </div>
+    <div class="topbar-title">搜索聊天记录</div>
+    <div class="topbar-right"></div>
+  </header>
+
+  <main class="content">
+    <div class="card search-card">
+      <input class="input-box" id="searchInput" type="search" placeholder="搜索聊天记录..." autocomplete="off" autofocus aria-label="搜索聊天记录">
+    </div>
+    <p class="inline-error" id="pageError" style="display:none;"></p>
+    <section class="group" id="resultGroup" style="display:none;">
+      <div class="group-title" id="resultCount"></div>
+      <div id="resultList" class="list" style="padding:10px;"></div>
+    </section>
+  </main>
+</div>
+<script>
+  const AGENT_HASH = {{ agent.hash|tojson }};
+  const CHAT_BASE = '/agent/' + encodeURIComponent(AGENT_HASH) + '/chat';
+  const input = document.getElementById('searchInput');
+  let searchTimer = null;
+  let requestSeq = 0;
+
+  function parseServerTime(value) {
+    if (value === null || value === undefined || value === '') return null;
+    if (typeof value === 'number') {
+      const d = new Date(value < 1e12 ? value * 1000 : value);
+      return isNaN(d.getTime()) ? null : d;
+    }
+    let s = String(value).trim();
+    if (!s) return null;
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      const d = new Date(n < 1e12 ? n * 1000 : n);
+      return isNaN(d.getTime()) ? null : d;
+    }
+    if (/[zZ]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(s)) {
+      const d = new Date(s);
+      return isNaN(d.getTime()) ? null : d;
+    }
+    s = s.replace(/^(\d{4}-\d{2}-\d{2})[ ]+/, '$1T');
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) s += 'Z';
+    const d = new Date(s);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  function formatTime(value) {
+    const d = parseServerTime(value);
+    if (!d) return '';
+    return d.toLocaleString(undefined, {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false
+    });
+  }
+
+  function showError(msg) {
+    const el = document.getElementById('pageError');
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
+  }
+
+  function renderResults(data) {
+    const group = document.getElementById('resultGroup');
+    const list = document.getElementById('resultList');
+    const count = document.getElementById('resultCount');
+    list.innerHTML = '';
+    const results = (data && Array.isArray(data.results)) ? data.results : [];
+    if (!results.length) {
+      group.style.display = 'none';
+      return;
+    }
+    group.style.display = 'block';
+    count.textContent = '找到 ' + results.length + ' 条';
+    results.forEach(function (item) {
+      const link = document.createElement('a');
+      link.className = 'list-card';
+      link.href = CHAT_BASE + '?session=' + encodeURIComponent(item.session_id);
+      const main = document.createElement('div');
+      main.className = 'list-main';
+      const title = document.createElement('div');
+      title.className = 'list-title';
+      title.textContent = item.title || '新对话';
+      const snippet = document.createElement('div');
+      snippet.className = 'list-sub';
+      snippet.textContent = item.snippet || '';
+      const meta = document.createElement('div');
+      meta.className = 'list-sub';
+      const timeText = formatTime(item.timestamp);
+      meta.textContent = (item.message_count || 0) + ' 条消息' + (timeText ? ' · ' + timeText : '');
+      main.appendChild(title);
+      main.appendChild(snippet);
+      main.appendChild(meta);
+      const chev = document.createElement('span');
+      chev.className = 'chev';
+      chev.textContent = '›';
+      link.appendChild(main);
+      link.appendChild(chev);
+      list.appendChild(link);
+    });
+  }
+
+  async function doSearch() {
+    const q = String(input.value || '').trim();
+    showError('');
+    if (!q) {
+      document.getElementById('resultGroup').style.display = 'none';
+      return;
+    }
+    const seq = ++requestSeq;
+    try {
+      const res = await Auth.fetch('/api/chat/search?agent_hash=' + encodeURIComponent(AGENT_HASH) + '&q=' + encodeURIComponent(q));
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (seq !== requestSeq) return;
+      renderResults(data);
+    } catch (e) {
+      if (seq !== requestSeq) return;
+      document.getElementById('resultGroup').style.display = 'none';
+      showError('搜索失败：' + (e && e.message ? e.message : '请稍后重试'));
+    }
+  }
+
+  input.addEventListener('input', function () {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(doSearch, 250);
+  });
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (searchTimer) clearTimeout(searchTimer);
+      doSearch();
+    }
+  });
+</script>
+</body>
+</html>

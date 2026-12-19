@@ -333,6 +333,7 @@ class ShareMapping(Base):
     password = Column(String(128), nullable=True)
     created_at = Column(DateTime, nullable=True)
     expires_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)  # 软删除：撤销时间（解析端返回 410）
 
 
 def cleanup_expired_share_mappings(db: Session) -> int:

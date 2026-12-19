@@ -15,7 +15,7 @@ Commit 1（Runtime + 委托 shim + create_app 接线 + kaoxiang 路径合并）�
     GET/PUT /api/ui/settings/agent，均只挂 normal）；
     T-1 删掉两个重复死端点 `/api/workspace/totp/{generate,verify}` ⇒ 288 → 286。
     user_middleware==3；
-    纯 ASGI context middleware 不在 routes 里；TOOL_REGISTRY==63。
+    纯 ASGI context middleware 不在 routes 里；TOOL_REGISTRY==65。
   * TaskSupervisor.spawn 自动 copy_context（子任务继承 Runtime），可枚举，
     shutdown cancel+await。
   * search_public() 用 rt.kaoxiang_db_path；真实 data/kaoxiang.db 前后不变。
@@ -49,7 +49,7 @@ _NORMAL_ROUTE_COUNT = 289
 _COLD_ROUTE_COUNT = 17
 _NORMAL_FINGERPRINT = "25dc1a23d1b0ba11eef9217c60611febc8c767142c0762ea19c27ce0b2b785ee"
 _COLD_FINGERPRINT = "52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f"
-_EXPECTED_TOOL_COUNT = 63
+_EXPECTED_TOOL_COUNT = 65
 
 # 纯构造参数：测试 app 的 lifespan 完全空转，不进入真实启动路径。
 _BASELINE = dict(

@@ -16,7 +16,7 @@ import aiohttp
 import logging
 from typing import Optional, List, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -361,15 +361,19 @@ class BindingInfoResponse(BaseModel):
 
 
 @router.get("/binding", response_model=BindingInfoResponse)
-async def get_binding_info(request: Request, user: User = Depends(get_current_user)):
+async def get_binding_info(
+    request: Request,
+    agent_hash: Optional[str] = Query(None),
+    user: User = Depends(get_current_user),
+):
     """
-    查询当前用户的微信绑定状态（按子域名 Agent 隔离）
+    查询当前用户的微信绑定状态（按子域名 Agent 隔离；也可显式传 agent_hash）
     """
     # 从 Host 头提取 agent_hash（FIX-B/N19：X-Forwarded-Host 过白名单）
     from utils.agent_access import extract_hash_from_host, get_request_domain
-    agent_hash = extract_hash_from_host(get_request_domain(request))
+    resolved_hash = (agent_hash or "").strip() or extract_hash_from_host(get_request_domain(request))
 
-    binding = wechat_service.get_binding_by_user(user.id, agent_hash=agent_hash)
+    binding = wechat_service.get_binding_by_user(user.id, agent_hash=resolved_hash)
     if binding:
         return BindingInfoResponse(
             bound=True,
@@ -382,17 +386,18 @@ async def get_binding_info(request: Request, user: User = Depends(get_current_us
 @router.delete("/unbind")
 async def unbind_wechat(
     request: Request,
+    agent_hash: Optional[str] = Query(None),
     user: User = Depends(get_current_user),
     _csrf: None = Depends(csrf_protect),
 ) -> dict:
     """
-    解绑微信 - DELETE 方法（按子域名 Agent 隔离）
+    解绑微信 - DELETE 方法（按子域名 Agent 隔离；也可显式传 agent_hash）
     """
     try:
         from utils.agent_access import extract_hash_from_host, get_request_domain
-        agent_hash = extract_hash_from_host(get_request_domain(request))
+        resolved_hash = (agent_hash or "").strip() or extract_hash_from_host(get_request_domain(request))
 
-        wechat_service.unbind_user(user.id, agent_hash=agent_hash)
+        wechat_service.unbind_user(user.id, agent_hash=resolved_hash)
         remaining = wechat_service.has_active_binding(user.id)
         if not remaining:
             await wechat_service.stop_polling(user.id)

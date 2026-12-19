@@ -17,9 +17,10 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from markdown_it import MarkdownIt
 
-from models.database import User
+from models.database import User, AgentProfile, get_db
 from config import settings
 from utils.auth import get_current_user_optional
+from sqlalchemy.orm import Session
 
 router = APIRouter(tags=["Onboarding"])
 
@@ -161,7 +162,11 @@ async def cross_border_page(
     next_url = (
         "/verify-student"
         if getattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
-        else "/"
+        else (
+            "/onboarding/create-agent"
+            if getattr(settings, "AGENT_ONBOARDING_ENABLED", False)
+            else "/"
+        )
     )
     resp = templates.TemplateResponse(
         request,
@@ -180,6 +185,7 @@ async def cross_border_page(
 async def verify_student_page(
     request: Request,
     user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
 ):
     """学生认证页：开关关闭 404；未登录 302 到 /login。"""
     if not getattr(settings, "STUDENT_VERIFICATION_ENABLED", False):
@@ -188,6 +194,19 @@ async def verify_student_page(
         return RedirectResponse(url="/login", status_code=302)
 
     verified = bool(getattr(user, "student_verified", False))
+    agent_onboarding_enabled = bool(
+        getattr(settings, "AGENT_ONBOARDING_ENABLED", False)
+    )
+    has_agent = (
+        db.query(AgentProfile).filter(AgentProfile.user_id == user.id).first()
+        is not None
+    )
+    next_url = "/onboarding/create-agent" if agent_onboarding_enabled else "/"
+    next_after_verified = (
+        "/onboarding/create-agent"
+        if agent_onboarding_enabled and not has_agent
+        else None
+    )
     resp = templates.TemplateResponse(
         request,
         "verify_student.html",
@@ -197,7 +216,47 @@ async def verify_student_page(
             "student_no": (user.student_no if verified else "") or "",
             "general_daily_points": settings.GENERAL_DAILY_POINTS,
             "student_daily_points": settings.STUDENT_DAILY_POINTS,
+            "next_url": next_url,
+            "has_agent": has_agent,
+            "next_after_verified": next_after_verified,
         },
+    )
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
+
+
+def _require_agent_onboarding_enabled() -> None:
+    """AGENT_ONBOARDING_ENABLED=False 时，注册收尾创建页 404。"""
+    if not getattr(settings, "AGENT_ONBOARDING_ENABLED", False):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+@router.get("/onboarding/create-agent", response_class=HTMLResponse)
+async def onboarding_create_agent_page(
+    request: Request,
+    _flag: None = Depends(_require_agent_onboarding_enabled),
+    user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    """注册收尾引导页：创建第一个智能体（学习向导 / 自定义）。
+
+    开关关闭 404；未登录 302 /login；已有 ≥1 个 Agent 302 /。
+    """
+    if user is None:
+        return RedirectResponse(url="/login", status_code=302)
+
+    existing = (
+        db.query(AgentProfile)
+        .filter(AgentProfile.user_id == user.id)
+        .first()
+    )
+    if existing is not None:
+        return RedirectResponse(url="/", status_code=302)
+
+    resp = templates.TemplateResponse(
+        request,
+        "onboarding_create_agent.html",
+        {"request": request},
     )
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return resp

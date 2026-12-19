@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>绑定微信 · {{ agent.name }}</title>
+<script src="/static/js/token-sync.js"></script>
+<script src="/static/js/auth.js"></script>
+<script src="/static/js/qrcode.min.js"></script>
+<link rel="stylesheet" href="/static/css/agent_ui.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="back-btn icon-only" href="/agent/{{ agent.hash }}/info" aria-label="返回聊天信息">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </a>
+    </div>
+    <div class="topbar-title">绑定微信</div>
+    <div class="topbar-right"></div>
+  </header>
+
+  <main class="content">
+    <section class="card">
+      <div class="field-row">
+        <span>状态</span>
+        <span class="muted" id="wechatStatusText">{{ "已绑定" if agent.wechat_bound else "未绑定" }}</span>
+      </div>
+      <p class="muted" id="wechatBoundName" style="margin-top:10px;display:none;"></p>
+      <p class="muted" style="margin-top:10px;">绑定后可以在微信里和 {{ agent.name }} 对话。</p>
+      <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;">
+        <button class="btn" id="wechatBindBtn" type="button">生成绑定二维码</button>
+        <button class="btn danger" id="wechatUnbindBtn" type="button" style="{{ '' if agent.wechat_bound else 'display:none;' }}">解除绑定</button>
+      </div>
+      <p class="inline-error" id="pageError" style="display:none;margin-top:12px;"></p>
+    </section>
+
+    <section class="card" id="qrPanel" style="display:none;">
+      <h2>使用微信扫描二维码</h2>
+      <div class="qr-box" id="wechatQrBox">加载中...</div>
+      <p class="muted" id="wechatQrStatus" style="text-align:center;">等待扫码...</p>
+      <div style="display:flex;gap:10px;justify-content:center;margin-top:12px;">
+        <button class="btn ghost sm" id="wechatRefreshBtn" type="button" style="display:none;">刷新二维码</button>
+        <button class="btn ghost sm" id="wechatCloseBtn" type="button">关闭</button>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script>
+  const AGENT_HASH = {{ agent.hash|tojson }};
+  let pollTimer = null;
+  let dialogOpen = false;
+
+  function showError(msg) {
+    const el = document.getElementById('pageError');
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
+  }
+
+  function showToast(msg, kind) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'toast show' + (kind ? ' ' + kind : '');
+    setTimeout(function () { t.className = 'toast'; }, 2500);
+  }
+
+  function stopPoll() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  }
+
+  function renderBound(bound, name) {
+    document.getElementById('wechatStatusText').textContent = bound ? '已绑定' : '未绑定';
+    const nameEl = document.getElementById('wechatBoundName');
+    if (bound && name) {
+      nameEl.textContent = '当前绑定：' + name;
+      nameEl.style.display = 'block';
+    } else {
+      nameEl.textContent = '';
+      nameEl.style.display = 'none';
+    }
+    document.getElementById('wechatBindBtn').style.display = bound ? 'none' : 'inline-flex';
+    document.getElementById('wechatUnbindBtn').style.display = bound ? 'inline-flex' : 'none';
+  }
+
+  async function checkBinding() {
+    try {
+      const res = await Auth.fetch('/api/wechat/binding?agent_hash=' + encodeURIComponent(AGENT_HASH));
+      if (!res.ok) return;
+      const data = await res.json();
+      renderBound(!!data.bound, data.openid || data.ilink_bot_id || '');
+    } catch (e) { /* 保留服务端渲染值 */ }
+  }
+
+  async function fetchQr() {
+    const box = document.getElementById('wechatQrBox');
+    const statusEl = document.getElementById('wechatQrStatus');
+    const refreshBtn = document.getElementById('wechatRefreshBtn');
+    stopPoll();
+    refreshBtn.style.display = 'none';
+    box.innerHTML = '加载中...';
+    statusEl.textContent = '等待扫码...';
+    try {
+      const res = await Auth.fetch('/api/wechat/qrcode');
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (!data.qrcode_url) {
+        box.textContent = '暂不可用';
+        refreshBtn.style.display = 'inline-flex';
+        return;
+      }
+      box.innerHTML = '';
+      if (typeof QRCode !== 'undefined') {
+        try {
+          new QRCode(box, { text: data.qrcode_url, width: 180, height: 180, correctLevel: QRCode.CorrectLevel.M });
+        } catch (e) {
+          box.textContent = '二维码生成失败';
+          refreshBtn.style.display = 'inline-flex';
+          return;
+        }
+      } else {
+        box.textContent = '二维码组件加载失败，请刷新重试';
+        refreshBtn.style.display = 'inline-flex';
+        return;
+      }
+      startPoll();
+    } catch (e) {
+      box.textContent = '服务不可用';
+      statusEl.textContent = '网络错误';
+      refreshBtn.style.display = 'inline-flex';
+    }
+  }
+
+  function startPoll() {
+    stopPoll();
+    const statusEl = document.getElementById('wechatQrStatus');
+    const refreshBtn = document.getElementById('wechatRefreshBtn');
+    const poll = async function () {
+      if (!dialogOpen) return;
+      try {
+        const res = await Auth.fetch('/api/wechat/status');
+        const data = await res.json();
+        if (data.status === 'scanned') {
+          statusEl.textContent = '已扫码，确认中...';
+        } else if (data.status === 'confirmed') {
+          statusEl.textContent = '绑定中...';
+          const bindRes = await Auth.fetch('/api/wechat/bind', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ilink_user_id: data.ilink_user_id,
+              bot_token: data.bot_token,
+              ilink_bot_id: data.ilink_bot_id,
+              base_url: data.base_url,
+              agent_hash: AGENT_HASH
+            })
+          });
+          if (bindRes.ok) {
+            statusEl.textContent = '绑定成功';
+            stopPoll();
+            setTimeout(function () {
+              closeQrPanel();
+              renderBound(true, data.ilink_user_id || '');
+              showToast('绑定成功', 'success');
+            }, 800);
+          } else {
+            let err = null;
+            try { err = await bindRes.json(); } catch (e) { err = null; }
+            statusEl.textContent = '绑定失败：' + ((err && (err.detail || err.message)) || bindRes.status);
+            refreshBtn.style.display = 'inline-flex';
+          }
+          return;
+        } else if (data.status === 'expired') {
+          statusEl.textContent = '二维码已过期';
+          refreshBtn.style.display = 'inline-flex';
+          return;
+        } else if (data.status === 'waiting' || data.status === 'idle') {
+          statusEl.textContent = '等待扫码...';
+        }
+        pollTimer = setTimeout(poll, 1000);
+      } catch (e) {
+        pollTimer = setTimeout(poll, 2000);
+      }
+    };
+    poll();
+  }
+
+  function openQrPanel() {
+    dialogOpen = true;
+    showError('');
+    document.getElementById('qrPanel').style.display = 'block';
+    fetchQr();
+  }
+
+  function closeQrPanel() {
+    dialogOpen = false;
+    stopPoll();
+    document.getElementById('qrPanel').style.display = 'none';
+  }
+
+  async function unbind() {
+    if (!confirm('确定要解除微信绑定吗？')) return;
+    try {
+      const res = await Auth.fetch('/api/wechat/unbind?agent_hash=' + encodeURIComponent(AGENT_HASH), {
+        method: 'DELETE'
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      renderBound(false, '');
+      showToast('已解绑', 'success');
+    } catch (e) {
+      showError('解绑失败：' + (e && e.message ? e.message : '请稍后重试'));
+    }
+  }
+
+  document.getElementById('wechatBindBtn').addEventListener('click', openQrPanel);
+  document.getElementById('wechatUnbindBtn').addEventListener('click', unbind);
+  document.getElementById('wechatRefreshBtn').addEventListener('click', fetchQr);
+  document.getElementById('wechatCloseBtn').addEventListener('click', closeQrPanel);
+
+  checkBinding();
+</script>
+</body>
+</html>

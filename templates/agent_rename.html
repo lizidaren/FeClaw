@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>修改名称 · {{ agent.name }}</title>
+<script src="/static/js/token-sync.js"></script>
+<script src="/static/js/auth.js"></script>
+<link rel="stylesheet" href="/static/css/agent_ui.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="back-btn" id="cancelBtn" type="button">取消</button>
+    </div>
+    <div class="topbar-title">修改名称</div>
+    <div class="topbar-right">
+      <button class="top-action" id="saveBtn" type="button">保存</button>
+    </div>
+  </header>
+
+  <main class="content">
+    <section class="card">
+      <div class="field">
+        <label for="nameInput">名称</label>
+        <input id="nameInput" type="text" maxlength="100" value="{{ agent.name }}" autofocus>
+      </div>
+      <p class="inline-error" id="pageError" style="display:none;"></p>
+    </section>
+  </main>
+</div>
+<script>
+  const AGENT_HASH = {{ agent.hash|tojson }};
+  const RETURN_URL = '/agent/{{ agent.hash }}/info';
+  const SAVE_URL = '/api/console/agents/by-hash/{{ agent.hash }}/settings';
+
+  function goBack() {
+    if (window.history && window.history.length > 1) window.history.back();
+    else window.location.href = RETURN_URL;
+  }
+
+  function showError(msg) {
+    const el = document.getElementById('pageError');
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
+  }
+
+  document.getElementById('cancelBtn').addEventListener('click', goBack);
+
+  document.getElementById('saveBtn').addEventListener('click', async function () {
+    const input = document.getElementById('nameInput');
+    const name = String(input.value || '').trim();
+    if (!name) {
+      showError('请输入名称');
+      input.focus();
+      return;
+    }
+    showError('');
+    const btn = this;
+    btn.disabled = true;
+    btn.textContent = '保存中...';
+    try {
+      const res = await Auth.fetch(SAVE_URL, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ alias: name })
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      if (!res.ok) {
+        throw new Error((data && (data.detail || data.message)) || ('HTTP ' + res.status));
+      }
+      window.location.href = RETURN_URL;
+    } catch (e) {
+      showError('保存失败：' + (e && e.message ? e.message : '请稍后重试'));
+      btn.disabled = false;
+      btn.textContent = '保存';
+    }
+  });
+</script>
+</body>
+</html>

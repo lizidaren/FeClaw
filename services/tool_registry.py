@@ -232,6 +232,8 @@ CAP_SANDBOX_EXECUTE = "sandbox.execute"
 CAP_AGENT_DELEGATE = "agent.delegate"
 CAP_AGENT_PUBLISH = "agent.publish"
 CAP_SHARE_CREATE = "share.create"
+CAP_SHARE_READ = "share.read"
+CAP_SHARE_MANAGE = "share.manage"
 CAP_GROUP_READ = "group.read"
 CAP_GROUP_SEND = "group.send"
 CAP_SESSION_READ = "session.read"
@@ -255,6 +257,8 @@ ALL_CAPABILITIES: FrozenSet[str] = frozenset({
     CAP_AGENT_DELEGATE,
     CAP_AGENT_PUBLISH,
     CAP_SHARE_CREATE,
+    CAP_SHARE_READ,
+    CAP_SHARE_MANAGE,
     CAP_GROUP_READ,
     CAP_GROUP_SEND,
     CAP_SESSION_READ,
@@ -352,6 +356,8 @@ _DECLARED: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...], bool, bool]] = {
     "reply_buffer_flush": ((EFFECT_SEND,), (CAP_GROUP_SEND,), False, False),
     # ── 分享 / 发布 ────────────────────────────────────────────────────────
     "create_share_link": ((EFFECT_PUBLISH,), (CAP_SHARE_CREATE,), False, False),
+    "list_share_links": ((EFFECT_READ,), (CAP_SHARE_READ,), True, True),
+    "revoke_share_link": ((EFFECT_WRITE,), (CAP_SHARE_MANAGE,), False, False),
     "generate_totp": ((EFFECT_PUBLISH,), (CAP_SHARE_CREATE,), False, False),
     "fe_publish": ((EFFECT_PUBLISH,), (CAP_AGENT_PUBLISH,), False, False),
     "route_register": ((EFFECT_PUBLISH,), (CAP_AGENT_PUBLISH,), False, False),
@@ -508,7 +514,7 @@ __all__ = [
     "EFFECT_READ", "EFFECT_WRITE", "EFFECT_DELETE", "EFFECT_EXECUTE", "EFFECT_PUBLISH",
     "EFFECT_SEND", "EFFECT_SCHEDULE", "EFFECT_DELEGATE", "EFFECT_SYSTEM", "ALL_EFFECTS",
     "CAP_FILE_READ", "CAP_FILE_WRITE", "CAP_FILE_DELETE", "CAP_SANDBOX_EXECUTE",
-    "CAP_AGENT_DELEGATE", "CAP_AGENT_PUBLISH", "CAP_SHARE_CREATE", "CAP_GROUP_READ",
+    "CAP_AGENT_DELEGATE", "CAP_AGENT_PUBLISH", "CAP_SHARE_CREATE", "CAP_SHARE_READ", "CAP_SHARE_MANAGE", "CAP_GROUP_READ",
     "CAP_GROUP_SEND", "CAP_SESSION_READ", "CAP_SESSION_WRITE", "CAP_SCHEDULE_READ",
     "CAP_SCHEDULE_WRITE", "CAP_KNOWLEDGE_READ", "CAP_LLM_COMPUTE", "CAP_MEDIA_GENERATE",
     "CAP_WEB_READ", "CAP_SYSTEM_LOGS", "CAP_PERMISSION_READ", "CAP_PERMISSION_REQUEST",
