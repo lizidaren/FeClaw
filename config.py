@@ -402,7 +402,10 @@ class Settings(BaseSettings):
     # 缺省给有限值：不允许出现“没有上限的免费任务”。None 表示该维度不限额。
     RUN_BUDGET_ENABLED: bool = True
     RUN_BUDGET_MAX_TOOL_CALLS: Optional[int] = 200
-    RUN_BUDGET_MAX_INPUT_TOKENS: Optional[int] = 200000
+    # 不限额：input_tokens 是「每次调用重发整份上下文」的累计，
+    # 200k 只够 ~11 轮（系统提示词 ~18k）→ 会杀掉正常多步任务。
+    # 防跑飞交给 MAX_TOOL_CALLS / MAX_SECONDS / MAX_OUTPUT_TOKENS。
+    RUN_BUDGET_MAX_INPUT_TOKENS: Optional[int] = None
     RUN_BUDGET_MAX_OUTPUT_TOKENS: Optional[int] = 65536
     RUN_BUDGET_MAX_CHILD_RUNS: Optional[int] = 4
     RUN_BUDGET_MAX_SECONDS: Optional[float] = 900.0
