@@ -153,7 +153,7 @@ class MessageRecord:
     """一条待追加消息：权威 JSON 内容 + 必要投影字段（按 ``_save_conversation`` 字段语义）。
 
     * 权威 ``ConversationSession.messages`` JSON：``role/content/timestamp`` +
-      ``images/files/tool_calls``（与 web ``add_message`` 形状一致）+ ``message_id``。
+      ``images/files/tool_calls/blocks``（与 web ``add_message`` 形状一致）+ ``message_id``。
     * 必要投影 ``ChatHistory`` 一行：``role/content/tool_call_id/tool_name/tool_args/
       meta/attachments/wechat_msg_id`` + ``channel/session_id/user_id/agent_hash``
       （后四者由目标 ConversationSession 行给出，作为单一来源，不接受调用方另传）。
@@ -166,6 +166,9 @@ class MessageRecord:
     images: Optional[List[Any]] = None
     files: Optional[List[Any]] = None
     tool_calls: Optional[List[Any]] = None
+    # WebChat 有序时间线块（仅 assistant 消息；按时间顺序的 thinking/tool_call/
+    # tool_result/text 列表；进 ConversationSession.messages 的 blocks 字段）
+    blocks: Optional[List[Any]] = None
     # GenUI 卡片 spec（仅 assistant 消息；进 ConversationSession.messages 的 ui 字段）
     ui: Optional[Mapping[str, Any]] = None
     # 调用方可传入稳定 message_id（R5b 幂等接缝）；None 表示本边界生成安全 uuid4
@@ -336,6 +339,8 @@ class MessageStore:
                 val = getattr(rec, key)
                 if val is not None:
                     msg[key] = list(val)
+            if rec.blocks:
+                msg["blocks"] = list(rec.blocks)
             if rec.ui is not None:
                 msg["ui"] = dict(rec.ui)
             msg["message_id"] = mid            # 逻辑约定：进 messages JSON，不改表结构

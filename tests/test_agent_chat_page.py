@@ -45,7 +45,10 @@ def test_mobile_and_message_layout_styles():
     assert "safe-area-inset-bottom" in text
     assert "white-space: nowrap" in text  # 顶栏标题不折行
     assert ".message.user .bubble" in text
-    assert "var(--user-bubble)" in text
+    # 用户气泡改为中性墨灰（去蓝底白字）
+    assert "var(--user-bubble)" not in text
+    m_user = re.search(r"\.message\.user \.bubble\s*\{([^}]*)\}", text, re.S)
+    assert m_user and "var(--surface-2)" in m_user.group(1)
     assert ".message.assistant .bubble" in text
     # Agent 消息无气泡
     m = re.search(r"\.message\.assistant \.bubble\s*\{([^}]*)\}", text, re.S)

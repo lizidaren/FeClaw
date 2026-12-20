@@ -14,7 +14,7 @@ import hashlib
 import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 from typing import Any, Dict, Optional, List, Union
 from datetime import datetime
 
@@ -115,9 +115,19 @@ class MessageResponse(BaseModel):
     images: Optional[List[Dict[str, Any]]] = None
     files: Optional[List[Dict[str, Any]]] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    # WebChat 有序时间线块（旧消息无该字段 → null；前端按缺失走 legacy 渲染）
+    blocks: Optional[List[Dict[str, Any]]] = None
     message_id: Optional[str] = None
     ui: Optional[Dict[str, Any]] = None
     ui_state: Optional[Dict[str, Any]] = None
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_blocks(self, handler):
+        """老消息（无 blocks）序列化形状不变：不额外输出 blocks: null。"""
+        data = handler(self)
+        if isinstance(data, dict) and data.get("blocks") is None:
+            data.pop("blocks", None)
+        return data
 
 
 class UISubmitRequest(BaseModel):
@@ -530,6 +540,7 @@ def _load_message_snapshot(
             "content": _message_content_as_text(msg.get("content"))[:_SNAPSHOT_MAX_CONTENT],
             "timestamp": msg.get("timestamp"),
             "tool_calls": msg.get("tool_calls"),
+            "blocks": msg.get("blocks") if isinstance(msg.get("blocks"), list) else None,
             "message_id": msg.get("message_id"),
         })
     return {
@@ -753,6 +764,8 @@ def serialize_session_detail(session, agent=None) -> SessionDetailResponse:
                 images=msg.get("images"),
                 files=msg.get("files"),
                 tool_calls=msg.get("tool_calls"),
+                blocks=(msg.get("blocks")
+                        if isinstance(msg.get("blocks"), list) else None),
                 message_id=_derive_message_id(msg),
                 ui=msg.get("ui") if isinstance(msg.get("ui"), dict) else None,
                 ui_state=(msg.get("ui_state")

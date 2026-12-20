@@ -428,6 +428,134 @@ def _aggregate_tool_calls(structured_events: Optional[List[Dict[str, Any]]]):
     return calls or None
 
 
+# ── WebChat DSH 式有序时间线（blocks）──────────────────────────────────────
+# 一条 assistant 消息的时间线块按到达顺序排列：
+#   {"type": "thinking", "text": ...}
+#   {"type": "tool_call", "id": ..., "name": ..., "args": {...}}
+#   {"type": "tool_result", "id": ..., "name": ..., "content": "…≤2000 字符"}
+#   {"type": "text", "text": ...}
+# 仅用于 Web 历史展示（ConversationSession.messages[assistant].blocks），
+# 不进 structured_events / ChatHistory 投影，也不影响 LLM 历史转换。
+TIMELINE_TOOL_RESULT_MAX_CHARS = 2000
+
+
+def _timeline_append_text(timeline: List[Dict[str, Any]], text: str) -> None:
+    """连续 text 片段合并成一个 text 块（token 流式到达）。"""
+    if not text:
+        return
+    text = str(text)
+    if timeline and timeline[-1].get("type") == "text":
+        timeline[-1]["text"] = str(timeline[-1].get("text") or "") + text
+    else:
+        timeline.append({"type": "text", "text": text})
+
+
+def _timeline_append_thinking(timeline: List[Dict[str, Any]], text: str) -> None:
+    """连续 reasoning 片段合并成一个 thinking 块。"""
+    if not text:
+        return
+    text = str(text)
+    if timeline and timeline[-1].get("type") == "thinking":
+        timeline[-1]["text"] = str(timeline[-1].get("text") or "") + text
+    else:
+        timeline.append({"type": "thinking", "text": text})
+
+
+def _timeline_append_tool_call(
+    timeline: List[Dict[str, Any]],
+    name: Optional[str],
+    args: Any,
+    call_id: Optional[str],
+) -> None:
+    if isinstance(args, dict):
+        _args: Any = dict(args)
+    elif args is None:
+        _args = {}
+    else:
+        _args = str(args)
+    timeline.append({
+        "type": "tool_call",
+        "id": call_id or "",
+        "name": name or "",
+        "args": _args,
+    })
+
+
+def _timeline_append_tool_result(
+    timeline: List[Dict[str, Any]],
+    name: Optional[str],
+    content: Any,
+    call_id: Optional[str],
+) -> None:
+    """追加 tool_result；按 id（缺失时按最近同名未完成调用）关联 tool_call。"""
+    _id = call_id or ""
+    _name = name or ""
+    matched = None
+    if _id:
+        for blk in reversed(timeline):
+            if blk.get("type") == "tool_call" and (blk.get("id") or "") == _id:
+                matched = blk
+                break
+    if matched is None:
+        for blk in reversed(timeline):
+            if blk.get("type") != "tool_call":
+                continue
+            if _id and blk.get("id") and blk.get("id") != _id:
+                continue
+            if _name and blk.get("name") and blk.get("name") != _name:
+                continue
+            _mid = blk.get("id") or ""
+            if _mid and any(
+                b.get("type") == "tool_result" and (b.get("id") or "") == _mid
+                for b in timeline
+            ):
+                continue
+            matched = blk
+            break
+    if matched is not None:
+        if not _id:
+            _id = matched.get("id") or ""
+        if not _name:
+            _name = matched.get("name") or ""
+    _content = "" if content is None else str(content)
+    timeline.append({
+        "type": "tool_result",
+        "id": _id,
+        "name": _name,
+        "content": _content[:TIMELINE_TOOL_RESULT_MAX_CHARS],
+    })
+
+
+def _observe_timeline_event(timeline: List[Dict[str, Any]], event: Any) -> None:
+    """把 ChatEvent 按到达顺序写入本轮时间线（仅 token/reasoning/tool_call/tool_result）。"""
+    if not isinstance(timeline, list) or event is None:
+        return
+    etype = getattr(event, "type", None)
+    _meta = getattr(event, "metadata", None) or {}
+    _call_id = _meta.get("tool_call_id") or ""
+    if etype == ChatEventType.TEXT:
+        _timeline_append_text(timeline, getattr(event, "content", "") or "")
+    elif etype == ChatEventType.REASONING:
+        _timeline_append_thinking(timeline, getattr(event, "content", "") or "")
+    elif etype == ChatEventType.TOOL_CALL:
+        _timeline_append_tool_call(
+            timeline,
+            getattr(event, "tool_name", None),
+            getattr(event, "tool_args", None),
+            _call_id,
+        )
+    elif etype == ChatEventType.TOOL_RESULT:
+        _result = getattr(event, "tool_result", None)
+        if _result is None:
+            _result = getattr(event, "content", "") or ""
+        _timeline_append_tool_result(
+            timeline,
+            getattr(event, "tool_name", None),
+            _result,
+            _call_id,
+        )
+
+
 class NoReplyError(Exception):
     """群聊模式专用：Agent 决定本轮不回复（NO_REPLY）
 
@@ -680,6 +808,7 @@ class ChatService:
         self._ui_cards_seen = 0
         self._turn_message_id = str(uuid.uuid4())
         self.last_assistant_message_id = None
+        self.last_assistant_blocks = None
         try:
             if isinstance(getattr(self.tools, "ui_cards", None), list):
                 self.tools.ui_cards = []
@@ -787,8 +916,11 @@ class ChatService:
             terminal_outcome: Optional[Dict[str, Any]] = None
             # L-1：记录本轮失败的工具（含沙箱并发限流），终止 DONE 必须如实反映。
             tool_errors: List[Dict[str, Any]] = []
+            # WebChat 有序时间线（仅出参，不塞进 structured_events / ChatHistory）
+            timeline: List[Dict[str, Any]] = []
             async for event in self._stream_ai_response(
                     messages, structured_events, tool_errors):
+                _observe_timeline_event(timeline, event)
                 if event.type == ChatEventType.TEXT:
                     full_response += event.content
                 _evt_meta = event.metadata or {}
@@ -803,6 +935,7 @@ class ChatService:
                     }
                 yield event
             logger.warning(f"[TIMING] AI response: {time.time()-_t_ai:.1f}s, response_len={len(full_response)}")
+            self.last_assistant_blocks = timeline or None
 
             # ⑧ 保存对话历史
             _t_save = time.time()
@@ -823,6 +956,7 @@ class ChatService:
                         meta=actual.meta if actual.meta else None,
                         attachments=actual.attachments if actual.attachments else None,
                         ui=_ui_spec,
+                        blocks=timeline,
                     )
                 else:
                     persistence = self._save_conversation(
@@ -830,6 +964,7 @@ class ChatService:
                         structured_events=structured_events,
                         meta=actual.meta if actual.meta else None,
                         attachments=actual.attachments if actual.attachments else None,
+                        blocks=timeline,
                     )
                 if isinstance(persistence, PersistenceOutcome):
                     history_persisted = bool(persistence.history_persisted)
@@ -2073,7 +2208,8 @@ class ChatService:
                            structured_events: Optional[List[Dict[str, Any]]] = None,
                            meta: Optional[Dict] = None,
                            attachments: Optional[List] = None,
-                           ui: Optional[Dict[str, Any]] = None) -> PersistenceOutcome:
+                           ui: Optional[Dict[str, Any]] = None,
+                           blocks: Optional[List[Dict[str, Any]]] = None) -> PersistenceOutcome:
         """保存对话记录到内存和数据库（V2：群聊模式双写到 GroupMessage + ChatHistory）
 
         Args:
@@ -2163,6 +2299,7 @@ class ChatService:
         if getattr(self, "_message_store_active", False):
             return self._save_conversation_message_store(
                 user_input, response, structured_events, meta, ui=_ui_payload,
+                blocks=blocks,
             )
 
         # 单聊模式：保存到数据库（ChatHistory 表）
@@ -2235,6 +2372,7 @@ class ChatService:
         structured_events: Optional[List[Dict[str, Any]]],
         meta: Optional[Dict],
         ui: Optional[Dict[str, Any]] = None,
+        blocks: Optional[List[Dict[str, Any]]] = None,
     ) -> PersistenceOutcome:
         """R5b：assistant 批经唯一 MessageStore 边界落库（请求 session、单一事务）。
 
@@ -2265,6 +2403,8 @@ class ChatService:
                 tool_calls=_aggregate_tool_calls(structured_events),
                 message_id=assistant_message_id,   # 稳定 id，冲突重试复用同一 ID
                 ui=_ui_payload,
+                # WebChat 有序时间线（无 blocks 的旧消息不写该字段）
+                blocks=list(blocks) if blocks else None,
             )
         ]
         _events = list(structured_events or [])

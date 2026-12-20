@@ -1134,6 +1134,8 @@ class WebChannelService:
         # MessageStore / 请求 session 写过（见 chat_service._save_conversation），
         # 这里**绝不再写一次**（否则就是双写、并在权威里留下重复 assistant）。
         if not _ms_active:
+            # WebChat 时间线块（ChatService 本轮按到达顺序收集）；无则保持旧形状
+            _blocks = getattr(chat_service, "last_assistant_blocks", None)
             if ui_cards:
                 self.add_message(
                     session,
@@ -1142,6 +1144,7 @@ class WebChannelService:
                     tool_calls=tool_calls or None,
                     ui=ui_cards[-1].get("spec"),
                     message_id=getattr(chat_service, "last_assistant_message_id", None),
+                    blocks=_blocks,
                 )
             else:
                 self.add_message(
@@ -1149,6 +1152,7 @@ class WebChannelService:
                     "assistant",
                     full_response,
                     tool_calls=tool_calls or None,
+                    blocks=_blocks,
                 )
 
         # 统一的唯一终止 DONE：新增字段只追加，不删旧字段（session_id/usage）。
@@ -1335,6 +1339,7 @@ class WebChannelService:
         use_message_store: Optional[bool] = None,
         ui: Optional[Dict[str, Any]] = None,
         message_id: Optional[str] = None,
+        blocks: Optional[List[Any]] = None,
     ) -> Any:
         """添加消息，并完整保留附件与工具调用等结构化字段。
 
@@ -1356,7 +1361,7 @@ class WebChannelService:
                 "content": source.get("content", ""),
                 "timestamp": source.get("timestamp") or datetime.utcnow().isoformat(),
             }
-            for key in ("images", "files", "tool_calls", "ui"):
+            for key in ("images", "files", "tool_calls", "ui", "blocks"):
                 if source.get(key) is not None:
                     message[key] = source[key]
             if source.get("message_id"):
@@ -1377,6 +1382,8 @@ class WebChannelService:
                 message["ui"] = ui
             if message_id is not None:
                 message["message_id"] = message_id
+            if blocks:
+                message["blocks"] = list(blocks)
 
         _active = (getattr(self, "_message_store_active", False)
                    if use_message_store is None else bool(use_message_store))
@@ -1388,6 +1395,7 @@ class WebChannelService:
                 images=message.get("images"),
                 files=message.get("files"),
                 tool_calls=message.get("tool_calls"),
+                blocks=message.get("blocks"),
                 ui=message.get("ui"),
                 message_id=message.get("message_id"),
                 meta=projection_meta,

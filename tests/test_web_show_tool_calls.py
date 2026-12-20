@@ -3,9 +3,10 @@
 开关 ON：
 * SSE 在原有 event: pipeline 之外额外发 event: tool / event: tool_result
   （带 tool_call_id / tool_name），且 pipeline 事件保持原样（contract 兼容）；
-* 前端模板 SHOW_TOOL_CALLS 为真时渲染 .tool-call / .tool-result，
-  历史消息 _messageHtml 也渲染 msg.tool_calls（并 escapeHtml 防 XSS）。
-开关 OFF：不新增任何 SSE 事件，前端不渲染（行为与旧版一致）。
+* 前端模板把 tool / tool_result 按到达顺序记入有序时间线 blocks
+  （DSH 式墨灰行，无 emoji / 无彩色），SHOW_TOOL_CALLS 决定是否渲染这些行；
+  历史消息 _messageHtml 渲染 msg.blocks（新）或 msg.tool_calls（旧，墨灰单行）。
+开关 OFF：不新增任何 SSE 事件，前端不渲染 tool 行（thinking / text 照旧）。
 """
 
 import asyncio
@@ -200,31 +201,41 @@ class TestTemplateContract:
         assert "const SHOW_TOOL_CALLS" in html
         assert "show_tool_calls" in html
 
-    def test_streaming_branches_are_gated(self):
+    def test_streaming_branches_build_timeline_blocks(self):
         html = self._html()
         tool_idx = html.index("if (eventType === 'tool')")
         result_idx = html.index("if (eventType === 'tool_result')")
         pipeline_idx = html.index("if (eventType === 'pipeline')")
-        assert "SHOW_TOOL_CALLS" in html[tool_idx:pipeline_idx]
-        assert "SHOW_TOOL_CALLS" in html[result_idx:pipeline_idx]
+        tool_slice = html[tool_idx:result_idx]
+        result_slice = html[result_idx:pipeline_idx]
+        assert "_timelinePushToolCall(aiMessageEl, data)" in tool_slice
+        assert "_timelinePushToolResult(aiMessageEl, data)" in result_slice
+        # 显示开关在时间线渲染层生效
+        assert "showTools: SHOW_TOOL_CALLS" in html
         # pipeline branch 跳过带 tool_call_id 的事件（避免重复）
         pipe_slice = html[pipeline_idx:html.index("if (eventType === 'search_progress')")]
         assert "data.tool_call_id && SHOW_TOOL_CALLS" in pipe_slice
 
-    def test_ws_branches_are_gated(self):
+    def test_ws_branches_feed_timeline(self):
         html = self._html()
         on_tool = html.index("ConnectionManager.onTool = (msg) => {")
-        assert "SHOW_TOOL_CALLS" in html[on_tool:on_tool + 200]
+        assert "_timelinePushToolCall(aiMessageEl, msg || {})" in html[on_tool:on_tool + 400]
         on_result = html.index("ConnectionManager.onToolResult = (msg) => {")
-        assert "SHOW_TOOL_CALLS" in html[on_result:on_result + 200]
+        assert "_timelinePushToolResult(aiMessageEl, msg || {})" in html[on_result:on_result + 400]
 
-    def test_message_html_renders_tool_calls_with_escape(self):
+    def test_message_html_renders_timeline_and_legacy_tool_calls(self):
         html = self._html()
         start = html.index("function _messageHtml")
         end = html.index("function _renderGenUIInMount")
         body = html[start:end]
         assert "SHOW_TOOL_CALLS" in body
+        assert "msg.blocks" in body
+        assert "_renderTimelineParts" in body
         assert "msg.tool_calls" in body
         assert "escapeHtml" in body
-        assert "tool-call" in body
-        assert "tool-result" in body
+        assert "tl-tool_call" in body
+        assert "tl-tool_result" in body
+        # 旧 emoji / 彩色类名不再出现
+        assert "🔧" not in body and "✅" not in body
+        assert "tool-call" not in body.replace("tl-tool_call", "")
+        assert "tool-result" not in body.replace("tl-tool_result", "")

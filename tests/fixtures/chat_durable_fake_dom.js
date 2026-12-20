@@ -412,7 +412,7 @@ function assert(cond, msg) {
         assert(steps.length === 1, 'pipeline start/done must merge into one step, got ' + steps.length);
         assert(steps[0].classList.contains('done'), 'final pipeline step must be done');
         assert(steps[0].dataset.query === '测试查询', 'search step must keep query');
-        assert(/✅ 搜索完成/.test(steps[0].textContent), 'search step text: ' + steps[0].textContent);
+        assert(/^搜索完成/.test(String(steps[0].textContent || '').trim()), 'search step text: ' + steps[0].textContent);
         result.pipelineSteps = steps.map(s => ({ text: s.textContent, query: s.dataset.query, done: s.classList.contains('done') }));
         result.statusText = st.textContent;
         result.statusDataset = { runId: st.dataset.runId, outcome: st.dataset.outcome, historyPersisted: st.dataset.historyPersisted };

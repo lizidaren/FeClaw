@@ -35,7 +35,6 @@
             --text-3: #7b8194;
             --accent: #6c8cff;
             --accent-strong: #4f6ef7;
-            --user-bubble: #2b55d9;
             --primary: #6c8cff;
             --primary-dark: #4f6ef7;
             --bg-dark: #07080b;
@@ -188,12 +187,11 @@
             min-width: 0;
         }
         .message.user .bubble {
-            padding: 11px 14px;
-            border-radius: 14px;
-            background: var(--user-bubble);
-            border: 1px solid transparent;
-            color: #fff;
-            border-top-right-radius: 5px;
+            padding: 9px 12px;
+            border-radius: 10px;
+            background: var(--surface-2);
+            border: 2px solid var(--border-strong);
+            color: var(--text);
             white-space: pre-wrap;
         }
         .message.assistant .bubble {
@@ -479,7 +477,7 @@
         }
         .message.assistant code { font-family: 'Fira Code', 'Consolas', monospace; font-size: 13px; }
         .message.assistant p code {
-            background: rgba(108, 140, 255, 0.15);
+            background: var(--surface-2);
             padding: 2px 6px;
             border-radius: 4px;
         }
@@ -487,14 +485,14 @@
         .message.assistant ul, .message.assistant ol { margin: 8px 0; padding-left: 20px; }
         .message.assistant li { margin: 4px 0; }
         .message.assistant blockquote {
-            border-left: 3px solid var(--accent);
+            border-left: 2px solid var(--border-strong);
             padding-left: 12px;
             margin: 8px 0;
             color: var(--text-2);
         }
         .message.assistant table { border-collapse: collapse; margin: 8px 0; max-width: 100%; }
         .message.assistant th, .message.assistant td { border: 1px solid var(--border); padding: 8px 12px; }
-        .message.assistant th { background: rgba(108, 140, 255, 0.1); }
+        .message.assistant th { background: var(--surface-2); }
         .message.assistant h1, .message.assistant h2, .message.assistant h3 { margin-top: 16px; margin-bottom: 8px; }
         .message.assistant h1 { font-size: 1.4em; }
         .message.assistant h2 { font-size: 1.2em; }
@@ -507,45 +505,90 @@
         .message-image { margin-bottom: 8px; }
         .message-image img { max-width: 200px; max-height: 150px; border-radius: 12px; border: 1px solid var(--border); }
 
-        .thinking-indicator {
-            display: flex; align-items: center; gap: 6px;
-            padding: 8px 12px; margin: 4px 0;
-            font-size: 13px; color: #facc15;
-            background: rgba(250, 204, 21, 0.08);
-            border-radius: 8px;
-            animation: think-pulse 2s ease-in-out infinite;
+        /* ── DSH 式有序时间线（墨灰色阶，无彩色填充 / 无 emoji）── */
+        .turn-process { margin: 0 0 10px; max-width: 100%; }
+        .turn-process > summary {
+            list-style: none;
+            display: inline-flex; align-items: center; gap: 6px;
+            padding: 4px 2px;
+            font-size: 12px; color: var(--text-3);
+            cursor: pointer; user-select: none;
+            border-radius: 6px;
         }
-        @keyframes think-pulse { 0%, 100% { opacity: 0.7; } 50% { opacity: 1; } }
-        .tool-call {
-            display: flex; align-items: center; gap: 6px;
-            padding: 6px 12px; margin: 3px 0;
+        .turn-process > summary::-webkit-details-marker { display: none; }
+        .turn-process > summary:hover { color: var(--text-2); }
+        .turn-process .tl-chevron {
+            display: inline-flex; align-items: center; justify-content: center;
+            width: 14px; height: 14px; transition: transform 0.15s ease;
+        }
+        .turn-process[open] .tl-chevron { transform: rotate(180deg); }
+        .turn-process-body {
+            display: flex; flex-direction: column; gap: 1px;
+            padding: 2px 0 4px;
+        }
+        .tl-row { margin: 0; }
+        .tl-row > summary, .tl-row-line {
+            list-style: none;
+            display: flex; align-items: center; gap: 8px;
+            padding: 5px 4px; min-width: 0;
+            border-radius: 6px; cursor: pointer; user-select: none;
+        }
+        .tl-row > summary::-webkit-details-marker { display: none; }
+        .tl-row > summary:hover, .tl-row-line:hover { background: var(--surface-2); }
+        .tl-icon {
+            display: inline-flex; align-items: center; justify-content: center;
+            width: 16px; height: 16px; flex: 0 0 16px;
+            color: var(--text-3);
+        }
+        .tl-icon svg { width: 16px; height: 16px; display: block; }
+        .tl-label {
+            flex: 0 0 auto; font-size: 12px; color: var(--text-3);
+            white-space: nowrap;
+        }
+        .tl-content {
+            flex: 1 1 auto; min-width: 0;
             font-size: 13px; color: var(--text-2);
-            background: rgba(59, 130, 246, 0.08);
-            border-radius: 8px; border-left: 3px solid #3b82f6;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
         }
-        .tool-result {
-            display: flex; align-items: center; gap: 6px;
-            padding: 6px 12px; margin: 3px 0 3px 16px;
-            font-size: 12px; color: var(--text-2);
-            background: rgba(34, 197, 94, 0.06);
-            border-radius: 8px; border-left: 3px solid #22c55e;
-            font-family: 'SF Mono', 'Fira Code', monospace;
+        .tl-detail {
+            margin: 2px 0 8px 24px; padding: 8px 10px;
+            background: var(--surface); border: 2px solid var(--border);
+            border-radius: 8px;
+            font-size: 13px; line-height: 1.65; color: var(--text-2);
+            white-space: pre-wrap; word-break: break-word;
+            max-height: 320px; overflow-y: auto;
         }
+        .tl-block.tl-text { padding: 5px 4px 6px; }
+        .tl-text-head {
+            display: flex; align-items: center; gap: 8px;
+            margin-bottom: 4px;
+        }
+        .tl-text-body {
+            margin-left: 24px; font-size: 15px; line-height: 1.75;
+            color: var(--text); word-break: break-word;
+        }
+        .tl-text-body p { margin: 8px 0; }
+        .tl-text-body p:first-child { margin-top: 0; }
+        .turn-answer {
+            font-size: 15px; line-height: 1.75; color: var(--text);
+            word-break: break-word;
+        }
+        .turn-answer p { margin: 8px 0; }
+        .turn-answer p:first-child { margin-top: 0; }
         .pipeline-step {
             display: flex; align-items: center; gap: 8px;
-            padding: 6px 14px; margin: 3px 0 8px;
+            padding: 5px 4px; margin: 2px 0;
             font-size: 13px; color: var(--text-2);
-            background: rgba(108, 140, 255, 0.06);
-            border-radius: 8px; border-left: 3px solid var(--accent);
+            background: transparent; border: 0; border-radius: 6px;
             animation: fadeIn 0.3s ease;
         }
-        .pipeline-step.done { color: #34d399; border-left-color: #22c55e; }
+        .pipeline-step.done { color: var(--text-2); }
         .pipeline-step.clickable { cursor: pointer; transition: background 0.2s; }
-        .pipeline-step.clickable:hover { background: rgba(108, 140, 255, 0.12); }
+        .pipeline-step.clickable:hover { background: var(--surface-2); }
         .search-count-badge {
-            margin-left: auto; font-size: 11px; padding: 1px 8px;
-            border-radius: 10px; background: rgba(108, 140, 255, 0.15);
-            color: var(--accent); white-space: nowrap;
+            margin-left: auto; font-size: 11px; padding: 1px 6px;
+            border-radius: 8px; border: 2px solid var(--border);
+            background: transparent; color: var(--text-3); white-space: nowrap;
         }
         .search-modal-overlay {
             position: fixed; inset: 0;
@@ -580,25 +623,6 @@
             font-size: 14px; line-height: 1.7; white-space: pre-wrap; color: var(--text);
         }
         @keyframes fadeIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
-        .reasoning-area { margin: 0 0 8px 0; border-radius: 10px; overflow: hidden; max-width: 100%; }
-        .reasoning-area summary {
-            padding: 8px 14px;
-            background: rgba(139, 92, 246, 0.1);
-            border: 1px solid rgba(139, 92, 246, 0.25);
-            border-radius: 10px;
-            cursor: pointer; font-size: 13px; color: #a78bfa;
-            user-select: none;
-        }
-        .reasoning-content {
-            background: #0d0d1a;
-            border: 1px solid rgba(139, 92, 246, 0.15);
-            border-top: none;
-            border-radius: 0 0 10px 10px;
-            padding: 12px 16px;
-            font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
-            font-size: 12px; line-height: 1.7; color: #c4b5fd;
-            max-height: 300px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
-        }
         .conversation-divider {
             text-align: center; padding: 12px 0; margin: 8px 0 14px;
             font-size: 12px; color: var(--text-3);
@@ -1046,7 +1070,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 selectedFilePath = path;
                 // 显示文件名称在预览区
                 document.getElementById('imagePreview').style.display = 'none';
-                document.getElementById('filePreviewName').textContent = '📄 ' + file.name;
+                document.getElementById('filePreviewName').textContent = file.name;
                 document.getElementById('imagePreviewArea').style.display = 'block';
                 updateSendButtonState();
             } catch (e) {
@@ -1205,7 +1229,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     aria-label="打开会话：${escapeAttr(title)}"
                     onclick="loadSessionAndClose('${session.session_id}')"
                     onkeydown="handleSessionItemKeydown(event, '${session.session_id}')">
-                    <div class="session-avatar" aria-hidden="true">💬</div>
+                    <div class="session-avatar" aria-hidden="true">·</div>
                     <div class="session-info">
                         <div class="session-title">${escapeHtml(session.topic_display || title)}</div>
                         <div class="session-preview">${escapeHtml(preview.slice(0, 50))}</div>
@@ -1278,6 +1302,339 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
+        // ── WebChat 有序时间线（DSH 式；墨灰色阶，无 emoji / 无彩色）──────────
+        // blocks: [{type:'thinking',text} | {type:'text',text} |
+        //          {type:'tool_call',id,name,args,args_preview} |
+        //          {type:'tool_result',id,name,content}]
+        const _TL_ICONS = {
+            thinking: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 21h4"/><path d="M12 3a6 6 0 0 0-4 10.5V16h8v-2.5A6 6 0 0 0 12 3z"/></svg>',
+            tool_call: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+            tool_result: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
+            text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="14" y2="17"/></svg>',
+            pipeline: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>',
+            chevron: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>'
+        };
+
+        // 去掉状态文案前缀的 emoji（后端 pipeline 文案仍带旧符号，展示层统一降级为墨灰文本）
+        function _stripStatusEmoji(text) {
+            return String(text == null ? '' : text)
+                .replace(/^[\s\u2705\u26A0\uFE0F\u2728\uD83C-\uDBFF\uDC00-\uDFFF]+\s*/, '');
+        }
+
+        function _tlIconSvg(kind) {
+            return '<span class="tl-icon" aria-hidden="true">'
+                + (_TL_ICONS[kind] || _TL_ICONS.text) + '</span>';
+        }
+
+        function _tlTruncatePreview(text, maxLen) {
+            const s = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+            const max = maxLen || 160;
+            return s.length > max ? s.slice(0, max) + '…' : s;
+        }
+
+        function _normalizeBlocks(raw) {
+            const out = [];
+            if (!Array.isArray(raw)) return out;
+            for (let i = 0; i < raw.length; i++) {
+                const b = raw[i];
+                if (!b || typeof b !== 'object') continue;
+                const type = String(b.type || '');
+                if (type === 'thinking') {
+                    const text = String(b.text != null ? b.text : (b.content != null ? b.content : ''));
+                    if (!text) continue;
+                    const last = out.length ? out[out.length - 1] : null;
+                    if (last && last.type === 'thinking') last.text += text;
+                    else out.push({ type: 'thinking', text: text });
+                } else if (type === 'text') {
+                    const text = String(b.text != null ? b.text : (b.content != null ? b.content : ''));
+                    if (!text) continue;
+                    const last = out.length ? out[out.length - 1] : null;
+                    if (last && last.type === 'text') last.text += text;
+                    else out.push({ type: 'text', text: text });
+                } else if (type === 'tool_call') {
+                    out.push({
+                        type: 'tool_call',
+                        id: b.id != null ? String(b.id) : '',
+                        name: b.name != null ? String(b.name) : '',
+                        args: (b.args !== undefined) ? b.args : null,
+                        args_preview: (b.args_preview != null) ? String(b.args_preview) : ''
+                    });
+                } else if (type === 'tool_result') {
+                    out.push({
+                        type: 'tool_result',
+                        id: b.id != null ? String(b.id) : '',
+                        name: b.name != null ? String(b.name) : '',
+                        content: String(b.content != null ? b.content : (b.text != null ? b.text : ''))
+                    });
+                }
+            }
+            return out;
+        }
+
+        function _tlArgsCompact(args) {
+            if (args == null) return '';
+            if (typeof args === 'string') return args;
+            try {
+                const j = JSON.stringify(args);
+                return (j && j !== '{}') ? j : '';
+            } catch (e) { return String(args); }
+        }
+
+        function _tlArgsDetail(args) {
+            if (args == null) return '';
+            if (typeof args === 'string') return args;
+            try {
+                const j = JSON.stringify(args, null, 2);
+                return (j && j !== '{}') ? j : '';
+            } catch (e) { return String(args); }
+        }
+
+        function _tlToolCallHtml(b) {
+            const name = String(b.name || '工具');
+            const argsCompact = _stripStatusEmoji(b.args_preview || '') || _tlArgsCompact(b.args);
+            const preview = argsCompact ? (name + ' ' + argsCompact) : name;
+            const detail = _tlArgsDetail(b.args) || _stripStatusEmoji(b.args_preview || '');
+            const detailText = detail ? (name + '\n' + detail) : name;
+            return '<details class="tl-row tl-tool_call"><summary>'
+                + _tlIconSvg('tool_call')
+                + '<span class="tl-label">调用</span>'
+                + '<span class="tl-content">' + escapeHtml(_tlTruncatePreview(preview, 160)) + '</span>'
+                + '</summary><div class="tl-detail">' + escapeHtml(detailText) + '</div></details>';
+        }
+
+        function _tlToolResultHtml(b) {
+            const content = String(b.content || '');
+            const name = String(b.name || '');
+            const preview = content || name || '（无输出）';
+            const detailText = name && content ? (name + '\n' + content) : (content || name);
+            if (!detailText) {
+                return '<div class="tl-row tl-tool_result"><div class="tl-row-line">'
+                    + _tlIconSvg('tool_result')
+                    + '<span class="tl-label">结果</span>'
+                    + '<span class="tl-content">' + escapeHtml(_tlTruncatePreview(preview, 160)) + '</span>'
+                    + '</div></div>';
+            }
+            return '<details class="tl-row tl-tool_result"><summary>'
+                + _tlIconSvg('tool_result')
+                + '<span class="tl-label">结果</span>'
+                + '<span class="tl-content">' + escapeHtml(_tlTruncatePreview(preview, 160)) + '</span>'
+                + '</summary><div class="tl-detail">' + escapeHtml(detailText) + '</div></details>';
+        }
+
+        function _tlThinkingHtml(b) {
+            const text = String(b.text || '');
+            return '<details class="tl-row tl-thinking"><summary>'
+                + _tlIconSvg('thinking')
+                + '<span class="tl-label">思考</span>'
+                + '<span class="tl-content">' + escapeHtml(_tlTruncatePreview(text, 160)) + '</span>'
+                + '</summary><div class="tl-detail">' + escapeHtml(text) + '</div></details>';
+        }
+
+        function _tlTextBlockHtml(b) {
+            const text = String(b.text || '');
+            return '<div class="tl-block tl-text"><div class="tl-text-head">'
+                + _tlIconSvg('text')
+                + '<span class="tl-label">输出</span></div>'
+                + '<div class="tl-text-body">' + renderMarkdown(text) + '</div></div>';
+        }
+
+        // 纯函数：blocks → HTML（流式与历史渲染共用同一套规则）
+        // - 轮次终态时最后一块若为 text → 渲染在 details 外面（最终回答）
+        // - 其余块按出现顺序放进可折叠 <details class="turn-process">
+        // - SHOW_TOOL_CALLS 关闭时不显示 tool_call / tool_result 行
+        function _renderTimelineParts(blocks, opts) {
+            opts = opts || {};
+            const streaming = !!opts.streaming;
+            const showTools = (opts.showTools !== undefined) ? !!opts.showTools : SHOW_TOOL_CALLS;
+            let list = _normalizeBlocks(blocks);
+            let finalText = null;
+            if (!streaming && list.length && list[list.length - 1].type === 'text') {
+                finalText = String(list[list.length - 1].text || '');
+                list = list.slice(0, -1);
+            }
+            let innerHtml = '';
+            for (let i = 0; i < list.length; i++) {
+                const b = list[i];
+                if (b.type === 'tool_call') {
+                    if (!showTools) continue;
+                    innerHtml += _tlToolCallHtml(b);
+                } else if (b.type === 'tool_result') {
+                    if (!showTools) continue;
+                    innerHtml += _tlToolResultHtml(b);
+                } else if (b.type === 'thinking') {
+                    innerHtml += _tlThinkingHtml(b);
+                } else if (b.type === 'text') {
+                    if (!String(b.text || '').trim()) continue;
+                    innerHtml += _tlTextBlockHtml(b);
+                }
+            }
+            let html = '';
+            if (innerHtml) {
+                const secs = (opts.duration != null)
+                    ? Math.max(0, Math.round(Number(opts.duration) || 0))
+                    : (streaming ? Math.max(0, Math.round((Date.now() - (opts.start || Date.now())) / 1000)) : null);
+                let summaryText;
+                if (streaming) {
+                    summaryText = '进行中' + (secs != null ? ' · ' + secs + ' 秒' : '');
+                } else {
+                    summaryText = '已完成' + (secs != null ? ' · 用时 ' + secs + ' 秒' : '');
+                }
+                html += '<details class="turn-process"' + (streaming ? ' open' : '') + '>'
+                    + '<summary><span class="tl-chevron" aria-hidden="true">' + _TL_ICONS.chevron + '</span>'
+                    + '<span class="tl-summary-text">' + escapeHtml(summaryText) + '</span></summary>'
+                    + '<div class="turn-process-body">' + innerHtml + '</div></details>';
+            }
+            if (finalText !== null) {
+                html += '<div class="turn-answer">' + renderMarkdown(finalText) + '</div>';
+            }
+            return html;
+        }
+
+        function _timelineEnsure(el) {
+            if (!el) return null;
+            if (!el._timeline) {
+                el._timeline = { blocks: [], streaming: false, start: Date.now(), duration: null };
+            }
+            return el._timeline;
+        }
+
+        function _timelineReset(el, initialText) {
+            const st = _timelineEnsure(el);
+            if (!st) return null;
+            st.blocks = [];
+            st.streaming = true;
+            st.start = Date.now();
+            st.duration = null;
+            if (initialText) st.blocks.push({ type: 'text', text: String(initialText) });
+            return st;
+        }
+
+        function _timelineSetBlocks(el, blocks, fullContent) {
+            const st = _timelineEnsure(el);
+            if (!st) return;
+            st.blocks = _normalizeBlocks(blocks);
+            if (!st.blocks.length && fullContent) {
+                st.blocks = [{ type: 'text', text: String(fullContent) }];
+            }
+            _renderTimeline(el);
+        }
+
+        function _timelinePushText(el, text) {
+            const st = _timelineEnsure(el);
+            if (!st || !text) return;
+            const s = String(text);
+            const last = st.blocks.length ? st.blocks[st.blocks.length - 1] : null;
+            if (last && last.type === 'text') last.text += s;
+            else st.blocks.push({ type: 'text', text: s });
+            _renderTimeline(el);
+        }
+
+        function _timelinePushThinking(el, text) {
+            const st = _timelineEnsure(el);
+            if (!st || !text) return;
+            const s = String(text);
+            const last = st.blocks.length ? st.blocks[st.blocks.length - 1] : null;
+            if (last && last.type === 'thinking') last.text += s;
+            else st.blocks.push({ type: 'thinking', text: s });
+            _renderTimeline(el);
+        }
+
+        function _timelinePushToolCall(el, data) {
+            const st = _timelineEnsure(el);
+            if (!st) return;
+            const d = data || {};
+            const id = String(d.tool_call_id != null ? d.tool_call_id
+                : (d.id != null ? d.id : ''));
+            const name = String(d.tool_name || d.name || '');
+            const args = (d.tool_args !== undefined) ? d.tool_args
+                : (d.args !== undefined ? d.args : null);
+            const argsPreview = String(d.args_preview != null ? d.args_preview
+                : (typeof d.content === 'string' ? d.content : ''));
+            st.blocks.push({
+                type: 'tool_call', id: id, name: name, args: args, args_preview: argsPreview
+            });
+            _renderTimeline(el);
+        }
+
+        function _timelinePushToolResult(el, data) {
+            const st = _timelineEnsure(el);
+            if (!st) return;
+            const d = data || {};
+            let id = String(d.tool_call_id != null ? d.tool_call_id
+                : (d.id != null ? d.id : ''));
+            let name = String(d.tool_name || d.name || '');
+            const content = String(d.content != null ? d.content
+                : (d.preview != null ? d.preview : ''));
+            // 关联到上一个同名 tool_call（缺 id 时按最近未完成调用补齐）
+            let matched = null;
+            if (id) {
+                for (let i = st.blocks.length - 1; i >= 0; i--) {
+                    const b = st.blocks[i];
+                    if (b.type === 'tool_call' && String(b.id || '') === id) { matched = b; break; }
+                }
+            }
+            if (!matched) {
+                for (let i = st.blocks.length - 1; i >= 0; i--) {
+                    const b = st.blocks[i];
+                    if (b.type !== 'tool_call') continue;
+                    if (id && b.id && String(b.id) !== id) continue;
+                    if (name && b.name && String(b.name) !== name) continue;
+                    const mid = String(b.id || '');
+                    let done = false;
+                    if (mid) {
+                        for (let j = 0; j < st.blocks.length; j++) {
+                            const r = st.blocks[j];
+                            if (r.type === 'tool_result' && String(r.id || '') === mid) { done = true; break; }
+                        }
+                    }
+                    if (done) continue;
+                    matched = b;
+                    break;
+                }
+            }
+            if (matched) {
+                if (!id) id = String(matched.id || '');
+                if (!name) name = String(matched.name || '');
+            }
+            st.blocks.push({ type: 'tool_result', id: id, name: name, content: content });
+            _renderTimeline(el);
+        }
+
+        function _timelineFinish(el) {
+            const st = el && el._timeline;
+            if (!st) return;
+            st.streaming = false;
+            if (st.duration == null) {
+                st.duration = Math.max(0, Math.round((Date.now() - st.start) / 1000));
+            }
+            _renderTimeline(el);
+        }
+
+        function _renderTimeline(el) {
+            if (!el || !el._timeline) return;
+            const st = el._timeline;
+            const bubble = (el.querySelector && el.querySelector('.bubble')) || el;
+            const streaming = !!st.streaming;
+            const duration = streaming
+                ? Math.max(0, Math.round((Date.now() - st.start) / 1000))
+                : st.duration;
+            const html = _renderTimelineParts(st.blocks, {
+                streaming: streaming,
+                duration: duration,
+                showTools: SHOW_TOOL_CALLS
+            });
+            bubble.innerHTML = html;
+            // GenUI：mount 被 innerHTML 摘掉后原引用重新挂回（卡片状态不丢）
+            const g = el._genui;
+            if (g && g.mount && bubble.appendChild) bubble.appendChild(g.mount);
+            if (streaming) {
+                const cursor = document.createElement('span');
+                cursor.className = 'typing-cursor';
+                if (bubble.appendChild) bubble.appendChild(cursor);
+            }
+            scrollToBottom();
+        }
+
         // GenUI 内联锚点：按 Unicode 码点切分（不要用 String.length，emoji 会算成 2）
         function _splitByCodePoints(str, n) {
             var cps = Array.from(String(str || ''));
@@ -1302,7 +1659,20 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             let afterHtml = '';
             let tailHtml = '';
             if (role === 'assistant') {
-                if (ui && typeof ui.after_chars === 'number') {
+                const blocks = _normalizeBlocks(msg && msg.blocks);
+                if (blocks.length > 0) {
+                    // 新路径：有序时间线（历史已完成态，details 默认收起）
+                    bodyHtml = _renderTimelineParts(blocks, {
+                        streaming: false,
+                        duration: null,
+                        showTools: SHOW_TOOL_CALLS
+                    });
+                    const hasText = blocks.some(function (b) { return b.type === 'text'; });
+                    if (!hasText && content.trim()) {
+                        bodyHtml += `<div class="turn-answer">${renderMarkdown(content)}</div>`;
+                    }
+                    if (ui) tailHtml = `<div class="genui-mount" data-genui-idx="${mountIdx}"></div>`;
+                } else if (ui && typeof ui.after_chars === 'number') {
                     // 内联卡片：文本(before) → 卡片挂载点 → 文本(after)
                     const sp = _splitByCodePoints(content, ui.after_chars);
                     bodyHtml = renderMarkdown(sp.before);
@@ -1319,21 +1689,31 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 bodyHtml = escapeHtml(content);
             }
             const dataContent = role === 'user' ? ` data-content="${escapeAttr(content)}"` : '';
-            // 历史消息工具调用（开关 ON 时显示；默认关闭时保持原文不变）
+            // 历史老消息（无 blocks）：msg.tool_calls → 墨灰单行（无 emoji / 无彩色）
             let toolsHtml = '';
-            if (role === 'assistant' && SHOW_TOOL_CALLS
+            if (role === 'assistant'
+                    && !(msg && Array.isArray(msg.blocks) && msg.blocks.length > 0)
+                    && SHOW_TOOL_CALLS
                     && msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
                 toolsHtml = msg.tool_calls.map(function(tc) {
                     tc = tc || {};
-                    const name = tc.name || tc.tool_name || '执行工具';
-                    let html = `<div class="tool-call">🔧 ${escapeHtml(String(name))}</div>`;
+                    const name = String(tc.name || tc.tool_name || '工具');
+                    let html = '<div class="tl-row tl-tool_call"><div class="tl-row-line">'
+                        + _tlIconSvg('tool_call')
+                        + '<span class="tl-label">调用</span>'
+                        + '<span class="tl-content">' + escapeHtml(_tlTruncatePreview(name, 160)) + '</span>'
+                        + '</div></div>';
                     const result = (tc.result != null) ? String(tc.result) : '';
                     if (result && tc.status !== 'pending') {
-                        const preview = result.length > 100 ? result.slice(0, 100) + '...' : result;
-                        html += `<div class="tool-result">✅ ${escapeHtml(preview)}</div>`;
+                        html += '<div class="tl-row tl-tool_result"><div class="tl-row-line">'
+                            + _tlIconSvg('tool_result')
+                            + '<span class="tl-label">结果</span>'
+                            + '<span class="tl-content">' + escapeHtml(_tlTruncatePreview(result, 160)) + '</span>'
+                            + '</div></div>';
                     }
                     return html;
                 }).join('');
+                toolsHtml = '<div class="turn-process-body legacy-tools">' + toolsHtml + '</div>';
             }
             return `<div class="message ${role}" data-timestamp="${escapeAttr(tsIso)}"${dataContent}>`
                 + `<div class="bubble-wrap">${senderHtml}`
@@ -1374,6 +1754,10 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // 统一渲染 assistant 气泡：无卡片 → 纯文本；有卡片 → 文本(before)+卡片+文本(after)
         function _renderAssistantBody(el, content) {
+            if (el && el._timeline) {
+                _renderTimeline(el);
+                return (el.querySelector && el.querySelector('.bubble')) || el;
+            }
             const bubble = (el.querySelector && el.querySelector('.bubble')) || el;
             const cursor = (el.querySelector && el.querySelector('.typing-cursor')) || null;
             const isAssistant = !!(el.classList && el.classList.contains('assistant'));
@@ -1615,6 +1999,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             // 显示 AI 消息占位
             const aiMessageEl = appendMessage('assistant', '', true);
+            _timelineReset(aiMessageEl, '');
             setStreaming(true);
 
             // P0 前置兼容：WS 聊天端点当前不接 durable accept，但同一轮的稳定 ID
@@ -1639,55 +2024,40 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             ConnectionManager.onToken = (msg) => {
                 if (firstToken) {
                     firstToken = false;
-                    // 移除最后一条流水线步骤（💬 准备生成回答）让位给真实回复
+                    // 移除最后一条流水线步骤（准备生成回答）让位给真实回复
                     const steps = messagesContainer.querySelectorAll('.pipeline-step');
                     if (steps.length > 0) steps[steps.length - 1].remove();
                 }
                 fullContent += msg.content || '';
-                updateMessage(aiMessageEl, fullContent);
+                _timelinePushText(aiMessageEl, msg.content || '');
             };
 
             ConnectionManager.onThinking = (msg) => {
-                const thinkEl = document.createElement('div');
-                thinkEl.className = 'thinking-indicator';
-                thinkEl.textContent = '\u{1F914} ' + (msg.content || '思考中...');
-                document.getElementById('messagesContainer').appendChild(thinkEl);
+                // 工具调用前的思考：并入有序时间线（墨灰行，无 emoji）
+                _timelinePushThinking(aiMessageEl, msg.content || '思考中...');
             };
 
             ConnectionManager.onTool = (msg) => {
-                if (!SHOW_TOOL_CALLS) return;
-                // 在 AI 消息气泡内部插入工具调用（inline），而非外部
-                _insertBeforeAiMessage(aiMessageEl, '\u{1F527} ' + (msg.tool_name || msg.content || '执行工具'), 'tool-call');
+                // 始终记录 blocks；显示与否由 SHOW_TOOL_CALLS 在渲染层决定
+                _timelinePushToolCall(aiMessageEl, msg || {});
             };
 
             ConnectionManager.onToolResult = (msg) => {
-                if (!SHOW_TOOL_CALLS) return;
-                const resultText = msg.content || '';
-                const preview = resultText.length > 100 ? resultText.slice(0, 100) + '...' : resultText;
-                _insertBeforeAiMessage(aiMessageEl, '\u2705 ' + preview, 'tool-result');
+                // 始终记录 blocks；显示与否由 SHOW_TOOL_CALLS 在渲染层决定
+                _timelinePushToolResult(aiMessageEl, msg || {});
             };
 
-            // 在 AI 消息之前插入 inline 元素（工具调用/结果）
-            // T16：这里只有纯文本，用 textContent，不做 HTML 拼接
-            function _insertBeforeAiMessage(anchor, text, className) {
-                const el = document.createElement('div');
-                el.className = className;
-                el.textContent = text;
-                document.getElementById('messagesContainer').insertBefore(el, anchor);
-                scrollToBottom();
-            }
-
-            // 流水线状态 — 在消息区域流式显示处理步骤
+            // 流水线状态 — 在消息区域流式显示处理步骤（墨灰，无 emoji）
             ConnectionManager.onPipeline = (msg) => {
                 const text = msg.content || '';
-                const isDone = text.startsWith('✅');
-                const isSearch = text.startsWith('🔍');
+                const isDone = text.indexOf('\u2705') === 0;
+                const isSearch = text.indexOf('\uD83D\uDD0D') === 0;
 
-                // ✅ 完成：找到匹配的 🔍 搜索步骤，替换其内容，而不是新建
+                // 完成：找到匹配的搜索步骤，替换其内容，而不是新建
                 if (isDone && msg.query) {
                     const existing = document.querySelector(`.pipeline-step[data-query="${msg.query.slice(0, 40).replace(/["\\]/g, '\\$&')}"]:not(.done)`);
                     if (existing) {
-                        existing.textContent = text;
+                        existing.textContent = _stripStatusEmoji(text);
                         existing.classList.add('done');
                         existing.dataset.query = '';
                         // 如果有结果预览，挂点击弹窗
@@ -1703,7 +2073,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 stepEl.className = 'pipeline-step';
                 if (isDone) stepEl.classList.add('done');
 
-                // 搜索步骤（🔍）：提取查询关键词存入 dataset
+                // 搜索步骤：提取查询关键词存入 dataset
                 if (isSearch) {
                     const m = text.match(/: (.+?)\.\.\.$/);
                     if (m) stepEl.dataset.query = m[1];
@@ -1711,10 +2081,10 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
                 // 有结果预览的步骤 → 可点击弹窗
                 if (isDone && msg.result_preview) {
-                    _attachResultModal(stepEl, msg.query || msg.tool || text, msg.result_preview);
+                    _attachResultModal(stepEl, msg.query || msg.tool || _stripStatusEmoji(text), msg.result_preview);
                 }
 
-                stepEl.textContent = text;
+                stepEl.textContent = _stripStatusEmoji(text);
                 document.getElementById('messagesContainer').insertBefore(stepEl, aiMessageEl);
                 scrollToBottom();
             };
@@ -1732,7 +2102,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     overlay.innerHTML = `
                         <div class="search-modal" role="dialog" aria-modal="true" aria-label="搜索结果">
                             <div class="search-modal-header">
-                                <span>📄 结果：${escapeHtml(title || '')}</span>
+                                <span>结果：${escapeHtml(title || '')}</span>
                                 <button class="close-btn" aria-label="关闭">✕</button>
                             </div>
                         </div>
@@ -1798,7 +2168,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     badge.className = 'search-count-badge';
                     step.appendChild(badge);
                 }
-                badge.textContent = `📝 ${totalChars}字`;
+                badge.textContent = `${totalChars}字`;
                 if (step) {
                     step.classList.add('clickable');
                     if (!step._searchQuery) {
@@ -1814,7 +2184,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                         badge.className = 'search-count-badge';
                         step.appendChild(badge);
                     }
-                    badge.textContent = `📝 ${totalChars}字`;
+                    badge.textContent = `${totalChars}字`;
                 }
             };
 
@@ -1831,7 +2201,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 overlay.innerHTML = `
                     <div class="search-modal" role="dialog" aria-modal="true" aria-label="搜索结果">
                         <div class="search-modal-header">
-                            <span>🔍 搜索结果：${escapeHtml(query || '')}</span>
+                            <span>搜索结果：${escapeHtml(query || '')}</span>
                             <button class="close-btn" aria-label="关闭">✕</button>
                         </div>
                     </div>
@@ -1864,33 +2234,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
             });
 
-            // 深度思考推理过程（可折叠）
-            let reasoningArea = null;
-            let reasoningContent = null;
+            // 深度思考推理过程：按到达顺序并入时间线（连续 delta 合并为一个 thinking 块）
             ConnectionManager.onReasoning = (msg) => {
-                if (!reasoningArea) {
-                    reasoningArea = document.createElement('details');
-                    reasoningArea.className = 'reasoning-area';
-                    reasoningArea.open = true;
-                    const summary = document.createElement('summary');
-                    summary.textContent = '🧠 深度思考中...';
-                    reasoningArea.appendChild(summary);
-                    reasoningContent = document.createElement('div');
-                    reasoningContent.className = 'reasoning-content';
-                    reasoningArea.appendChild(reasoningContent);
-                    document.getElementById('messagesContainer').insertBefore(reasoningArea, aiMessageEl);
-                }
-                reasoningContent.textContent += (msg.content || '');
-                reasoningArea.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                _timelinePushThinking(aiMessageEl, (msg && msg.content) || '');
             };
 
             ConnectionManager.onDone = (msg) => {
                 doneReceived = true;
-                // 关闭推理区域
-                if (reasoningArea && reasoningArea.open) {
-                    const summary = reasoningArea.querySelector('summary');
-                    if (summary) summary.textContent = '🧠 深度思考（已完成）';
-                }
+                _timelineFinish(aiMessageEl);
                 currentSessionId = msg.session_id;
                 // R3b / T05：用终止 DONE 的真实 outcome / history_persisted
                 // 呈现终态；history_persisted=false 时绝不显示「已保存」。
@@ -1913,6 +2264,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 // 避免 null 掉 onDone；先就地复位，兼容旧服务端无 DONE 的情形。
                 streamIncomplete = true;
                 showError(msg.message || '发送失败');
+                _timelineFinish(aiMessageEl);
                 renderDeliveryStatus(aiMessageEl, msg, streamIncomplete);
                 removeCursor(aiMessageEl);
                 finalizeMessage(aiMessageEl, true);
@@ -2012,14 +2364,6 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             return '';
         }
 
-        function _insertBeforeMessage(anchor, text, className) {
-            const el = document.createElement('div');
-            el.className = className;
-            el.textContent = text;
-            document.getElementById('messagesContainer').insertBefore(el, anchor);
-            scrollToBottom();
-        }
-
         // U-16：SSE 路径的搜索弹窗也要做焦点圈定。
         // 旧的 Tab 陷阱只写在 USE_WEBSOCKET 的死分支（showSearchModal 所在），
         // 当前走 SSE，弹窗打开后 Tab 会从关闭按钮逃到 BODY → 菜单/文件/控制台链接。
@@ -2093,7 +2437,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             overlay.innerHTML = `
                 <div class="search-modal" role="dialog" aria-modal="true" aria-label="搜索结果">
                     <div class="search-modal-header">
-                        <span>🔍 搜索结果：${escapeHtml(query || '')}</span>
+                        <span>搜索结果：${escapeHtml(query || '')}</span>
                         <button class="close-btn" aria-label="关闭">✕</button>
                     </div>
                 </div>
@@ -2125,18 +2469,18 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // U-4：SSE 路径的 pipeline 步骤必须「有增有减」。
         // 首个 token 到来时让出最后一个「准备生成回答」步骤（与 WS 分支同语义）；
-        // 搜索步骤（🔍，带结果弹窗）是有效产物，不在这里删。
+        // 搜索步骤（带结果弹窗）是有效产物，不在这里删。
         function _dropLastPendingPipelineStep() {
             const steps = document.querySelectorAll('.pipeline-step:not(.done)');
             for (let i = steps.length - 1; i >= 0; i--) {
-                if (String(steps[i].textContent || '').indexOf('🔍') === 0) continue;
+                if (String(steps[i].textContent || '').indexOf('\uD83D\uDD0D') === 0) continue;
                 steps[i].remove();
                 return;
             }
         }
 
         // 终态（done / error / 断流 / 用户停止）：清掉所有**未完成**的流水线步骤。
-        // 「✓ 已保存」出现时不再残留「🤔 正在准备...」；已 done 的搜索步骤保留。
+        // 「✓ 已保存」出现时不再残留「正在准备...」；已 done 的搜索步骤保留。
         function _clearPendingPipelineSteps() {
             const steps = document.querySelectorAll('.pipeline-step:not(.done)');
             for (let i = steps.length - 1; i >= 0; i--) steps[i].remove();
@@ -2159,7 +2503,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 badge.className = 'search-count-badge';
                 step.appendChild(badge);
             }
-            badge.textContent = '📝 ' + String((_searchStreams[query] || '').length) + '字';
+            badge.textContent = String((_searchStreams[query] || '').length) + '字';
         }
 
         // U-16：Esc 关闭 + Tab/Shift+Tab 圈定在弹窗内（capture 阶段拦截，
@@ -2178,7 +2522,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             if (!payload) throw new Error('持久 run 客户端未加载（chat-durable-run.js）');
 
             let fullContent = String(turn.partial || '');
-            if (fullContent) updateMessage(aiMessageEl, fullContent);
+            // DSH 式有序时间线：本轮按 SSE 到达顺序记录 blocks
+            _timelineReset(aiMessageEl, fullContent);
+            if (fullContent) _renderTimeline(aiMessageEl);
             let runId = turn.run_id || null;
             let doneData = null;
             let streamIncomplete = false;
@@ -2244,7 +2590,19 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                                     const snapText = _snapshotAssistantText(data.snapshot);
                                     if (snapText && snapText.length > fullContent.length) {
                                         fullContent = snapText;
-                                        updateMessage(aiMessageEl, fullContent);
+                                        let snapBlocks = null;
+                                        try {
+                                            const _msgs = data.snapshot && data.snapshot.messages;
+                                            if (Array.isArray(_msgs) && _msgs.length) {
+                                                const _last = _msgs[_msgs.length - 1];
+                                                if (_last && _last.role === 'assistant'
+                                                        && Array.isArray(_last.blocks)
+                                                        && _last.blocks.length) {
+                                                    snapBlocks = _last.blocks;
+                                                }
+                                            }
+                                        } catch (e) { snapBlocks = null; }
+                                        _timelineSetBlocks(aiMessageEl, snapBlocks, fullContent);
                                     }
                                 }
                                 continue;
@@ -2265,7 +2623,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                                     _dropLastPendingPipelineStep();
                                 }
                                 fullContent += data.content;
-                                updateMessage(aiMessageEl, fullContent);
+                                _timelinePushText(aiMessageEl, data.content);
                                 // 每 ~500ms 落一次本地草稿：刷新后先显示已流出部分再续订
                                 if (!turn._lastPersist || Date.now() - turn._lastPersist > 500) {
                                     turn._lastPersist = Date.now();
@@ -2276,24 +2634,18 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                             }
 
                             if (eventType === 'thinking') {
-                                const thinkEl = document.createElement('div');
-                                thinkEl.className = 'thinking-indicator';
-                                thinkEl.textContent = '🤔 ' + (data.content || '思考中...');
-                                document.getElementById('messagesContainer').appendChild(thinkEl);
+                                // 工具调用前的思考：同样并入时间线（不持久化）
+                                _timelinePushThinking(aiMessageEl, data.content || '思考中...');
                             }
 
                             if (eventType === 'tool') {
-                                if (SHOW_TOOL_CALLS) {
-                                    _insertBeforeMessage(aiMessageEl, '🔧 ' + (data.tool_name || data.content || '执行工具'), 'tool-call');
-                                }
+                                // 始终记录 blocks；是否显示 tool 行由 SHOW_TOOL_CALLS 在渲染层决定
+                                _timelinePushToolCall(aiMessageEl, data);
                             }
 
                             if (eventType === 'tool_result') {
-                                if (SHOW_TOOL_CALLS) {
-                                    const resultText = data.content || '';
-                                    const preview = resultText.length > 100 ? resultText.slice(0, 100) + '...' : resultText;
-                                    _insertBeforeMessage(aiMessageEl, '✅ ' + preview, 'tool-result');
-                                }
+                                // 始终记录 blocks；是否显示 tool 行由 SHOW_TOOL_CALLS 在渲染层决定
+                                _timelinePushToolResult(aiMessageEl, data);
                             }
 
                             if (eventType === 'pipeline') {
@@ -2303,11 +2655,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                                     continue;
                                 }
                                 const text = data.content || '';
-                                const done = data.done === true || text.indexOf('✅') === 0;
+                                const done = data.done === true || text.indexOf('\u2705') === 0;
                                 let query = data.query || '';
                                 let step = (done && query) ? _findPipelineStep(query) : null;
-                                // 搜索步骤的 query 只在正文里（"🔍 正在…: query..."）
-                                if (!query && text.indexOf('🔍') === 0) {
+                                // 搜索步骤的 query 只在正文里（"正在搜索: query..."）
+                                if (!query && text.indexOf('\uD83D\uDD0D') === 0) {
                                     const m = text.match(/: (.+?)\.\.\.$/);
                                     if (m) query = m[1];
                                 }
@@ -2318,7 +2670,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                                     document.getElementById('messagesContainer').insertBefore(step, aiMessageEl);
                                 }
                                 step.dataset.query = query ? String(query).slice(0, 40) : '';
-                                step.textContent = text;
+                                step.textContent = _stripStatusEmoji(text);
                                 if (done) step.classList.add('done');
                                 if (query) {
                                     if (done && data.result_preview) {
@@ -2344,23 +2696,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                             }
 
                             if (eventType === 'reasoning') {
-                                let rsnArea = document.getElementById('reasoningArea');
-                                if (!rsnArea) {
-                                    rsnArea = document.createElement('details');
-                                    rsnArea.id = 'reasoningArea';
-                                    rsnArea.className = 'reasoning-area';
-                                    rsnArea.open = true;
-                                    const summary = document.createElement('summary');
-                                    summary.textContent = '🧠 深度思考中...';
-                                    rsnArea.appendChild(summary);
-                                    const rsnContent = document.createElement('div');
-                                    rsnContent.id = 'reasoningContent';
-                                    rsnContent.className = 'reasoning-content';
-                                    rsnArea.appendChild(rsnContent);
-                                    document.getElementById('messagesContainer').insertBefore(rsnArea, aiMessageEl);
-                                }
-                                const rsnContent = document.getElementById('reasoningContent');
-                                if (rsnContent) rsnContent.textContent += (data.content || '');
+                                // 连续 reasoning delta 合并为一个 thinking 块，按到达顺序入时间线
+                                _timelinePushThinking(aiMessageEl, data.content || '');
                             }
 
                             if (eventType === 'error') {
@@ -2418,6 +2755,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             // U-4：终态（done / error / 断流 / 用户停止）清理未完成的流水线步骤
             _clearPendingPipelineSteps();
+            // 时间线收尾：details 收起，摘要变为「已完成 · 用时 N 秒」，最终回答移到 details 外
+            _timelineFinish(aiMessageEl);
 
             const terminal = !!doneData;
             const statusData = terminal ? doneData : { run_id: runId, outcome: null, history_persisted: null };
@@ -2911,7 +3250,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
             // 如果是用户消息且有文件名（非图片文件）
             if (role === 'user' && fileName) {
-                messageContent += `<div class="message-file">📄 ${escapeHtml(fileName)}</div>`;
+                messageContent += `<div class="message-file">${escapeHtml(fileName)}</div>`;
             }
 
             // 添加文本内容
@@ -2979,7 +3318,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // FIX-D：复制回答（navigator.clipboard + execCommand 降级，JS 挂掉不变砖）
         function copyText(text, btn) {
-            function ok() { btn.textContent = '✅ 已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1500); }
+            function ok() { btn.textContent = '已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1500); }
             function fail() { btn.textContent = '复制失败'; setTimeout(() => { btn.textContent = '复制'; }, 1500); }
             if (navigator.clipboard && navigator.clipboard.writeText) {
                 navigator.clipboard.writeText(text).then(ok, fail);
@@ -3172,7 +3511,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         function finalizeMessage(el, canRegenerate) {
             if (!el || el.classList.contains('has-actions')) return;
             const bubble = (el.querySelector && el.querySelector('.bubble')) || null;
-            const text = String((bubble ? bubble.innerText : el.innerText) || '').trim();
+            const answer = (el.querySelector && el.querySelector('.turn-answer')) || null;
+            const copySrc = answer || bubble;
+            const text = String((copySrc ? copySrc.innerText : el.innerText) || '').trim();
             const bar = document.createElement('div');
             bar.className = 'msg-actions';
             const copyBtn = document.createElement('button');
