@@ -15,6 +15,9 @@
     <script src="/static/js/safe-render.js"></script>
     <!-- P0 持久 run：client_request_id 的生成 / 持久化 / 同轮复用（不依赖 DOM） -->
     <script src="/static/js/chat-durable-run.js"></script>
+    <!-- GenUI 交互卡片渲染器（零框架、零构建；只在本页加载） -->
+    <link rel="stylesheet" href="/static/css/genui.css">
+    <script src="/static/js/genui.js"></script>
     <!-- KaTeX 数学公式（本地托管，避免 CDN 被墙） -->
     <link rel="stylesheet" href="/static/katex.min.css">
     <script src="/static/katex.min.js"></script>
@@ -1270,20 +1273,192 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
-        function _messageHtml(msg, dt) {
+        function _messageHtml(msg, dt, index) {
             const role = msg && msg.role === 'user' ? 'user' : 'assistant';
-            const content = (msg && msg.content != null) ? String(msg.content) : '';
+            let content = (msg && msg.content != null) ? String(msg.content) : '';
+            const ui = (msg && msg.ui && typeof msg.ui === 'object') ? msg.ui : null;
+            // 有交互卡片时不再重复渲染 fallback 文本（卡片本身渲染；异常时前端再兜底显示）
+            if (ui && ui.fallback && content.trim() === String(ui.fallback).trim()) content = '';
             const timeText = dt ? formatHHMM(dt) : '';
             const tsIso = dt ? dt.toISOString() : '';
             const senderHtml = role === 'assistant'
                 ? `<div class="sender">${escapeHtml(getAgentDisplayName())}</div>` : '';
             const bodyHtml = role === 'assistant' ? renderMarkdown(content) : escapeHtml(content);
+            const mountHtml = (ui && role === 'assistant')
+                ? `<div class="genui-mount" data-genui-idx="${index != null ? index : ''}"></div>` : '';
             const dataContent = role === 'user' ? ` data-content="${escapeAttr(content)}"` : '';
             return `<div class="message ${role}" data-timestamp="${escapeAttr(tsIso)}"${dataContent}>`
                 + `<div class="bubble-wrap">${senderHtml}`
-                + `<div class="bubble">${bodyHtml}</div>`
+                + `<div class="bubble">${bodyHtml}</div>${mountHtml}`
                 + `<div class="msg-time">${escapeHtml(timeText)}</div>`
                 + `</div></div>`;
+        }
+
+        // ── GenUI 交互卡片接线（挂载 / 提交 / 发送 / 历史同步）──────────────
+        const _uiMessageIdWaiters = [];
+
+        function _showGenUIFallback(mount, spec) {
+            if (!mount) return;
+            while (mount.firstChild) mount.removeChild(mount.firstChild);
+            const box = document.createElement('div');
+            box.className = 'genui-fallback';
+            box.textContent = (spec && spec.fallback) ? String(spec.fallback) : '';
+            mount.appendChild(box);
+        }
+
+        function _renderGenUIInMount(mount, msg) {
+            const spec = msg && msg.ui;
+            if (!mount || !spec) return;
+            if (msg.message_id) mount.dataset.messageId = String(msg.message_id);
+            if (spec.id) mount.dataset.uiId = String(spec.id);
+            const state = msg.ui_state || null;
+            if (!window.FeClawGenUI || typeof window.FeClawGenUI.render !== 'function') {
+                _showGenUIFallback(mount, spec);
+                return;
+            }
+            try {
+                window.FeClawGenUI.render(mount, spec, state, _genuiHandlers(mount, spec));
+            } catch (e) {
+                console.error('[GenUI] render error:', e);
+                _showGenUIFallback(mount, spec);
+            }
+        }
+
+        function _attachGenUI(aiMessageEl, uiId, spec, state) {
+            if (!aiMessageEl || !spec) return null;
+            const wrap = (aiMessageEl.querySelector && aiMessageEl.querySelector('.bubble-wrap'))
+                || aiMessageEl;
+            const mount = document.createElement('div');
+            mount.className = 'genui-mount';
+            if (uiId) mount.dataset.uiId = String(uiId);
+            wrap.appendChild(mount);
+            _renderGenUIInMount(mount, { ui: spec, ui_state: state || null, message_id: null });
+            scrollToBottom();
+            return mount;
+        }
+
+        function _genuiHandlers(mount, spec) {
+            return {
+                onSubmit: function (choice) {
+                    return _submitGenUIChoice(mount, spec, choice);
+                },
+                onSend: function (text) {
+                    _sendGenUIText(text);
+                }
+            };
+        }
+
+        function _waitForGenUIMessageId(mount, spec) {
+            if (mount && mount.dataset && mount.dataset.messageId) {
+                return Promise.resolve(mount.dataset.messageId);
+            }
+            const uiId = String((spec && spec.id) || (mount && mount.dataset && mount.dataset.uiId) || '');
+            return new Promise(function (resolve) {
+                const waiter = { mount: mount, uiId: uiId, resolve: resolve, timer: null };
+                waiter.timer = setTimeout(function () {
+                    const idx = _uiMessageIdWaiters.indexOf(waiter);
+                    if (idx >= 0) _uiMessageIdWaiters.splice(idx, 1);
+                    resolve(null);
+                }, 15000);
+                _uiMessageIdWaiters.push(waiter);
+            });
+        }
+
+        async function _submitGenUIChoice(mount, spec, choice) {
+            try {
+                const sid = currentSessionId;
+                const mid = (mount && mount.dataset && mount.dataset.messageId)
+                    || await _waitForGenUIMessageId(mount, spec);
+                if (!sid || !mid) return null;
+                const resp = await fetch(
+                    '/api/chat/sessions/' + encodeURIComponent(sid) + '/messages/'
+                    + encodeURIComponent(mid) + '/ui',
+                    {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        credentials: 'same-origin',
+                        body: JSON.stringify({ choice: choice })
+                    }
+                );
+                if (!resp.ok) return null;
+                const data = await resp.json();
+                return (data && data.state) ? data.state : null;
+            } catch (e) {
+                console.warn('[GenUI] submit failed:', e);
+                return null;
+            }
+        }
+
+        function _sendGenUIText(text) {
+            const input = document.getElementById('inputField');
+            if (!input) return;
+            input.value = String(text == null ? '' : text);
+            try {
+                input.dispatchEvent(new Event('input'));
+            } catch (e) { /* 旧宿主无 Event 构造 */ }
+            if (typeof isStreaming !== 'undefined' && isStreaming) {
+                if (typeof showComposerHint === 'function') showComposerHint('请等待当前回复完成');
+                return;
+            }
+            if (typeof sendMessage === 'function') sendMessage();
+        }
+
+        async function _syncGenUIMessageIds(sessionId) {
+            if (!sessionId) return;
+            const mounts = document.querySelectorAll('.genui-mount');
+            let need = _uiMessageIdWaiters.length > 0;
+            for (let i = 0; !need && i < mounts.length; i++) {
+                if (!mounts[i].dataset.messageId) need = true;
+            }
+            if (!need) return;
+            try {
+                const resp = await fetch(
+                    '/api/chat/sessions/' + encodeURIComponent(sessionId) + '/messages?limit=30'
+                );
+                if (!resp.ok) return;
+                const data = await resp.json();
+                const msgs = (data && Array.isArray(data.messages)) ? data.messages : [];
+                function applyMsg(mount, msg) {
+                    if (!mount || !msg || !msg.message_id) return false;
+                    mount.dataset.messageId = String(msg.message_id);
+                    if (msg.ui_state && msg.ui_state.submitted) {
+                        mount.dataset.serverState = JSON.stringify(msg.ui_state);
+                    }
+                    return true;
+                }
+                for (let j = 0; j < mounts.length; j++) {
+                    const m = mounts[j];
+                    if (m.dataset.messageId) continue;
+                    const uid = m.dataset.uiId || '';
+                    if (!uid) continue;
+                    for (let k = msgs.length - 1; k >= 0; k--) {
+                        const msg = msgs[k];
+                        if (msg && msg.ui && msg.ui.id && String(msg.ui.id) === uid) {
+                            applyMsg(m, msg);
+                            break;
+                        }
+                    }
+                }
+                _uiMessageIdWaiters.slice().forEach(function (w) {
+                    let foundMid = null;
+                    for (let k = msgs.length - 1; k >= 0; k--) {
+                        const msg = msgs[k];
+                        if (!msg || !msg.ui || !msg.ui.id) continue;
+                        if (String(msg.ui.id) === w.uiId) {
+                            if (applyMsg(w.mount, msg)) foundMid = msg.message_id;
+                            break;
+                        }
+                    }
+                    if (foundMid) {
+                        if (w.timer) clearTimeout(w.timer);
+                        const idx = _uiMessageIdWaiters.indexOf(w);
+                        if (idx >= 0) _uiMessageIdWaiters.splice(idx, 1);
+                        w.resolve(foundMid);
+                    }
+                });
+            } catch (e) {
+                console.warn('[GenUI] sync message ids failed:', e);
+            }
         }
 
         // 渲染消息
@@ -1303,7 +1478,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             const fallbackDate = parseMessageTime(fallbackTimestamp);
             let html = '';
-            messages.forEach(function (msg) {
+            messages.forEach(function (msg, idx) {
                 if (!msg) return;
                 const dt = parseMessageTime(msg.timestamp) || fallbackDate || new Date();
                 const key = localDateKey(dt);
@@ -1311,10 +1486,17 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     lastDateKey = key;
                     html += `<div class="date-divider">${escapeHtml(formatDateDivider(dt))}</div>`;
                 }
-                html += _messageHtml(msg, dt);
+                html += _messageHtml(msg, dt, idx);
             });
             container.innerHTML = html;
             stickToBottom = true;
+
+            // GenUI：历史消息带 ui 时用 DOM 挂载渲染卡片（不再拼 innerHTML）
+            messages.forEach(function (msg, idx) {
+                if (!msg || !msg.ui || !msg.ui.blocks) return;
+                const mount = container.querySelector('.genui-mount[data-genui-idx="' + idx + '"]');
+                if (mount) _renderGenUIInMount(mount, msg);
+            });
 
             // 公式渲染已由 renderMarkdown（safe-render.js）在消毒后的 DOM 上完成，
             // 不再对 innerHTML 字符串做 $...$ 正则替换（那样会改写属性/代码块）。
@@ -1988,6 +2170,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                                 continue;
                             }
 
+                            if (eventType === 'ui') {
+                                // GenUI：工具 render_ui 成功时后端下发整张卡（一次性，不流式）
+                                if (data && data.spec && typeof data.spec === 'object' && aiMessageEl) {
+                                    _attachGenUI(aiMessageEl, data.ui_id || data.spec.id || '', data.spec, null);
+                                }
+                                continue;
+                            }
+
                             if (eventType === 'token' && data.content) {
                                 // U-4：首个 token 让出「准备生成回答」这一步（WS 同语义）
                                 if (firstToken) {
@@ -2128,6 +2318,10 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 _clearTurn(turn);
                 // N-5：记下本轮意图 ID，供「重新生成」复用（不新写 user 行）
                 _rememberSentTurn(turn);
+                // GenUI：本轮落库完成后补齐卡片 message_id（提交端点需要）
+                try {
+                    await _syncGenUIMessageIds(currentSessionId || turn.session_id);
+                } catch (e) { /* 不阻断收尾 */ }
             } else if (!stoppedByUser) {
                 // 未到终态：保留 pending，刷新/重连时用同一 ID 重放
                 _persistTurn(turn);

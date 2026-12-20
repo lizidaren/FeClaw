@@ -892,11 +892,17 @@ class WebChannelService:
 
         # 从 ConversationSession 加载“本轮之前”的历史消息并注入 ChatContext。
         if session_messages:
-            chat_service.context.history = [
-                {"role": m.get("role", "user"), "content": m.get("content", "")}
-                for m in session_messages
-                if m.get("role") in {"user", "assistant", "tool"}
-            ]
+            _hist = []
+            for m in session_messages:
+                if m.get("role") not in {"user", "assistant", "tool"}:
+                    continue
+                _item = {"role": m.get("role", "user"), "content": m.get("content", "")}
+                if m.get("ui") is not None:
+                    _item["ui"] = m.get("ui")
+                if m.get("ui_state") is not None:
+                    _item["ui_state"] = m.get("ui_state")
+                _hist.append(_item)
+            chat_service.context.history = _hist
             logger.info(f"[FeClaw] Loaded {len(session_messages)} messages from session {session.session_id}")
         # ConversationSession 已提供当前会话历史，禁止 ChatService 再加载跨会话历史。
         chat_service._history_loaded_from_session = True
@@ -941,6 +947,7 @@ class WebChannelService:
         full_response = ""
         usage = {"input_tokens": 0, "output_tokens": 0}
         tool_calls: List[Dict[str, Any]] = []
+        ui_cards: List[Dict[str, Any]] = []
 
         # R3b / T05：SSE 终止 DONE 透传与稳定工具调用 ID。
         #   - 每次流最多一个终止 DONE：由本函数**统一在流结束后发一次**，
@@ -1022,6 +1029,11 @@ class WebChannelService:
                     'tool_call_id': matched_call['id'],
                 }, ensure_ascii=False)
                 yield f"event: pipeline\ndata: {_pipe_data_7}\n\n"
+                # GenUI：render_ui 成功返回时把卡片通过独立的 ui 事件发给前端
+                _ui_evt = _evt_meta.get("ui")
+                if isinstance(_ui_evt, dict) and isinstance(_ui_evt.get("spec"), dict):
+                    ui_cards.append(_ui_evt)
+                    yield f"event: ui\ndata: {json.dumps(_ui_evt, ensure_ascii=False)}\n\n"
 
             elif event.type == ChatEventType.DONE:
                 # ChatService 级终止 DONE：只记录，不在此 return/发事件。
@@ -1084,12 +1096,22 @@ class WebChannelService:
         # MessageStore / 请求 session 写过（见 chat_service._save_conversation），
         # 这里**绝不再写一次**（否则就是双写、并在权威里留下重复 assistant）。
         if not _ms_active:
-            self.add_message(
-                session,
-                "assistant",
-                full_response,
-                tool_calls=tool_calls or None,
-            )
+            if ui_cards:
+                self.add_message(
+                    session,
+                    "assistant",
+                    full_response,
+                    tool_calls=tool_calls or None,
+                    ui=ui_cards[-1].get("spec"),
+                    message_id=getattr(chat_service, "last_assistant_message_id", None),
+                )
+            else:
+                self.add_message(
+                    session,
+                    "assistant",
+                    full_response,
+                    tool_calls=tool_calls or None,
+                )
 
         # 统一的唯一终止 DONE：新增字段只追加，不删旧字段（session_id/usage）。
         # 即便 ChatService 因早期失败（如配额耗尽）未发 DONE，也在这里补一个，
@@ -1273,6 +1295,8 @@ class WebChannelService:
         projection_attachments: Optional[List[Any]] = None,
         projection_meta: Optional[Dict[str, Any]] = None,
         use_message_store: Optional[bool] = None,
+        ui: Optional[Dict[str, Any]] = None,
+        message_id: Optional[str] = None,
     ) -> Any:
         """添加消息，并完整保留附件与工具调用等结构化字段。
 
@@ -1294,9 +1318,11 @@ class WebChannelService:
                 "content": source.get("content", ""),
                 "timestamp": source.get("timestamp") or datetime.utcnow().isoformat(),
             }
-            for key in ("images", "files", "tool_calls"):
+            for key in ("images", "files", "tool_calls", "ui"):
                 if source.get(key) is not None:
                     message[key] = source[key]
+            if source.get("message_id"):
+                message["message_id"] = source["message_id"]
         else:
             message = {
                 "role": message_or_role,
@@ -1309,6 +1335,10 @@ class WebChannelService:
                 message["files"] = files
             if tool_calls is not None:
                 message["tool_calls"] = tool_calls
+            if ui is not None:
+                message["ui"] = ui
+            if message_id is not None:
+                message["message_id"] = message_id
 
         _active = (getattr(self, "_message_store_active", False)
                    if use_message_store is None else bool(use_message_store))
@@ -1320,6 +1350,8 @@ class WebChannelService:
                 images=message.get("images"),
                 files=message.get("files"),
                 tool_calls=message.get("tool_calls"),
+                ui=message.get("ui"),
+                message_id=message.get("message_id"),
                 meta=projection_meta,
                 attachments=projection_attachments,
             )

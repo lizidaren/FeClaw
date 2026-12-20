@@ -359,6 +359,7 @@ _DECLARED: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...], bool, bool]] = {
     "list_share_links": ((EFFECT_READ,), (CAP_SHARE_READ,), True, True),
     "revoke_share_link": ((EFFECT_WRITE,), (CAP_SHARE_MANAGE,), False, False),
     "generate_totp": ((EFFECT_PUBLISH,), (CAP_SHARE_CREATE,), False, False),
+    "render_ui": ((EFFECT_SEND,), (CAP_SESSION_WRITE,), False, False),
     "fe_publish": ((EFFECT_PUBLISH,), (CAP_AGENT_PUBLISH,), False, False),
     "route_register": ((EFFECT_PUBLISH,), (CAP_AGENT_PUBLISH,), False, False),
     "route_unregister": ((EFFECT_PUBLISH,), (CAP_AGENT_PUBLISH,), True, True),

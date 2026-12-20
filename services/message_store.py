@@ -166,6 +166,8 @@ class MessageRecord:
     images: Optional[List[Any]] = None
     files: Optional[List[Any]] = None
     tool_calls: Optional[List[Any]] = None
+    # GenUI 卡片 spec（仅 assistant 消息；进 ConversationSession.messages 的 ui 字段）
+    ui: Optional[Mapping[str, Any]] = None
     # 调用方可传入稳定 message_id（R5b 幂等接缝）；None 表示本边界生成安全 uuid4
     message_id: Optional[str] = None
     # ChatHistory 必要投影字段
@@ -334,6 +336,8 @@ class MessageStore:
                 val = getattr(rec, key)
                 if val is not None:
                     msg[key] = list(val)
+            if rec.ui is not None:
+                msg["ui"] = dict(rec.ui)
             msg["message_id"] = mid            # 逻辑约定：进 messages JSON，不改表结构
             new_messages.append(msg)
 

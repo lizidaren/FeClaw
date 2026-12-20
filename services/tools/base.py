@@ -117,6 +117,8 @@ class AgentToolsServiceBase:
             group_id: 当前群组 ID（可选，用于 moments 发布上下文）
         """
         self.agent_hash = agent_hash
+        self.channel = None  # 当前渠道（web/mobile/wechat/...），由 ChatService 注入
+        self.ui_cards = []   # 本轮已成功生成的 GenUI 卡片（{ui_id, spec}）
         self._user_id = None
         self._agent_profile = None
         self._group_id = group_id  # 当前群组上下文（ moments auto-publish 用）

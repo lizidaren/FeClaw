@@ -24,9 +24,11 @@ from services.tools.pptx_tools import PptxToolsMixin
 from services.tools.todo_tools import TodoToolsMixin
 from services.tools.reply_buffer_tools import ReplyBufferToolsMixin
 from services.tools.permission_tools import PermissionToolsMixin
+from services.tools.ui_tools import UIToolsMixin
 
 
 class AgentToolsService(
+    UIToolsMixin,
     ReplyBufferToolsMixin,
     TodoToolsMixin,
     TtsToolsMixin,

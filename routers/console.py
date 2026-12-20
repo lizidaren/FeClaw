@@ -1136,7 +1136,8 @@ async def get_available_tools(user: User = Depends(get_current_user)):
             "name": "实用工具",
             "tools": [
                 {"id": "create_share_link", "name": "创建分享链接", "description": "创建文件分享链接"},
-                {"id": "generate_totp", "name": "生成 TOTP", "description": "生成一次性密码"}
+                {"id": "generate_totp", "name": "生成 TOTP", "description": "生成一次性密码"},
+                {"id": "render_ui", "name": "交互卡片", "description": "在网页聊天中展示可交互的题目卡/图表"}
             ]
         }
     ]

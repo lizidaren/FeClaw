@@ -458,6 +458,11 @@ class ChatService:
             self.tools = AgentToolsService(agent_hash=agent_hash, group_id=group_id)
         else:
             self.tools = AgentToolsService(agent_hash=agent_hash)
+        # GenUI：render_ui 只在 web/mobile 渠道允许；渠道由服务端构造时注入
+        try:
+            self.tools.channel = channel
+        except Exception:
+            pass
 
         # T04：执行授权上下文由本渠道构造（身份/渠道是服务端事实，模型无法影响）。
         # 惰性求值：user_id 是懒加载属性，构造 ChatService 时不应额外打 DB。
@@ -623,6 +628,17 @@ class ChatService:
                 _model_image_url = str(_u)
             break
 
+        # GenUI：每轮清空卡片上下文；预生成 assistant message_id 供 SSE 与落库对齐
+        self._turn_ui_cards = []
+        self._ui_cards_seen = 0
+        self._turn_message_id = str(uuid.uuid4())
+        self.last_assistant_message_id = None
+        try:
+            if isinstance(getattr(self.tools, "ui_cards", None), list):
+                self.tools.ui_cards = []
+        except Exception:
+            pass
+
         # T07：接受后立刻为整次任务分配预算与截止时间；contextvar 让后台任务/
         # 子助手/工具都归到同一本账（不是无归属免费任务）。
         _ledger = self._begin_run_budget()
@@ -750,12 +766,24 @@ class ChatService:
                 history_persisted = False
                 _save_error_code = terminal_outcome.get("error_code")
             else:
-                persistence = self._save_conversation(
-                    actual.text, full_response,
-                    structured_events=structured_events,
-                    meta=actual.meta if actual.meta else None,
-                    attachments=actual.attachments if actual.attachments else None,
-                )
+                _turn_cards = getattr(self, "_turn_ui_cards", None)
+                _ui_spec = (_turn_cards[-1].get("spec")
+                            if isinstance(_turn_cards, list) and _turn_cards else None)
+                if _ui_spec is not None:
+                    persistence = self._save_conversation(
+                        actual.text, full_response,
+                        structured_events=structured_events,
+                        meta=actual.meta if actual.meta else None,
+                        attachments=actual.attachments if actual.attachments else None,
+                        ui=_ui_spec,
+                    )
+                else:
+                    persistence = self._save_conversation(
+                        actual.text, full_response,
+                        structured_events=structured_events,
+                        meta=actual.meta if actual.meta else None,
+                        attachments=actual.attachments if actual.attachments else None,
+                    )
                 if isinstance(persistence, PersistenceOutcome):
                     history_persisted = bool(persistence.history_persisted)
                     _save_error_code = persistence.error_code
@@ -1280,18 +1308,25 @@ class ChatService:
                     for r in records:
                         # 加载 tool 字段（仅在新版（带 tool_call_id 等）记录时使用）
                         if getattr(r, "tool_call_id", None) or getattr(r, "tool_name", None):
-                            history.append({
+                            rec = {
                                 "role": r.role,
                                 "content": r.content or "",
                                 "tool_call_id": r.tool_call_id,
                                 "tool_name": r.tool_name,
                                 "tool_args": r.tool_args,
-                            })
+                            }
                         else:
-                            history.append({
+                            rec = {
                                 "role": r.role,
                                 "content": r.content or "",
-                            })
+                            }
+                        _meta = getattr(r, "meta", None)
+                        if isinstance(_meta, dict):
+                            if isinstance(_meta.get("ui"), dict):
+                                rec["ui"] = _meta["ui"]
+                            if isinstance(_meta.get("ui_state"), dict):
+                                rec["ui_state"] = _meta["ui_state"]
+                        history.append(rec)
             if history is not None:
                 self.context.history = history
             elif self.channel == "wechat":
@@ -1529,6 +1564,91 @@ class ChatService:
         logger.info(f"[LLM_FULL_REQUEST] agent={self.agent_hash} messages={json.dumps(_debug, ensure_ascii=False)[:3000]}")
         return messages
 
+    @staticmethod
+    def _ui_choice_blocks(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+        blocks = spec.get("blocks") if isinstance(spec, dict) else None
+        out: List[Dict[str, Any]] = []
+
+        def _walk(nodes):
+            if not isinstance(nodes, list):
+                return
+            for n in nodes:
+                if not isinstance(n, dict):
+                    continue
+                if n.get("type") == "choice":
+                    out.append(n)
+                if isinstance(n.get("children"), list):
+                    _walk(n["children"])
+
+        _walk(blocks if isinstance(blocks, list) else [])
+        return out
+
+    @staticmethod
+    def _ui_fmt_picked(picked: Any) -> str:
+        if isinstance(picked, list):
+            return ", ".join(str(p) for p in picked)
+        return str(picked)
+
+    @staticmethod
+    def _ui_picked_is_correct(block: Dict[str, Any], picked: Any, ui_state: Any) -> bool:
+        answer = block.get("answer") if isinstance(block, dict) else None
+        if answer is not None:
+            picks = picked if isinstance(picked, list) else ([] if picked is None else [picked])
+            ans = answer if isinstance(answer, list) else [answer]
+            if block.get("multiple") or isinstance(answer, list):
+                return {str(x) for x in picks} == {str(x) for x in ans}
+            return bool(picks) and str(picks[0]) == str(ans[0])
+        return bool(isinstance(ui_state, dict) and ui_state.get("correct"))
+
+    def _apply_ui_to_content(self, content: str, ui: Dict[str, Any], ui_state: Any) -> str:
+        """把卡片 fallback 文本和【卡片状态】追加到历史 assistant content 末尾。"""
+        text = content or ""
+        fallback = ui.get("fallback") if isinstance(ui, dict) else None
+        if not fallback:
+            try:
+                from services.genui_service import fallback_text
+                fallback = fallback_text(ui)
+            except Exception:
+                fallback = ""
+        if fallback and fallback not in text:
+            text = (text.rstrip("\n") + "\n\n" + fallback) if text.strip() else fallback
+
+        if isinstance(ui_state, dict) and ui_state.get("submitted"):
+            picked = ui_state.get("picked", ui_state.get("choice"))
+            choices = self._ui_choice_blocks(ui)
+            lines: List[str] = []
+            if isinstance(picked, dict) and choices:
+                for cb in choices:
+                    bid = cb.get("id")
+                    if bid not in picked:
+                        continue
+                    pv = picked[bid]
+                    corr = self._ui_picked_is_correct(cb, pv, ui_state)
+                    lines.append(
+                        f"[卡片状态] 用户选择：{self._ui_fmt_picked(pv)}"
+                        f"（{'回答正确' if corr else '回答错误'}）"
+                    )
+            else:
+                cb = choices[0] if choices else {}
+                if len(choices) > 1 and isinstance(picked, (str, list)):
+                    pvals = picked if isinstance(picked, list) else [picked]
+                    for c in choices:
+                        vals = {str(o.get("value")) for o in (c.get("options") or [])
+                                if isinstance(o, dict)}
+                        if all(str(v) in vals for v in pvals):
+                            cb = c
+                            break
+                corr = self._ui_picked_is_correct(cb, picked, ui_state)
+                lines.append(
+                    f"[卡片状态] 用户选择：{self._ui_fmt_picked(picked)}"
+                    f"（{'回答正确' if corr else '回答错误'}）"
+                )
+            if lines:
+                text = text + "\n\n" + "\n".join(lines)
+        else:
+            text = text + "\n\n[卡片状态] 用户尚未作答"
+        return text
+
     def _convert_history_record(self, h: Dict[str, Any]):
         """把 ChatHistory 一行转换为 LLM 输入消息（可能返回 1 条或多条 LLM 消息，或 None 跳过）。
 
@@ -1551,11 +1671,21 @@ class ChatService:
             }
 
         if role == "assistant":
+            # GenUI：历史记录可能直接带 ui/ui_state，或放在 meta 里
+            _ui = h.get("ui")
+            _ui_state = h.get("ui_state")
+            _h_meta = h.get("meta")
+            if _ui is None and isinstance(_h_meta, dict):
+                _ui = _h_meta.get("ui")
+                if _ui_state is None:
+                    _ui_state = _h_meta.get("ui_state")
             # 新格式：携带 tool_call 元数据 → 转为 tool_call 消息
             tool_call_id = h.get("tool_call_id")
             tool_name = h.get("tool_name")
             tool_args = h.get("tool_args")
             if tool_call_id or (tool_name and tool_args is not None):
+                if isinstance(_ui, dict):
+                    content = self._apply_ui_to_content(content, _ui, _ui_state)
                 if isinstance(tool_args, dict):
                     args_obj = tool_args
                 else:
@@ -1582,6 +1712,8 @@ class ChatService:
                 return self._parse_legacy_assistant_content(content)
 
             # 普通 assistant 文本
+            if isinstance(_ui, dict):
+                content = self._apply_ui_to_content(content, _ui, _ui_state)
             return {"role": "assistant", "content": content}
 
         # 未知 role：跳过
@@ -1770,6 +1902,33 @@ class ChatService:
                             "error_code": _md.get("error_code") or "tool_error",
                             "retryable": bool(_md.get("retryable", True)),
                         })
+                    # GenUI：render_ui 成功时把卡片 spec 透传给渠道层（SSE event: ui）
+                    _tool_meta = {
+                        "tool_call_id": step.tool_call_id or "",
+                        "outcome_status": _md.get("outcome_status"),
+                        "error_code": _md.get("error_code"),
+                        "retryable": _md.get("retryable"),
+                    }
+                    _res_text = step.tool_result or ""
+                    if (step.tool_name == "render_ui"
+                            and _res_text
+                            and not _res_text.startswith("Error")):
+                        _cards = getattr(self.tools, "ui_cards", None)
+                        if isinstance(_cards, list):
+                            _seen = getattr(self, "_ui_cards_seen", 0)
+                            if _seen < len(_cards):
+                                _card = _cards[_seen]
+                                self._ui_cards_seen = _seen + 1
+                                _turn_cards = getattr(self, "_turn_ui_cards", None)
+                                if not isinstance(_turn_cards, list):
+                                    _turn_cards = []
+                                    self._turn_ui_cards = _turn_cards
+                                _turn_cards.append(_card)
+                                if isinstance(_card, dict) and isinstance(_card.get("spec"), dict):
+                                    _tool_meta["ui"] = {
+                                        "ui_id": _card.get("ui_id"),
+                                        "spec": _card.get("spec"),
+                                    }
                     # R3b / T05：tool_result 同样带上来源 logical call id，
                     # 供 Web / SSE 精确对账到对应 tool_call，不另造 UUID。
                     yield ChatEvent(
@@ -1778,12 +1937,7 @@ class ChatService:
                         tool_result=step.tool_result,
                         content=step.content or "",
                         # L-1：把工具终态透传给渠道层（只追加字段，旧客户端忽略）。
-                        metadata={
-                            "tool_call_id": step.tool_call_id or "",
-                            "outcome_status": _md.get("outcome_status"),
-                            "error_code": _md.get("error_code"),
-                            "retryable": _md.get("retryable"),
-                        },
+                        metadata=_tool_meta,
                     )
                 elif step.step_type in ("error", "terminal", "final"):
                     # T05：真正处理 error / terminal step 并向上传递；
@@ -1845,10 +1999,22 @@ class ChatService:
                           "retryable": True, "terminal": True}
             )
     
+    @staticmethod
+    def _ui_target_event_index(events: Optional[List[Dict[str, Any]]]) -> int:
+        """GenUI：选择最后一条 assistant 结构化事件承载 ui meta（无则最后一条）。"""
+        if not events:
+            return -1
+        last_asst = -1
+        for i, ev in enumerate(events):
+            if ev.get("role") == "assistant":
+                last_asst = i
+        return last_asst if last_asst >= 0 else len(events) - 1
+
     def _save_conversation(self, user_input: str, response: str,
                            structured_events: Optional[List[Dict[str, Any]]] = None,
                            meta: Optional[Dict] = None,
-                           attachments: Optional[List] = None) -> PersistenceOutcome:
+                           attachments: Optional[List] = None,
+                           ui: Optional[Dict[str, Any]] = None) -> PersistenceOutcome:
         """保存对话记录到内存和数据库（V2：群聊模式双写到 GroupMessage + ChatHistory）
 
         Args:
@@ -1865,6 +2031,16 @@ class ChatService:
             DB 异常不再被吞成 None；调用方据此在 DONE.metadata 里给出真实
             history_persisted=false。正常路径的写入行数/顺序完全不变。
         """
+
+        _ui_payload = ui if isinstance(ui, dict) else None
+        _ui_msg_id = None
+        _ui_assistant_meta = None
+        if _ui_payload is not None:
+            _ui_msg_id = getattr(self, "_turn_message_id", None) or str(uuid.uuid4())
+            self.last_assistant_message_id = _ui_msg_id
+            _ui_assistant_meta = dict(meta or {})
+            _ui_assistant_meta["ui"] = _ui_payload
+            _ui_assistant_meta["message_id"] = _ui_msg_id
 
         # 保存到内存：把 user 消息和 structured_events 全部按顺序追加
         self.context.history.append({"role": "user", "content": user_input})
@@ -1927,7 +2103,7 @@ class ChatService:
         # 群聊已在上面返回（R5 范围明确排除群），故此处只会是单聊。
         if getattr(self, "_message_store_active", False):
             return self._save_conversation_message_store(
-                user_input, response, structured_events, meta,
+                user_input, response, structured_events, meta, ui=_ui_payload,
             )
 
         # 单聊模式：保存到数据库（ChatHistory 表）
@@ -1948,8 +2124,11 @@ class ChatService:
 
                 if structured_events:
                     # 多行写入：每条结构化事件对应一行 ChatHistory
-                    for ev in structured_events:
+                    _ui_target = (self._ui_target_event_index(structured_events)
+                                  if _ui_assistant_meta is not None else -1)
+                    for _i, ev in enumerate(structured_events):
                         _role = ev.get("role", "assistant")
+                        _ev_meta = _ui_assistant_meta if _i == _ui_target else meta
                         db.add(ChatHistory(
                             user_id=int(self.user_id),
                             agent_hash=self.agent_hash,
@@ -1960,7 +2139,7 @@ class ChatService:
                             tool_args=ev.get("tool_args") or None,
                             channel=self.channel,
                             session_id=self.session_id,
-                            meta=meta,
+                            meta=_ev_meta,
                         ))
                 else:
                     # 兼容旧调用：单条 assistant 行（含工具标记的文本）
@@ -1971,7 +2150,7 @@ class ChatService:
                         content=response,
                         channel=self.channel,
                         session_id=self.session_id,
-                        meta=meta,
+                        meta=(_ui_assistant_meta if _ui_assistant_meta is not None else meta),
                     ))
 
                 db.commit()
@@ -1996,6 +2175,7 @@ class ChatService:
         response: str,
         structured_events: Optional[List[Dict[str, Any]]],
         meta: Optional[Dict],
+        ui: Optional[Dict[str, Any]] = None,
     ) -> PersistenceOutcome:
         """R5b：assistant 批经唯一 MessageStore 边界落库（请求 session、单一事务）。
 
@@ -2007,15 +2187,30 @@ class ChatService:
         * 失败不伪装成功：CAS 耗尽→``revision_conflict``；投影/提交失败→
           ``history_write_failed``，两者都 ``history_persisted=False`` 且整笔回滚。
         """
-        assistant_message_id = str(uuid.uuid4())
+        _ui_payload = ui if isinstance(ui, dict) else None
+        if _ui_payload is not None:
+            assistant_message_id = (getattr(self, "_turn_message_id", None)
+                                    or str(uuid.uuid4()))
+            self.last_assistant_message_id = assistant_message_id
+        else:
+            assistant_message_id = str(uuid.uuid4())
+        _ui_assistant_meta = None
+        if _ui_payload is not None:
+            _ui_assistant_meta = dict(meta or {})
+            _ui_assistant_meta["ui"] = _ui_payload
+            _ui_assistant_meta["message_id"] = assistant_message_id
         authority = [
             MessageRecord(
                 role="assistant",
                 content=response or "",
                 tool_calls=_aggregate_tool_calls(structured_events),
                 message_id=assistant_message_id,   # 稳定 id，冲突重试复用同一 ID
+                ui=_ui_payload,
             )
         ]
+        _events = list(structured_events or [])
+        _ui_target = (self._ui_target_event_index(_events)
+                      if _ui_assistant_meta is not None else -1)
         projections = [
             MessageRecord(
                 role=ev.get("role", "assistant"),
@@ -2023,9 +2218,9 @@ class ChatService:
                 tool_call_id=ev.get("tool_call_id") or None,
                 tool_name=ev.get("tool_name") or None,
                 tool_args=ev.get("tool_args") or None,
-                meta=meta,
+                meta=(_ui_assistant_meta if i == _ui_target else meta),
             )
-            for ev in (structured_events or [])
+            for i, ev in enumerate(_events)
         ]
         if not projections:
             # 兼容旧调用：无结构化事件时，投影为「单条 assistant 行」（含工具标记文本）。
@@ -2034,7 +2229,7 @@ class ChatService:
                 MessageRecord(
                     role="assistant",
                     content=response or "",
-                    meta=meta,
+                    meta=(_ui_assistant_meta if _ui_assistant_meta is not None else meta),
                 )
             ]
 

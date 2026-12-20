@@ -1255,6 +1255,7 @@ async def _render_agent_config_page(request: Request, agent_id: int):
             '定时任务': ['create_cron_job', 'list_reminders', 'cancel_reminder'],
             '子Agent': ['spawn_subagent', 'list_subagent_roles'],
             '分享与安全': ['create_share_link', 'generate_totp'],
+            '交互卡片': ['render_ui'],
             // P0-3：知识库工具必须在可勾选工具组里，否则 UI 无法启用
             '知识库': ['knowledge_search', 'knowledge_get']
         };

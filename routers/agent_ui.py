@@ -170,7 +170,7 @@ _TOOL_GROUP_MEMBERS: List[Tuple[str, str, Tuple[str, ...]]] = [
     )),
     ("subagent", "子Agent", ("spawn_subagent", "list_subagent_roles")),
     ("utility", "实用工具", (
-        "create_share_link", "generate_totp", "text_summarize", "text_translate",
+        "create_share_link", "generate_totp", "render_ui", "text_summarize", "text_translate",
         "image_generate", "html_render",
     )),
 ]

@@ -157,7 +157,7 @@ class AgentInitService:
         "web_search", "create_cron_job", "schedule_reminder", "list_reminders", "cancel_reminder",
         "end_conversation", "list_conversations", "load_conversation",
         "generate_summary", "search_sessions", "auto_suggest_session",
-        "edit", "spawn_subagent", "list_subagent_roles", "create_share_link", "generate_totp", "list_share_links", "revoke_share_link",
+        "edit", "spawn_subagent", "list_subagent_roles", "create_share_link", "generate_totp", "list_share_links", "revoke_share_link", "render_ui",
         "text_summarize", "text_translate", "image_generate", "html_render",
         # P0-3：知识库工具此前既不在白名单也不在任何工具组 —— 生产
         # PUT /api/user/agents/{h}/config 传 knowledge_search 直接 400。
@@ -176,7 +176,7 @@ class AgentInitService:
         "create_share_link", "list_share_links", "revoke_share_link", "edit", "list_conversations",
         "load_conversation", "create_cron_job", "generate_totp",
         "python_background", "python_task_list", "python_task_output",
-        "get_group_history", "knowledge_search", "knowledge_get",
+        "get_group_history", "knowledge_search", "knowledge_get", "render_ui",
     )
 
     # 回复风格选项

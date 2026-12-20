@@ -15,7 +15,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional, List, Union
 from datetime import datetime
 
 from sqlalchemy.orm import Session
@@ -115,6 +115,15 @@ class MessageResponse(BaseModel):
     images: Optional[List[Dict[str, Any]]] = None
     files: Optional[List[Dict[str, Any]]] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    message_id: Optional[str] = None
+    ui: Optional[Dict[str, Any]] = None
+    ui_state: Optional[Dict[str, Any]] = None
+
+
+class UISubmitRequest(BaseModel):
+    """GenUI 卡片提交请求"""
+    model_config = ConfigDict(extra="forbid")
+    choice: Union[str, List[str]]
 
 
 class SessionDetailResponse(BaseModel):
@@ -153,6 +162,76 @@ def _parse_session_messages(session) -> List[Dict[str, Any]]:
         return parsed if isinstance(parsed, list) else []
     except (TypeError, json.JSONDecodeError):
         return []
+
+
+def _derive_message_id(msg: Dict[str, Any]) -> str:
+    """稳定 message_id：已有则用；旧消息无 id 时按内容派生确定性 id。"""
+    mid = msg.get("message_id")
+    if isinstance(mid, str) and mid:
+        return mid
+    raw = json.dumps(
+        {k: msg.get(k) for k in ("role", "timestamp", "content")},
+        ensure_ascii=False, sort_keys=True, default=str,
+    )
+    return "legacy_" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _ui_states_from_chat_history(db: Session, session_id: str,
+                                 agent_hash: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """从 ChatHistory.meta 收集已提交的 ui_state（按 message_id 索引）。"""
+    from models.database import ChatHistory
+
+    q = db.query(ChatHistory).filter(ChatHistory.session_id == session_id)
+    if agent_hash:
+        q = q.filter(ChatHistory.agent_hash == agent_hash)
+    states: Dict[str, Dict[str, Any]] = {}
+    for row in q.all():
+        meta = row.meta if isinstance(row.meta, dict) else None
+        if not meta:
+            continue
+        mid = meta.get("message_id")
+        st = meta.get("ui_state")
+        if isinstance(mid, str) and isinstance(st, dict) and st.get("submitted"):
+            states[mid] = st
+    return states
+
+
+def _enrich_messages_with_ui(db: Session, messages: List[Dict[str, Any]],
+                             session_id: str, agent_hash: Optional[str] = None
+                             ) -> List[Dict[str, Any]]:
+    """补充稳定 message_id；有 ui 的消息补 ui_state（已提交则状态，否则 null）。"""
+    states = _ui_states_from_chat_history(db, session_id, agent_hash)
+    out: List[Dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        item = dict(msg)
+        mid = _derive_message_id(item)
+        item["message_id"] = mid
+        if item.get("ui"):
+            st = states.get(mid) or item.get("ui_state")
+            item["ui_state"] = st if isinstance(st, dict) and st.get("submitted") else None
+        out.append(item)
+    return out
+
+
+def _iter_choice_blocks(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    blocks = spec.get("blocks") if isinstance(spec, dict) else None
+    out: List[Dict[str, Any]] = []
+
+    def _walk(nodes):
+        if not isinstance(nodes, list):
+            return
+        for n in nodes:
+            if not isinstance(n, dict):
+                continue
+            if n.get("type") == "choice":
+                out.append(n)
+            if isinstance(n.get("children"), list):
+                _walk(n["children"])
+
+    _walk(blocks if isinstance(blocks, list) else [])
+    return out
 
 
 # ── R5b/T06：接受幂等预订（必须先于下载 / OCR / VFS / 模型）───────────────
@@ -674,6 +753,11 @@ def serialize_session_detail(session, agent=None) -> SessionDetailResponse:
                 images=msg.get("images"),
                 files=msg.get("files"),
                 tool_calls=msg.get("tool_calls"),
+                message_id=_derive_message_id(msg),
+                ui=msg.get("ui") if isinstance(msg.get("ui"), dict) else None,
+                ui_state=(msg.get("ui_state")
+                          if isinstance(msg.get("ui_state"), dict)
+                          and msg.get("ui_state", {}).get("submitted") else None),
             )
             for msg in messages
             if isinstance(msg, dict)
@@ -1689,7 +1773,123 @@ async def get_session_messages(
         before=before,
         limit=limit,
     )
+    messages = _enrich_messages_with_ui(db, messages, session_id, session.agent_hash)
     return {"messages": messages}
+
+
+@router.post("/api/chat/sessions/{session_id}/messages/{message_id}/ui")
+async def submit_ui_choice(
+    session_id: str,
+    message_id: str,
+    body: UISubmitRequest,
+    req: Request,
+    user_id: int = Depends(get_agent_scoped_user_id),
+    _csrf: None = Depends(csrf_protect),
+    db: Session = Depends(get_db),
+):
+    """提交 GenUI 交互卡片选择：首次落库并判分，已提交则幂等返回原状态（不可变）。"""
+    from models.database import ChatHistory, ConversationSession
+
+    try:
+        session = db.query(ConversationSession).with_for_update().filter(
+            ConversationSession.session_id == session_id,
+            ConversationSession.user_id == int(user_id),
+        ).first()
+    except Exception:
+        db.rollback()
+        session = db.query(ConversationSession).filter(
+            ConversationSession.session_id == session_id,
+            ConversationSession.user_id == int(user_id),
+        ).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    require_totp_scope(req, session.agent_hash)
+
+    messages = _parse_session_messages(session)
+    target_idx = -1
+    target_msg = None
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        if _derive_message_id(m) == message_id:
+            target_idx = i
+            target_msg = m
+            break
+    if target_msg is None:
+        raise HTTPException(status_code=404, detail="Message not found")
+    spec = target_msg.get("ui")
+    if not isinstance(spec, dict):
+        raise HTTPException(status_code=404, detail="UI card not found")
+
+    # 重读 ChatHistory 投影里已落的状态（幂等：先写者赢，不改写）
+    ch_rows = db.query(ChatHistory).filter(
+        ChatHistory.session_id == session_id,
+        ChatHistory.agent_hash == session.agent_hash,
+    ).with_for_update().all()
+    ch_row = None
+    ch_state = None
+    for row in ch_rows:
+        meta = row.meta if isinstance(row.meta, dict) else None
+        if not meta:
+            continue
+        if meta.get("message_id") == message_id and isinstance(meta.get("ui"), dict):
+            ch_row = row
+            st = meta.get("ui_state")
+            if isinstance(st, dict) and st.get("submitted"):
+                ch_state = st
+
+    local_state = target_msg.get("ui_state")
+    if isinstance(ch_state, dict) and ch_state.get("submitted"):
+        return {"ok": True, "state": ch_state}
+    if isinstance(local_state, dict) and local_state.get("submitted"):
+        return {"ok": True, "state": local_state}
+
+    # 校验 choice 属于某一 choice 块的 options
+    choice = body.choice
+    picked_values = [str(v) for v in choice] if isinstance(choice, list) else [choice]
+    if not picked_values or any(not isinstance(v, str) or not v for v in picked_values):
+        raise HTTPException(status_code=400, detail="choice 无效")
+    matched_block = None
+    for cb in _iter_choice_blocks(spec):
+        opts = {str(o.get("value")) for o in (cb.get("options") or [])
+                if isinstance(o, dict)}
+        if all(v in opts for v in picked_values):
+            matched_block = cb
+            break
+    if matched_block is None:
+        raise HTTPException(status_code=400, detail="choice 不在 options 中")
+    if not matched_block.get("multiple") and len(picked_values) > 1:
+        raise HTTPException(status_code=400, detail="该题为单选，只能提交一个选项")
+
+    answer = matched_block.get("answer")
+    if matched_block.get("multiple"):
+        ans_set = {str(a) for a in (answer if isinstance(answer, list) else [answer])}
+        correct = set(picked_values) == ans_set
+    else:
+        ans_val = answer[0] if isinstance(answer, list) and len(answer) == 1 else answer
+        correct = picked_values[0] == str(ans_val)
+
+    state = {
+        "picked": choice,
+        "submitted": True,
+        "correct": bool(correct),
+        "at": datetime.utcnow().isoformat(),
+    }
+
+    new_msg = dict(target_msg)
+    new_msg["ui_state"] = state
+    messages[target_idx] = new_msg
+    session.messages = json.dumps(messages, ensure_ascii=False)
+    if ch_row is not None:
+        new_meta = dict(ch_row.meta) if isinstance(ch_row.meta, dict) else {}
+        new_meta["ui_state"] = state
+        ch_row.meta = new_meta
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="保存卡片状态失败")
+    return {"ok": True, "state": state}
 
 
 @router.delete("/api/chat/sessions/{session_id}")
