@@ -105,6 +105,37 @@ def share_active_origin() -> str:
         return ""
 
 
+def share_origin_host() -> str:
+    """独立分享域的 hostname（小写）；未配置/解析失败返回空串。"""
+    from urllib.parse import urlparse
+    raw = share_active_origin()
+    if not raw:
+        return ""
+    try:
+        return (urlparse(raw).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+_SHARE_ORIGIN_ALLOWED_PREFIXES = (
+    "/s/",
+    "/share/",
+    "/static/",
+)
+
+
+def is_share_origin_path_allowed(path: str) -> bool:
+    """分享域只开放分享页面与其静态资源；其余路径一律 404。
+
+    允许：/s/<slug>（含 /unlock）、/share/<token>（含 /unlock）、/static/*、
+    /api/share/reference（分享引用令牌 API）。
+    """
+    p = path or "/"
+    if any(p.startswith(prefix) for prefix in _SHARE_ORIGIN_ALLOWED_PREFIXES):
+        return True
+    return p == "/api/share/reference" or p.startswith("/api/share/reference/")
+
+
 def allow_permanent_shares() -> bool:
     """是否允许创建永久分享（expires_hours=0）。默认不允许。"""
     return bool(_cfg("SHARE_ALLOW_PERMANENT", False))
@@ -146,52 +177,14 @@ def storage_prefix() -> str:
     return prefix if prefix.endswith("/") else prefix + "/"
 
 
-# 友好短链用词库（3 英文词组合，好读好记）
-_SHARE_WORDS = [
-    "sunset", "ocean", "river", "forest", "mountain", "valley", "meadow", "garden",
-    "eagle", "falcon", "sparrow", "robin", "swallow", "owl", "hawk", "raven",
-    "dolphin", "whale", "seal", "otter", "turtle", "salmon", "coral", "kelp",
-    "willow", "maple", "cedar", "pine", "birch", "oak", "elm", "ash",
-    "amber", "jade", "opal", "ruby", "sapphire", "emerald", "crystal", "pearl",
-    "mercury", "venus", "mars", "jupiter", "saturn", "neptune", "orion", "aurora",
-    "summer", "winter", "spring", "autumn", "morning", "evening", "twilight", "midnight",
-    "breeze", "thunder", "rainbow", "snowfall", "sunbeam", "moonlight", "starlight", "dewdrop",
-    "puzzle", "riddle", "mosaic", "canvas", "melody", "sonata", "sonnet", "fable",
-    "voyage", "journey", "odyssey", "quest", "expedition", "trek", "tour", "ramble",
-    "harbor", "lighthouse", "anchor", "compass", "captain", "voyager", "mariner", "beacon",
-    "velvet", "silk", "linen", "cotton", "satin", "denim", "tweed", "plaid",
-    "clover", "thistle", "daisy", "lily", "rosebud", "poppy", "lotus", "iris",
-    "panda", "koala", "rabbit", "squirrel", "hedgehog", "badger", "raccoon", "beaver",
-    "cinnamon", "vanilla", "ginger", "saffron", "caramel", "toffee", "mocha", "latte",
-    "canyon", "glacier", "tundra", "savanna", "desert", "jungle", "delta", "fjord",
-    "lantern", "candle", "torch", "bonfire", "comet", "nebula", "galaxy", "eclipse",
-    "cascade", "ripple", "whisper", "echo", "glimmer", "shimmer", "sparkle", "glow",
-    "acacia", "jasmine", "lavender", "wisteria", "magnolia", "dahlia", "hyacinth", "camellia",
-    "pelican", "flamingo", "peacock", "kingfisher", "sandpiper", "woodpecker", "nightingale", "bluebird",
-    "biscuit", "muffin", "waffle", "pancake", "bagel", "scone", "croissant", "pretzel",
-    "chisel", "hammer", "anvil", "forge", "lathe", "spindle", "loom", "kiln",
-    "zephyr", "monsoon", "cyclone", "squall", "mistral", "sirocco", "chinook", "bora",
-    "acorn", "chestnut", "hazelnut", "pecan", "walnut", "almond", "cashew", "pistachio",
-    "blossom", "pollen", "nectar", "timber", "sprout", "seedling", "sapling", "thicket",
-    "cobalt", "indigo", "violet", "crimson", "scarlet", "bronze", "copper", "silver",
-    "boulder", "cliff", "hilltop", "plateau", "prairie", "grove", "creek", "brook",
-]
-
-# 确定词库大小
-_SHARE_WORDS_COUNT = len(_SHARE_WORDS)
-# 组合数: 200^3 = 8,000,000，碰撞概率极低
+# 分享链接 slug：16 位纯数字，4-4-4-4 分组（CSPRNG；10^16 ≈ 53 bit）
+# 例：4821-9037-5512-8406（2026-12-20 李子定：去掉「三词+哈希」混合格式）
 
 
 def _generate_slug() -> str:
-    """生成 3 词英文友好短链 + CSPRNG 随机后缀（如 'sunset-ocean-river-Ab3x...'）。
-
-    Q20/H19：`random.randint` 是 MT19937（可由观测恢复状态），3 词仅 ~23 bit。
-    改为 `secrets` CSPRNG，并追加 128 bit 随机后缀，总熵 ≥128 bit，杜绝枚举。
-    """
-    w1 = _SHARE_WORDS[secrets.randbelow(_SHARE_WORDS_COUNT)]
-    w2 = _SHARE_WORDS[secrets.randbelow(_SHARE_WORDS_COUNT)]
-    w3 = _SHARE_WORDS[secrets.randbelow(_SHARE_WORDS_COUNT)]
-    return f"{w1}-{w2}-{w3}-{secrets.token_urlsafe(16)}"
+    """生成 16 位纯数字 slug（4-4-4-4 分组，CSPRNG）。"""
+    digits = "".join(str(secrets.randbelow(10)) for _ in range(16))
+    return "-".join(digits[i:i + 4] for i in range(0, 16, 4))
 
 
 def _slug_exists(db, slug: str) -> bool:

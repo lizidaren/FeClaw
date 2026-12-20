@@ -1015,3 +1015,13 @@ class TestChatReferenceInjection:
         # 正文与「上下文」两处都会注入，但每处都不得超过 2000 字符
         assert "x" * 2000 in out
         assert "x" * 2001 not in out
+
+
+# ── 独立分享域：只开放分享端点（2026-12-20）─────────────────────────────
+def test_share_origin_allows_only_share_paths():
+    for p in ("/s/4821-9037-5512-8406", "/s/abc/unlock", "/share/tok", "/share/tok/unlock",
+              "/static/katex.min.css", "/api/share/reference", "/api/share/reference/abc"):
+        assert share_svc.is_share_origin_path_allowed(p), p
+    for p in ("/", "/dashboard", "/login", "/api/user/me", "/api/agents", "/docs",
+              "/staticX", "/api/share/referenceX"):
+        assert not share_svc.is_share_origin_path_allowed(p), p

@@ -560,6 +560,23 @@ def _docs_enabled() -> bool:
 # R1a：改为模块级普通函数，由 create_app() 用 application.middleware("http")
 # 注册到每个 app；不再绑死在模块级全局 app 上。
 async def _security_headers(request, call_next):
+    # 独立分享域：只开放分享页面与其静态资源，其余端点一律 404（不暴露主站）
+    _origin_host = ""
+    try:
+        from services import share_service as _share_svc
+        _origin_host = _share_svc.share_origin_host()
+    except Exception:
+        _origin_host = ""
+    if _origin_host:
+        _req_host = (request.headers.get("host") or "").split(":")[0].strip().lower()
+        if _req_host == _origin_host:
+            try:
+                from services import share_service as _share_svc
+                _allowed = _share_svc.is_share_origin_path_allowed(request.url.path)
+            except Exception:
+                _allowed = False
+            if not _allowed:
+                return JSONResponse({"detail": "Not Found"}, status_code=404)
     response = await call_next(request)
     headers = response.headers
     headers.setdefault("X-Content-Type-Options", "nosniff")
