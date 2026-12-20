@@ -651,7 +651,7 @@
     <div class="app">
         <header class="topbar">
             <div class="topbar-left">
-                <a class="back-btn" href="/dashboard" aria-label="返回控制台">
+                <a class="back-btn" id="backBtn" href="/dashboard" aria-label="返回总控制台">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
                     <span>控制台</span>
                 </a>
@@ -690,8 +690,8 @@
                 </div>
 
                 <div class="input-wrapper">
-                    <button class="image-btn" type="button" onclick="document.getElementById('imageInput').click()" title="发送图片" aria-label="发送图片">
-                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-4.5-4.5L7 20"/></svg>
+                    <button class="image-btn" type="button" onclick="document.getElementById('imageInput').click()" title="上传文件（图片 / 文档）" aria-label="上传文件">
+                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                     </button>
                     <textarea
                         class="input-field"
@@ -704,7 +704,7 @@
                     <button class="send-btn" id="sendBtn" onclick="handleSendClick()" title="发送" aria-label="发送">➤</button>
                 </div>
 
-                <input type="file" id="imageInput" aria-label="选择图片" style="display: none;" onchange="handleImageSelect(event)">
+                <input type="file" id="imageInput" aria-label="选择文件" style="display: none;" onchange="handleImageSelect(event)">
             </div>
         </main>
     </div>
@@ -759,6 +759,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 const tooltip = document.getElementById('wsStatusTooltip');
                 if (!dot) return;
                 dot.className = 'ws-status-dot ' + s;
+                var wrap = document.getElementById('wsStatus');
+                if (wrap) wrap.style.display = (s === 'connected') ? 'none' : 'inline-flex';
                 if (s === 'connected') {
                     tooltip.textContent = USE_WEBSOCKET ? 'WebSocket 已连接' : '对话通道已连接';
                 } else if (s === 'connecting') {
@@ -1643,6 +1645,25 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             return { before: cps.slice(0, n).join(''), after: cps.slice(n).join('') };
         }
 
+        function _historyMediaHtml(msg) {
+            let out = '';
+            const imgs = (msg && Array.isArray(msg.images)) ? msg.images : [];
+            imgs.forEach(function(item) {
+                const url = (item && item.url) ? String(item.url) : (typeof item === 'string' ? item : '');
+                if (!url) return;
+                let src = '';
+                if (/^https?:\/\//i.test(url)) src = url;
+                else if (/^\/?(workspace\/|api\/)/.test(url)) src = '/api/file/raw?path=' + encodeURIComponent(url.replace(/^\/+/, ''));
+                if (src) out += '<div class="message-image"><img src="' + escapeAttr(src) + '" alt="发送的图片"></div>';
+            });
+            const files = (msg && Array.isArray(msg.files)) ? msg.files : [];
+            files.forEach(function(f) {
+                const name = f && (f.name || f.path) ? String(f.name || f.path) : '';
+                if (name) out += '<div class="message-file">' + escapeHtml(name) + '</div>';
+            });
+            return out;
+        }
+
         function _messageHtml(msg, dt, index) {
             const role = msg && msg.role === 'user' ? 'user' : 'assistant';
             let content = (msg && msg.content != null) ? String(msg.content) : '';
@@ -1686,7 +1707,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     if (ui) tailHtml = `<div class="genui-mount" data-genui-idx="${mountIdx}"></div>`;
                 }
             } else {
-                bodyHtml = escapeHtml(content);
+                const mediaHtml = _historyMediaHtml(msg);
+                bodyHtml = mediaHtml + escapeHtml(content);
             }
             const dataContent = role === 'user' ? ` data-content="${escapeAttr(content)}"` : '';
             // 历史老消息（无 blocks）：msg.tool_calls → 墨灰单行（无 emoji / 无彩色）
@@ -3911,5 +3933,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             if (btn) btn.classList.toggle('show', !nearBottom);
         });
     </script>
+<script>
+(function(){var b=document.getElementById('backBtn');if(!b)return;var h=location.hostname;var r=(window.ROOT_DOMAIN||'').replace(/^https?:\/\//,'');if(r&&h!==r&&h.endsWith('.'+r)){b.href=location.protocol+'//'+r+'/dashboard';}})();
+</script>
 </body>
 </html>
