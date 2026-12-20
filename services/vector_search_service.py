@@ -21,6 +21,11 @@ import httpx
 import numpy as np
 
 from config import settings
+from services.arrears_guard import (
+    is_arrears_active,
+    mark_from_http_error,
+    remaining_seconds,
+)
 from services.model_registry import resolve as _reg_resolve
 from services.portable_lock import lock_exclusive, lock_shared, unlock
 
@@ -862,6 +867,15 @@ class VectorSearchService:
         emb_model = settings.MAIN_EMBEDDING_MODEL
         emb_info = _reg_resolve(emb_model)
         emb_provider = emb_info["provider"]
+
+        # 欠费短路只针对 DashScope(qwen) 的 embedding；换其它 provider 不受影响
+        if emb_provider == "qwen" and is_arrears_active():
+            logger.warning(
+                "Embedding API 跳过：DashScope 账户欠费（剩余 %.0fs）",
+                remaining_seconds(),
+            )
+            self.last_embed_error = "DashScope 账户欠费（60s 内跳过请求）"
+            return None
         api_key_attr = emb_info.get("api_key_attr", "")
         api_key = getattr(settings, api_key_attr, "") or os.getenv(api_key_attr, "")
         if not api_key:
@@ -917,6 +931,10 @@ class VectorSearchService:
                     return embeddings
 
             except Exception as e:
+                if emb_provider == "qwen" and mark_from_http_error(e):
+                    logger.error("Embedding API 欠费，停止重试: %s", e)
+                    self.last_embed_error = f"Embedding API 欠费: {e}"
+                    return None
                 logger.warning("Embedding API call failed (attempt %d/%d): %s", attempt + 1, MAX_RETRIES, e)
                 if attempt < MAX_RETRIES - 1:
                     await asyncio.sleep(RETRY_DELAY)

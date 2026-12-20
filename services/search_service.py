@@ -12,6 +12,7 @@ from typing import Optional, Callable, Awaitable
 import httpx
 
 from config import settings
+from services.arrears_guard import is_arrears_active, mark_from_http_error
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,8 @@ class SearchService:
         qwen_key = settings.QWEN_API_KEY or getattr(settings, "QWEN_VL_KEY", "") or ""
         if not qwen_key:
             return "Error: QWEN_API_KEY 环境变量未配置"
+        if is_arrears_active():
+            return "Error: DashScope 账户欠费（60s 内跳过）"
         _t0 = time.time()
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -178,6 +181,7 @@ class SearchService:
                     return f"🔍 搜索「{query}」(Qwen3.5-Flash)\n\n{full_content}"
                 return "(搜索结果为空)"
         except Exception as e:
+            mark_from_http_error(e)
             _elapsed = time.time() - _t0
             logger.warning(f"[SEARCH] search_qwen FAILED: {_elapsed:.1f}s, {e}")
             return f"Error: Qwen联网搜索失败: {e}"

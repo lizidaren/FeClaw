@@ -29,6 +29,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
+from services.arrears_guard import is_arrears_active, mark_if_arrears
 from services.tools.base import AgentToolsServiceBase
 from services.tool_registry import tool
 
@@ -54,6 +55,9 @@ async def _qwen_chat(
     Auto-retries on failure with progressively simpler requests.
     Returns the content string, or None on error.
     """
+    if is_arrears_active():
+        logger.warning("_qwen_chat 跳过：DashScope 账户欠费（60s 内不再请求）")
+        return None
     # Retry strategy: on first failure, retry with shorter max_tokens
     retry_configs = [
         {"max_tokens": max_tokens, "text_ratio": 1.0},   # original
@@ -81,6 +85,13 @@ async def _qwen_chat(
                     json={"model": model, "messages": msgs, "temperature": temperature, "max_tokens": cfg["max_tokens"]},
                 ) as resp:
                     if resp.status != 200:
+                        try:
+                            err_body = await resp.text()
+                        except Exception:  # noqa: BLE001
+                            err_body = ""
+                        if mark_if_arrears(resp.status, err_body):
+                            logger.error("_qwen_chat 欠费，停止重试 (HTTP %s)", resp.status)
+                            return None
                         if attempt < len(retry_configs) - 1:
                             continue
                         return None

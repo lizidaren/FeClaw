@@ -14,6 +14,8 @@ import uuid
 import logging
 from typing import Optional
 
+from services.arrears_guard import is_arrears_active
+
 logger = logging.getLogger(__name__)
 
 
@@ -255,6 +257,10 @@ async def synthesize(
     api_type = cfg.get("api_type")
     model_id = cfg.get("model_id") or cfg["model_name"]
     base_url = cfg.get("base_url")
+
+    if api_type == "dashscope_sdk" and is_arrears_active():
+        logger.warning("TTS 跳过：DashScope 账户欠费（60s 内不再请求）")
+        return None
 
     if api_type == "dashscope_sdk":
         audio_chunks = await _synthesize_cosyvoice(

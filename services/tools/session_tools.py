@@ -15,6 +15,7 @@ from typing import Any, Optional
 from concurrent.futures import ThreadPoolExecutor
 
 from config import settings
+from services.arrears_guard import is_arrears_active, mark_from_http_error
 from services.tool_registry import tool
 from services.tools.base import AgentToolsServiceBase
 from sqlalchemy import or_
@@ -343,6 +344,8 @@ JSON："""
         quick_summary = ""
         value = "high"
         try:
+            if is_arrears_active():
+                raise RuntimeError("DashScope 账户欠费（60s 内跳过）")
             resp = httpx.post(
                 "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
                 headers={"Authorization": f"Bearer {qwen_api_key}", "Content-Type": "application/json"},
@@ -370,6 +373,7 @@ JSON："""
             value = result.get("value", "low")
 
         except Exception as e:
+            mark_from_http_error(e)
             # Qwen 失败时降级到 DeepSeek
             logger.warning(f"[AgentTools] Qwen Flash summary failed, fallback to DeepSeek: {e}")
             quick_summary = ""

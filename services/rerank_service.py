@@ -9,6 +9,11 @@ from typing import Dict, List, Optional
 import httpx
 
 from config import settings
+from services.arrears_guard import (
+    is_arrears_active,
+    mark_from_http_error,
+    remaining_seconds,
+)
 from services.model_registry import resolve_rerank
 
 # 模块级共享 HTTP 客户端（避免每次实例化创建新连接）
@@ -117,6 +122,13 @@ class RerankService:
             logger.warning("%s not configured, skipping rerank", rerank_config["api_key_attr"])
             return self._fallback_sort(documents, top_n)
 
+        if is_arrears_active():
+            logger.warning(
+                "Rerank 跳过：DashScope 账户欠费（剩余 %.0fs），回退按向量分排序",
+                remaining_seconds(),
+            )
+            return self._fallback_sort(documents, top_n)
+
         rerank_url = rerank_config["rerank_url"]
 
         # 提取文本，跳过空文档
@@ -160,6 +172,7 @@ class RerankService:
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
+            mark_from_http_error(e)
             logger.warning("Rerank API call failed: %s, falling back to vector scores", e)
             return self._fallback_sort(documents, top_n)
 

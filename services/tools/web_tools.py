@@ -19,6 +19,7 @@ import httpx
 import aiohttp
 
 from config import settings
+from services.arrears_guard import is_arrears_active, mark_from_http_error
 from services.tool_registry import tool
 from services.tools.base import AgentToolsServiceBase, _ensure_nest_asyncio
 from services.search_service import SearchService
@@ -772,6 +773,9 @@ class WebToolsMixin(AgentToolsServiceBase):
         if not qwen_key:
             logger.warning("[IMAGE-SEARCH] QWEN_API_KEY 未配置，跳过图片搜索")
             return [], "Qwen 图片搜索未配置（QWEN_API_KEY）"
+        if is_arrears_active():
+            logger.warning("[IMAGE-SEARCH] DashScope 账户欠费，跳过图片搜索")
+            return [], "Qwen 图片搜索跳过（DashScope 账户欠费）"
 
         headers = {
             "Authorization": f"Bearer {qwen_key}",
@@ -790,6 +794,7 @@ class WebToolsMixin(AgentToolsServiceBase):
                 resp.raise_for_status()
                 data = resp.json()
         except httpx.HTTPStatusError as e:
+            mark_from_http_error(e)
             logger.warning(f"[IMAGE-SEARCH] Responses API 调用失败: HTTP {e.response.status_code}: {e}")
             return [], f"Qwen 图片搜索接口返回 HTTP {e.response.status_code}（欠费/未配置）"
         except Exception as e:

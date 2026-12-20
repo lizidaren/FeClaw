@@ -11,6 +11,11 @@ from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Callable, Optional, Dict, Any, List
 from config import settings
+from services.arrears_guard import (
+    DashScopeArrearsError,
+    is_arrears_active,
+    mark_from_http_error,
+)
 from services.model_registry import resolve
 from models.database import LLMStat, SessionLocal
 from services import llm_diag
@@ -858,6 +863,9 @@ class QwenProvider(LLMProvider):
     ) -> AsyncGenerator[str, None]:
         """调用 Qwen API (OpenAI 兼容接口)"""
 
+        if is_arrears_active():
+            raise DashScopeArrearsError("DashScope 账户欠费（60s 内跳过请求）")
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json"
@@ -1214,6 +1222,9 @@ class LLMService:
         for attempt in range(max_retries):
             try:
                 return await coro_factory()
+            except DashScopeArrearsError:
+                # 欠费是明确判定：不重试、不 sleep，交给上层（可 fallback）。
+                raise
             except LLMRequestTimeout:
                 # 超时是「上游卡死/整体到点」的明确判定，重试只会把等待乘以 3。
                 raise
@@ -1221,6 +1232,7 @@ class LLMService:
                 last_error = e
                 logger.warning(f"[LLM] Timeout (attempt {attempt + 1}/{max_retries}): {e}")
             except httpx.HTTPStatusError as e:
+                mark_from_http_error(e)
                 status = e.response.status_code
                 if status in (429, 502, 503, 504):
                     last_error = e
@@ -1429,6 +1441,8 @@ class LLMService:
                 )
 
         async def _call():
+            if provider_name == "qwen" and is_arrears_active():
+                raise DashScopeArrearsError("DashScope 账户欠费（60s 内跳过请求）")
             client = client_ref[0]
             if client is None or _client_closed(client):
                 client = await _client_for_call()
@@ -1792,6 +1806,8 @@ class LLMService:
             ``_aiter_with_deadline`` 的空闲超时路径，**永不重试**（会重复输出）。
             """
             client = client_ref[0]
+            if provider_name == "qwen" and is_arrears_active():
+                raise DashScopeArrearsError("DashScope 账户欠费（60s 内跳过请求）")
             if client is None or _client_closed(client):
                 # 上一次尝试已经把共享 client 丢弃（超时/传输异常）：
                 # 重试或 fallback 换新 client，绝不复用关闭的池。
