@@ -700,6 +700,7 @@
                         aria-label="输入消息"
                         rows="1"
                         onkeydown="handleKeydown(event)"
+                        onpaste="handlePaste(event)"
                     ></textarea>
                     <button class="send-btn" id="sendBtn" onclick="handleSendClick()" title="发送" aria-label="发送">➤</button>
                 </div>
@@ -1023,7 +1024,34 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         function handleImageSelect(event) {
             const file = event.target.files[0];
             if (!file) return;
+            attachFile(file);
+            event.target.value = '';
+        }
 
+        // 粘贴：把剪贴板里的图片 / 文件接进同一个附件流程（纯文本粘贴不受影响）
+        function handlePaste(event) {
+            const cd = event.clipboardData || window.clipboardData;
+            if (!cd) return;
+            const files = [];
+            if (cd.items && cd.items.length) {
+                for (let i = 0; i < cd.items.length; i++) {
+                    const it = cd.items[i];
+                    if (it.kind === 'file') {
+                        const f = it.getAsFile();
+                        if (f) files.push(f);
+                    }
+                }
+            } else if (cd.files && cd.files.length) {
+                for (let i = 0; i < cd.files.length; i++) files.push(cd.files[i]);
+            }
+            if (!files.length) return;  // 没带文件 → 走正常文本粘贴
+            event.preventDefault();
+            if (files.length > 1) showComposerHint('一次只能附带一个文件，已取第一个');
+            attachFile(files[0]);
+        }
+
+        // 统一附件入口（选文件 / 粘贴共用）
+        function attachFile(file) {
             // 清理旧状态
             clearSelectedImage();
 
@@ -1049,7 +1077,6 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 }
                 uploadFileToVFS(file);
             }
-            event.target.value = '';
         }
 
         // 上传文件到 Agent VFS
