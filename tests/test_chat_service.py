@@ -125,18 +125,21 @@ class TestBuildMessages:
         return patcher, svc
 
     def test_build_messages_text_only(self):
-        """纯文本消息应包含 system + history + user"""
+        """纯文本消息应包含 system + history + 时间上下文 + user"""
         patcher, svc = self._make_service()
         try:
             msgs = svc._build_messages("system prompt", "user text")
-            assert len(msgs) == 4
+            assert len(msgs) == 5
             assert msgs[0]["role"] == "system"
             assert msgs[0]["content"] == "system prompt"
             assert msgs[1]["role"] == "user"
             assert msgs[1]["content"] == "hi"
             assert msgs[2]["role"] == "assistant"
+            assert msgs[2]["content"] == "hello"
             assert msgs[3]["role"] == "user"
-            assert msgs[3]["content"] == "user text"
+            assert "时间上下文" in msgs[3]["content"]
+            assert msgs[4]["role"] == "user"
+            assert msgs[4]["content"] == "user text"
         finally:
             patcher.stop()
 
@@ -145,8 +148,9 @@ class TestBuildMessages:
         patcher, svc = self._make_service()
         try:
             msgs = svc._build_messages("system prompt", "user text", image_url="http://img.url")
-            assert len(msgs) == 4
-            user_msg = msgs[3]
+            assert len(msgs) == 5
+            assert "时间上下文" in msgs[3]["content"]
+            user_msg = msgs[4]
             assert user_msg["role"] == "user"
             assert isinstance(user_msg["content"], list)
             assert user_msg["content"][0]["type"] == "text"
@@ -247,6 +251,29 @@ class TestBuildSystemPrompt:
             svc = ChatService(agent_hash="abcd", channel="api")
             prompt = await svc.build_system_prompt()
             assert "自定义系统提示词" in prompt
+            assert "时间上下文" not in prompt and "当前时间" not in prompt
+        finally:
+            patcher.stop()
+
+    @pytest.mark.asyncio
+    async def test_system_prompt_stable_across_calls(self):
+        """同一 agent 连续两次 build_system_prompt() 结果应完全相同"""
+        patcher = patch("services.chat_service.get_session")
+        mock_get_session = patcher.start()
+        mock_session = MagicMock()
+        mock_get_session.return_value.__enter__.return_value = mock_session
+        agent = MagicMock()
+        agent.user_id = 42
+        agent.status = "initialized"
+        agent.system_prompt = None
+        mock_session.query.return_value.filter.return_value.first.return_value = agent
+        try:
+            from services.chat_service import ChatService
+            svc = ChatService(agent_hash="abcd", channel="api")
+            with patch.object(svc, "_read_vfs_files_async", return_value={}):
+                p1 = await svc.build_system_prompt()
+                p2 = await svc.build_system_prompt()
+                assert p1 == p2
         finally:
             patcher.stop()
 
@@ -267,7 +294,20 @@ class TestBuildSystemPrompt:
             svc = ChatService(agent_hash="abcd", channel="api")
             with patch.object(svc, "_read_vfs_files_async", return_value={}):
                 prompt = await svc.build_system_prompt()
-                assert "【当前时间（BJT）】" in prompt
+                assert "时间上下文" not in prompt and "当前时间" not in prompt
+                # 连续两次构建结果应完全相同（前缀缓存稳定）
+                prompt2 = await svc.build_system_prompt()
+                assert prompt == prompt2
+                # 时间上下文改注入到 messages：倒数第二条是时间消息，最后一条是真实用户输入
+                svc.context.history = [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                ]
+                msgs = svc._build_messages(prompt, "user text")
+                assert msgs[-2]["role"] == "user"
+                assert "时间上下文" in msgs[-2]["content"]
+                assert msgs[-1]["role"] == "user"
+                assert msgs[-1]["content"] == "user text"
         finally:
             patcher.stop()
 

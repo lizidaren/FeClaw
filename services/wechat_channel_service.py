@@ -385,6 +385,13 @@ class WeChatChannelService:
             else:
                 user_content = user_input
 
+            # 时间上下文（与 web 一致：历史之后、当前用户消息之前；不进 system prompt 以保前缀缓存）
+            try:
+                from services.chat_service import build_time_context_text
+                messages.append({"role": "user", "content": build_time_context_text()})
+            except Exception as _e:
+                logger.warning(f"[WeChat] 时间上下文注入失败: {_e}")
+
             messages.append({"role": "user", "content": user_content})
 
             # 路由层拦截：开启新会话

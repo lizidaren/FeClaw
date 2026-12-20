@@ -338,6 +338,53 @@ def _dedupe_user_profile(user_content: str, memory_content: str):
     return "\n".join(kept).strip(), removed
 
 
+def build_time_context_text() -> str:
+    """本轮的时间读数（注入到 messages 里的一条 user 消息，不进 system prompt）。
+
+    system prompt 保持静态以便命中前缀缓存；时间在每次准备本轮请求时现采。
+    """
+    import zoneinfo as _zi
+    from datetime import datetime as _dt
+    from utils.lunar_date import LunarDate as _LunarDate
+
+    _tz = _zi.ZoneInfo("Asia/Shanghai")
+    _now = _dt.now(_tz)
+    _naive = _now.replace(tzinfo=None)
+    _lc = _LunarDate.from_datetime(_naive)
+    _wd = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][_now.weekday()]
+    _cn = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十",
+           "十一", "十二"]
+    _lc_month = _cn[_lc.lunar_month]
+    _lc_day = _lc.lunar_day
+    if _lc_day <= 10:
+        _lc_day_str = f"初{_cn[_lc_day]}"
+    elif _lc_day < 20:
+        _lc_day_str = f"十{_cn[_lc_day - 10]}"
+    elif _lc_day == 20:
+        _lc_day_str = "二十"
+    else:
+        _lc_day_str = f"廿{_cn[_lc_day - 20]}"
+    return (
+        f"【时间上下文】时间采样于本轮准备时：{_now.isoformat(timespec='seconds')}[Asia/Shanghai]\n"
+        f"当前：{_now.year}-{_now.month:02d}-{_now.day:02d}"
+        f"（{_wd}，农历{_lc_month}月{_lc_day_str}） "
+        f"{_now.hour:02d}:{_now.minute:02d}；时区 Asia/Shanghai（北京时间）。"
+    )
+
+
+def _format_elapsed(delta) -> str:
+    total = int(delta.total_seconds())
+    if total < 0:
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m {seconds}s"
+    if minutes:
+        return f"{minutes}m {seconds}s"
+    return f"{seconds}s"
+
+
 def _aggregate_tool_calls(structured_events: Optional[List[Dict[str, Any]]]):
     """把结构化事件聚合成权威消息里的 ``tool_calls``（R5b 新路径用）。
 
@@ -961,32 +1008,7 @@ class ChatService:
     async def build_system_prompt(self) -> str:
         """构建系统提示词，优先使用 AgentProfile.system_prompt，否则从 VFS 读取"""
 
-        # 0. 当前时间信息（用 Python 标准库，不手算）
-        import zoneinfo as _zi
-        from datetime import datetime as _dt
-        from utils.lunar_date import LunarDate as _LunarDate
-
-        _tz = _zi.ZoneInfo("Asia/Shanghai")
-        _now = _dt.now(_tz)
-        _naive = _now.replace(tzinfo=None)
-        _lc = _LunarDate.from_datetime(_naive)
-        _wd = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][_now.weekday()]
-        _cn = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十",
-               "十一", "十二"]
-        _lc_month = _cn[_lc.lunar_month]
-        _lc_day = _lc.lunar_day
-        if _lc_day <= 10:
-            _lc_day_str = f"初{_cn[_lc_day]}"
-        elif _lc_day < 20:
-            _lc_day_str = f"十{_cn[_lc_day - 10]}"
-        elif _lc_day == 20:
-            _lc_day_str = "二十"
-        else:
-            _lc_day_str = f"廿{_cn[_lc_day - 20]}"
-        _time_header = (
-            "【当前时间（BJT）】\n"
-            f"{_now.year}.{_now.month}.{_now.day}（农历{_lc_month}月{_lc_day_str}，{_wd}） {_now.hour:02d}:{_now.minute:02d}"
-        )
+        # 时间不进 system prompt（保持静态以命中前缀缓存），改为在本轮 messages 中注入
 
         # 1. 优先检查 AgentProfile 中的自定义 system_prompt
         with get_session() as db:
@@ -997,14 +1019,14 @@ class ChatService:
                 # V2 群聊模式：追加渠道上下文说明
                 if self.is_group_mode:
                     return (
-                        _time_header + "\n\n" + profile.system_prompt
+                        profile.system_prompt
                         + "\n\n【当前渠道】群组聊天模式（group_id=" + (self.group_id or "") + "）。"
                         "所有传入消息都来自群聊上下文（用户和其他 Agent），请以群聊身份回复。"
                     )
-                return _time_header + "\n\n" + profile.system_prompt
+                return profile.system_prompt
 
         # 2. 回退到 VFS 读取 - 所有文件并行读取
-        parts = [_time_header]
+        parts: List[str] = []
 
         all_paths = [
             "/workspace/agent/soul.md",
@@ -1320,6 +1342,15 @@ class ChatService:
                                 "role": r.role,
                                 "content": r.content or "",
                             }
+                        _created_at = getattr(r, "created_at", None)
+                        if _created_at is not None:
+                            try:
+                                from datetime import timezone as _tzutc
+                                if _created_at.tzinfo is None:
+                                    _created_at = _created_at.replace(tzinfo=_tzutc.utc)
+                                rec["created_at"] = _created_at.isoformat()
+                            except Exception:
+                                pass
                         _meta = getattr(r, "meta", None)
                         if isinstance(_meta, dict):
                             if isinstance(_meta.get("ui"), dict):
@@ -1537,6 +1568,29 @@ class ChatService:
                 messages.extend(converted)
             else:
                 messages.append(converted)
+
+        # 本轮时间上下文：历史之后、当前用户消息之前（保持最后一条是真实用户输入）
+        _time_text = build_time_context_text()
+        try:
+            _prev = self.context.history[-1] if self.context.history else None
+            _prev_at = _prev.get("created_at") if isinstance(_prev, dict) else None
+            if _prev_at is not None:
+                import zoneinfo as _zi
+                if isinstance(_prev_at, str):
+                    _prev_dt = datetime.fromisoformat(_prev_at)
+                else:
+                    _prev_dt = _prev_at
+                _tz = _zi.ZoneInfo("Asia/Shanghai")
+                if _prev_dt.tzinfo is None:
+                    from datetime import timezone as _tzutc
+                    _prev_dt = _prev_dt.replace(tzinfo=_tzutc.utc)
+                _time_text += (
+                    "\n距上一条消息："
+                    + _format_elapsed(datetime.now(_tz) - _prev_dt)
+                )
+        except Exception:
+            pass
+        messages.append({"role": "user", "content": _time_text})
 
         # 添加当前用户消息
         if image_url:
