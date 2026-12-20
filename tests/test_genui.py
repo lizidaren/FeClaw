@@ -512,3 +512,70 @@ def test_genui_css_and_assets_exist():
     with open(css_path, encoding="utf-8") as fh:
         css = fh.read()
     assert "min-height: 44px" in css
+    assert ".bubble > .genui-mount" in css
+
+
+# ──────────────────────────────────────────────────────────────
+# 7. 卡片按顺序内联：after_chars 锚点
+# ──────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_render_ui_records_after_chars_at_stream_position():
+    """text → render_ui tool_result → text：after_chars 记录工具调用前已流出文本长度。"""
+    from models.chat import ChatEventType
+    from services.tools.base import Step
+
+    spec = _normalized_spec("u_12345678")
+    card = {"ui_id": "u_12345678", "spec": spec}
+    svc = ChatService.__new__(ChatService)
+    svc.agent_hash = "abcd"
+    svc.channel = "api"
+    svc.tools = SimpleNamespace(ui_cards=[card])
+    svc.executor = SimpleNamespace()
+
+    async def fake_chat(messages=None):
+        yield Step(step_type="token", content="先讲两句\U0001f642")
+        yield Step(
+            step_type="tool_result",
+            content="",
+            tool_name="render_ui",
+            tool_result="已展示卡片（id=u_12345678）。",
+        )
+        yield Step(step_type="token", content="后面的补充说明")
+
+    svc.executor.chat_with_tools = fake_chat
+    events = []
+    async for evt in svc._stream_ai_response([{"role": "user", "content": "出题"}]):
+        events.append(evt)
+
+    before = "先讲两句\U0001f642"
+    assert len(before) == 5  # Unicode 码点口径（emoji 算 1）
+    # 同一 spec dict 对象：card / _turn_ui_cards / SSE metadata 全部带上 after_chars
+    assert spec["after_chars"] == len(before)
+    assert card["spec"] is spec
+    assert svc._turn_ui_cards[-1]["spec"] is spec
+    assert svc._turn_ui_cards[-1]["spec"]["after_chars"] == len(before)
+    ui_results = [e for e in events
+                  if e.type == ChatEventType.TOOL_RESULT
+                  and (e.metadata or {}).get("ui")]
+    assert len(ui_results) == 1
+    ui_spec = ui_results[0].metadata["ui"]["spec"]
+    assert ui_spec is spec
+    assert ui_spec["after_chars"] == len(before)
+
+
+def test_frontend_genui_inline_anchor_wiring():
+    with open(os.path.join(ROOT, "templates", "agent_chat.html"), encoding="utf-8") as fh:
+        html = fh.read()
+    assert "function _splitByCodePoints" in html
+    assert "Array.from(String(str || ''))" in html
+    assert "after_chars" in html
+    assert "function _renderAssistantBody" in html
+    assert "el._genui" in html
+    assert ("_attachGenUI(aiMessageEl, data.ui_id || data.spec.id || '', "
+            "data.spec, null, fullContent)") in html
+    # 不再无条件 appendChild 到 bubble-wrap 末尾
+    assert "wrap.appendChild(mount)" not in html
+    # 历史回放按 after_chars 内联切分
+    assert "genui-after" in html
+    assert "_splitByCodePoints(content, ui.after_chars)" in html

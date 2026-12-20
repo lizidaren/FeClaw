@@ -5,6 +5,11 @@
     min-width: 0;
 }
 
+/* 内联卡片（位于气泡中间：文本 before 与 after 之间）上下留白 */
+.bubble > .genui-mount {
+    margin: 10px 0;
+}
+
 .genui-card {
     background: var(--surface-2, #1a1d26);
     border: 1px solid var(--border, #262b38);
@@ -385,3 +390,6 @@
         min-height: 44px;
     }
 }
+
+/* hidden 属性必须真的隐藏：.genui-btn 的 display:inline-flex 会盖过浏览器对 [hidden] 的默认样式 */
+.genui-card [hidden] { display: none !important; }

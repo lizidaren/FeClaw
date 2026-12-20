@@ -1925,6 +1925,11 @@ class ChatService:
                                     self._turn_ui_cards = _turn_cards
                                 _turn_cards.append(_card)
                                 if isinstance(_card, dict) and isinstance(_card.get("spec"), dict):
+                                    # GenUI 内联锚点：卡片应插在「此刻已流出的文本」之后。
+                                    # 计数口径为 Unicode 码点（Python len(str)）。
+                                    # 同一 dict 对象同时被 _tool_meta["ui"]["spec"] 与
+                                    # _turn_cards[-1]["spec"] 引用，一处赋值全部生效。
+                                    _card["spec"]["after_chars"] = len(response_text)
                                     _tool_meta["ui"] = {
                                         "ui_id": _card.get("ui_id"),
                                         "spec": _card.get("spec"),

@@ -1273,6 +1273,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
+        // GenUI 内联锚点：按 Unicode 码点切分（不要用 String.length，emoji 会算成 2）
+        function _splitByCodePoints(str, n) {
+            var cps = Array.from(String(str || ''));
+            if (typeof n !== 'number' || n < 0) n = 0;
+            if (n > cps.length) n = cps.length;
+            return { before: cps.slice(0, n).join(''), after: cps.slice(n).join('') };
+        }
+
         function _messageHtml(msg, dt, index) {
             const role = msg && msg.role === 'user' ? 'user' : 'assistant';
             let content = (msg && msg.content != null) ? String(msg.content) : '';
@@ -1283,13 +1291,32 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             const tsIso = dt ? dt.toISOString() : '';
             const senderHtml = role === 'assistant'
                 ? `<div class="sender">${escapeHtml(getAgentDisplayName())}</div>` : '';
-            const bodyHtml = role === 'assistant' ? renderMarkdown(content) : escapeHtml(content);
-            const mountHtml = (ui && role === 'assistant')
-                ? `<div class="genui-mount" data-genui-idx="${index != null ? index : ''}"></div>` : '';
+            const mountIdx = index != null ? index : '';
+            let bodyHtml = '';
+            let mountHtml = '';
+            let afterHtml = '';
+            let tailHtml = '';
+            if (role === 'assistant') {
+                if (ui && typeof ui.after_chars === 'number') {
+                    // 内联卡片：文本(before) → 卡片挂载点 → 文本(after)
+                    const sp = _splitByCodePoints(content, ui.after_chars);
+                    bodyHtml = renderMarkdown(sp.before);
+                    mountHtml = `<div class="genui-mount" data-genui-idx="${mountIdx}"></div>`;
+                    if (sp.after) {
+                        afterHtml = `<div class="genui-after">${renderMarkdown(sp.after)}</div>`;
+                    }
+                } else {
+                    // 兼容历史老消息（无 after_chars）：mount 仍在气泡末尾
+                    bodyHtml = renderMarkdown(content);
+                    if (ui) tailHtml = `<div class="genui-mount" data-genui-idx="${mountIdx}"></div>`;
+                }
+            } else {
+                bodyHtml = escapeHtml(content);
+            }
             const dataContent = role === 'user' ? ` data-content="${escapeAttr(content)}"` : '';
             return `<div class="message ${role}" data-timestamp="${escapeAttr(tsIso)}"${dataContent}>`
                 + `<div class="bubble-wrap">${senderHtml}`
-                + `<div class="bubble">${bodyHtml}</div>${mountHtml}`
+                + `<div class="bubble">${bodyHtml}${mountHtml}${afterHtml}</div>${tailHtml}`
                 + `<div class="msg-time">${escapeHtml(timeText)}</div>`
                 + `</div></div>`;
         }
@@ -1324,14 +1351,44 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
-        function _attachGenUI(aiMessageEl, uiId, spec, state) {
+        // 统一渲染 assistant 气泡：无卡片 → 纯文本；有卡片 → 文本(before)+卡片+文本(after)
+        function _renderAssistantBody(el, content) {
+            const bubble = (el.querySelector && el.querySelector('.bubble')) || el;
+            const cursor = (el.querySelector && el.querySelector('.typing-cursor')) || null;
+            const isAssistant = !!(el.classList && el.classList.contains('assistant'));
+            if (cursor && cursor.remove) { try { cursor.remove(); } catch (e) {} }
+            if (!isAssistant || !el._genui) {
+                bubble.innerHTML = isAssistant ? renderMarkdown(content) : escapeHtml(content);
+                if (cursor) bubble.appendChild(cursor);
+                scrollToBottom();
+                return bubble;
+            }
+            const g = el._genui;
+            const sp = _splitByCodePoints(content, g.after);
+            bubble.innerHTML = renderMarkdown(sp.before);
+            // mount 被 innerHTML 摘掉后引用仍在：重新 append，不重新 render（卡片状态不能丢）
+            if (g.mount) bubble.appendChild(g.mount);
+            if (sp.after) {
+                const afterEl = document.createElement('div');
+                afterEl.className = 'genui-after';
+                afterEl.innerHTML = renderMarkdown(sp.after);
+                bubble.appendChild(afterEl);
+            }
+            if (cursor) bubble.appendChild(cursor);
+            scrollToBottom();
+            return bubble;
+        }
+
+        function _attachGenUI(aiMessageEl, uiId, spec, state, currentContent) {
             if (!aiMessageEl || !spec) return null;
-            const wrap = (aiMessageEl.querySelector && aiMessageEl.querySelector('.bubble-wrap'))
-                || aiMessageEl;
             const mount = document.createElement('div');
             mount.className = 'genui-mount';
             if (uiId) mount.dataset.uiId = String(uiId);
-            wrap.appendChild(mount);
+            const at = (typeof spec.after_chars === 'number')
+                ? spec.after_chars
+                : Array.from(String(currentContent || '')).length;
+            aiMessageEl._genui = { mount: mount, spec: spec, after: at };
+            _renderAssistantBody(aiMessageEl, currentContent || '');
             _renderGenUIInMount(mount, { ui: spec, ui_state: state || null, message_id: null });
             scrollToBottom();
             return mount;
@@ -2173,7 +2230,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                             if (eventType === 'ui') {
                                 // GenUI：工具 render_ui 成功时后端下发整张卡（一次性，不流式）
                                 if (data && data.spec && typeof data.spec === 'object' && aiMessageEl) {
-                                    _attachGenUI(aiMessageEl, data.ui_id || data.spec.id || '', data.spec, null);
+                                    _attachGenUI(aiMessageEl, data.ui_id || data.spec.id || '', data.spec, null, fullContent);
                                 }
                                 continue;
                             }
@@ -2856,10 +2913,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // 更新消息内容
         function updateMessage(el, content) {
+            const isAssistant = el.classList.contains('assistant');
+            if (isAssistant && el._genui) {
+                _renderAssistantBody(el, content);
+                return;
+            }
             const bubble = (el.querySelector && el.querySelector('.bubble')) || el;
             const cursor = (bubble.querySelector ? bubble.querySelector('.typing-cursor') : null)
                 || (el.querySelector ? el.querySelector('.typing-cursor') : null);
-            const isAssistant = el.classList.contains('assistant');
             if (cursor && cursor.remove) { try { cursor.remove(); } catch (e) {} }
             // T16：assistant 走唯一安全边界；公式也在 safe-render 内部完成，
             // 这里不再对渲染后的 innerHTML 做正则替换。
