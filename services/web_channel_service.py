@@ -52,6 +52,26 @@ _FAILED_OUTCOMES = {"failed", "partial", "cancelled", "unknown"}
 logger = logging.getLogger(__name__)
 
 
+def is_web_show_tool_calls_enabled(agent_hash: Optional[str]) -> bool:
+    """读 channels/web/show_tool_calls（effective config，含默认 False）。
+
+    读失败 → False + log warning（不能因配置读取失败阻断对话）。
+    """
+    if not agent_hash:
+        return False
+    try:
+        from services.agent_tools_service import AgentToolsService
+        service = AgentToolsService(agent_hash)
+        cfg = service.get_effective_config("web")
+        return bool(cfg.get("show_tool_calls"))
+    except Exception as e:
+        logger.warning(
+            "[WebChannel] 读取 show_tool_calls 配置失败，按关闭处理 "
+            f"(agent={agent_hash}): {e}"
+        )
+        return False
+
+
 # ── P0-1：同会话串行化（进程内）───────────────────────────────────────────
 #
 # 根因：``chat_stream`` 先把 ``session.messages`` 快照成模型上下文、再写本轮
@@ -450,6 +470,10 @@ class WebChannelService:
         if not effective_channel:
             raise ValueError("channel required")
         self.channel = effective_channel
+
+        # Web 显示工具调用开关：开 → 额外发 event: tool / tool_result；
+        # 关 → 行为与旧版一致（仅 pipeline）。读失败按关闭处理，不阻断对话。
+        _show_tools = is_web_show_tool_calls_enabled(self._agent_hash)
 
         # R5b/T06：接受事务已在路由返回响应前 commit；这里只把 accepted/run_id
         # 作为**新增事件**透传给 SSE（旧客户端忽略未知事件不崩）。
@@ -991,6 +1015,13 @@ class WebChannelService:
                     'tool_call_id': tool_call_id,
                 }, ensure_ascii=False)
                 yield f"event: pipeline\ndata: {_pipe_data_6}\n\n"
+                if _show_tools:
+                    _tool_evt = json.dumps({
+                        "tool_name": event.tool_name,
+                        "tool_call_id": tool_call_id,
+                        "content": event.content or "",
+                    }, ensure_ascii=False)
+                    yield f"event: tool\ndata: {_tool_evt}\n\n"
                 # 工具调用后可能长时间无数据（工具执行中），加填充强制 CDN flush 已输出的内容
                 yield f": flush {' ' * 2048}\n\n"
 
@@ -1029,6 +1060,13 @@ class WebChannelService:
                     'tool_call_id': matched_call['id'],
                 }, ensure_ascii=False)
                 yield f"event: pipeline\ndata: {_pipe_data_7}\n\n"
+                if _show_tools:
+                    _tool_result_evt = json.dumps({
+                        "tool_name": event.tool_name,
+                        "tool_call_id": matched_call["id"],
+                        "content": matched_call["result"] or "",
+                    }, ensure_ascii=False)
+                    yield f"event: tool_result\ndata: {_tool_result_evt}\n\n"
                 # GenUI：render_ui 成功返回时把卡片通过独立的 ui 事件发给前端
                 _ui_evt = _evt_meta.get("ui")
                 if isinstance(_ui_evt, dict) and isinstance(_ui_evt.get("spec"), dict):

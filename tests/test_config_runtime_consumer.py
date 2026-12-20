@@ -410,9 +410,11 @@ class TestChatWithToolsConsumesConfig:
 # ────────────────────────────────────────────────────────────────────
 
 class TestRecordOnlySwitchesAreLabelled:
-    """不许静默：仓库内 ``streaming`` / ``show_tool_calls`` 只有设置页与 FUSE 定义，
+    """不许静默：仓库内 ``streaming`` 仍只有设置页与 FUSE 定义，
     没有运行时消费方。接不上消费方时，设置页必须标注「仅记录」，避免用户以为
-    「保存成功 = 已生效」。深度思考已有消费方（见上文），不得标「仅记录」。
+    「保存成功 = 已生效」。深度思考与 Web 的 ``show_tool_calls`` 已有消费方
+    （见上文 / ``web_channel_service`` + ``agent_chat.html``），不得标「仅记录」；
+    微信的 ``show_tool_calls`` 仍无消费方，保持「仅记录」。
     """
 
     @staticmethod
@@ -424,10 +426,16 @@ class TestRecordOnlySwitchesAreLabelled:
         with open(path, encoding="utf-8") as fh:
             return fh.read()
 
-    def test_streaming_and_show_tool_calls_are_marked_record_only(self):
+    def test_streaming_and_wechat_show_tool_calls_are_marked_record_only(self):
         text = self._template_text()
         assert "流式输出（仅记录）" in text
-        assert text.count("显示工具调用（仅记录）") == 2  # Web + 微信
+        assert text.count("显示工具调用（仅记录）") == 1  # 仅微信
+        # Web 已有消费方：不再标注「仅记录」
+        assert text.count("显示工具调用") >= 2  # Web 无标注 + 微信带标注
+        web_label_idx = text.index(">显示工具调用</label>")
+        web_block = text[web_label_idx:web_label_idx + 300]
+        assert 'id="web_show_tool_calls"' in web_block
+        assert "仅记录" not in web_block
 
     def test_deep_thinking_is_not_marked_record_only(self):
         text = self._template_text()

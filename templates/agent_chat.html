@@ -694,6 +694,8 @@
         const WS_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host + '/api/chat/ws';
         const AGENT_HASH = '{{ agent_hash }}';
         const AGENT_NAME = {{ agent_name|tojson }} || '智能体';
+        // Web 显示工具调用开关（channels/web/show_tool_calls；默认关闭）
+        const SHOW_TOOL_CALLS = {{ (show_tool_calls|default(false))|tojson }};
 
         // 状态
         let currentSessionId = null;
@@ -1317,9 +1319,25 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 bodyHtml = escapeHtml(content);
             }
             const dataContent = role === 'user' ? ` data-content="${escapeAttr(content)}"` : '';
+            // 历史消息工具调用（开关 ON 时显示；默认关闭时保持原文不变）
+            let toolsHtml = '';
+            if (role === 'assistant' && SHOW_TOOL_CALLS
+                    && msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+                toolsHtml = msg.tool_calls.map(function(tc) {
+                    tc = tc || {};
+                    const name = tc.name || tc.tool_name || '执行工具';
+                    let html = `<div class="tool-call">🔧 ${escapeHtml(String(name))}</div>`;
+                    const result = (tc.result != null) ? String(tc.result) : '';
+                    if (result && tc.status !== 'pending') {
+                        const preview = result.length > 100 ? result.slice(0, 100) + '...' : result;
+                        html += `<div class="tool-result">✅ ${escapeHtml(preview)}</div>`;
+                    }
+                    return html;
+                }).join('');
+            }
             return `<div class="message ${role}" data-timestamp="${escapeAttr(tsIso)}"${dataContent}>`
                 + `<div class="bubble-wrap">${senderHtml}`
-                + `<div class="bubble">${bodyHtml}${mountHtml}${afterHtml}</div>${tailHtml}`
+                + `<div class="bubble">${toolsHtml}${bodyHtml}${mountHtml}${afterHtml}</div>${tailHtml}`
                 + `<div class="msg-time">${escapeHtml(timeText)}</div>`
                 + `</div></div>`;
         }
@@ -1637,11 +1655,13 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             };
 
             ConnectionManager.onTool = (msg) => {
+                if (!SHOW_TOOL_CALLS) return;
                 // 在 AI 消息气泡内部插入工具调用（inline），而非外部
                 _insertBeforeAiMessage(aiMessageEl, '\u{1F527} ' + (msg.tool_name || msg.content || '执行工具'), 'tool-call');
             };
 
             ConnectionManager.onToolResult = (msg) => {
+                if (!SHOW_TOOL_CALLS) return;
                 const resultText = msg.content || '';
                 const preview = resultText.length > 100 ? resultText.slice(0, 100) + '...' : resultText;
                 _insertBeforeAiMessage(aiMessageEl, '\u2705 ' + preview, 'tool-result');
@@ -2263,16 +2283,25 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                             }
 
                             if (eventType === 'tool') {
-                                _insertBeforeMessage(aiMessageEl, '🔧 ' + (data.tool_name || data.content || '执行工具'), 'tool-call');
+                                if (SHOW_TOOL_CALLS) {
+                                    _insertBeforeMessage(aiMessageEl, '🔧 ' + (data.tool_name || data.content || '执行工具'), 'tool-call');
+                                }
                             }
 
                             if (eventType === 'tool_result') {
-                                const resultText = data.content || '';
-                                const preview = resultText.length > 100 ? resultText.slice(0, 100) + '...' : resultText;
-                                _insertBeforeMessage(aiMessageEl, '✅ ' + preview, 'tool-result');
+                                if (SHOW_TOOL_CALLS) {
+                                    const resultText = data.content || '';
+                                    const preview = resultText.length > 100 ? resultText.slice(0, 100) + '...' : resultText;
+                                    _insertBeforeMessage(aiMessageEl, '✅ ' + preview, 'tool-result');
+                                }
                             }
 
                             if (eventType === 'pipeline') {
+                                // 开关 ON 时工具调用已由 event: tool / tool_result 渲染，
+                                // 这些带 tool_call_id 的 pipeline 事件不再生成重复的 pipeline-step。
+                                if (data.tool_call_id && SHOW_TOOL_CALLS) {
+                                    continue;
+                                }
                                 const text = data.content || '';
                                 const done = data.done === true || text.indexOf('✅') === 0;
                                 let query = data.query || '';

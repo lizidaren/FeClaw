@@ -1539,10 +1539,12 @@ async def chat_page(request: Request, agent: Optional[int] = Query(None)):
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
             return _forbidden_page(request)
+        from services.web_channel_service import is_web_show_tool_calls_enabled
         return templates.TemplateResponse(request, "agent_chat.html", {
             "request": request,
             "agent_hash": agent_hash,
             "agent_name": _agent_page_name(agent_hash),
+            "show_tool_calls": is_web_show_tool_calls_enabled(agent_hash),
         })
     return RedirectResponse(url="/dashboard", status_code=302)
 
@@ -1748,10 +1750,12 @@ async def agent_chat(agent_hash: str, request: Request):
     sub = _redirect_to_subdomain(agent_hash, "/chat", str(getattr(request.url, "query", "") or ""))
     if sub:
         return sub
+    from services.web_channel_service import is_web_show_tool_calls_enabled
     return templates.TemplateResponse(request, "agent_chat.html", {
         "request": request,
         "agent_hash": agent_hash,
         "agent_name": _agent_page_name(agent_hash),
+        "show_tool_calls": is_web_show_tool_calls_enabled(agent_hash),
     })
 
 
