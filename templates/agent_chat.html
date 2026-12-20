@@ -1182,6 +1182,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         // 渲染会话列表
         function renderSessionList(sessions) {
             const container = document.getElementById('sessionList');
+            // 新版聊天页没有侧栏会话列表（UI 1:1 改版已移除 sessionList 节点）→ 直接跳过，
+            // 否则 container.innerHTML 抛 TypeError 会让 loadSessions 中断、刷新后看不到历史消息。
+            if (!container) return;
             
             if (sessions.length === 0) {
                 container.innerHTML = '<div style="padding: 20px; text-align: center; color: var(--text-dim); font-size: 14px;">暂无对话记录</div>';
