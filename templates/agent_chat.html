@@ -166,7 +166,8 @@
             display: flex;
             flex-direction: column;
             gap: 0;
-            scroll-behavior: smooth;
+            /* 不设 scroll-behavior: smooth —— 刷新恢复会话时 scrollTop=scrollHeight
+               会被浏览器做成从顶滚到底的动画；流式跟随也会滞后积压 */
         }
         .message { margin-bottom: 18px; min-width: 0; }
         .message.user { display: flex; justify-content: flex-end; }
@@ -2019,6 +2020,20 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             asstMsgs.forEach((el, idx) => finalizeMessage(el, idx === asstMsgs.length - 1 && canRegenerate));
 
             scrollToBottom();
+            // 历史里的图片/公式/字体在渲染后才撑高版面：贴底状态下补几次对齐，
+            // 否则首屏定位在加载前的高度，图片一加载就"没到底"
+            const settle = function () { scrollToBottom(); };
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(settle);
+                setTimeout(settle, 120);
+            }
+            if (container.querySelectorAll) {
+                container.querySelectorAll('img').forEach(function (img) {
+                    if (img.complete) return;
+                    img.addEventListener('load', settle);
+                    img.addEventListener('error', settle);
+                });
+            }
         }
 
         // WebSocket 发送消息（使用持久连接）
