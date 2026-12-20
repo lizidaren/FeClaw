@@ -1702,14 +1702,19 @@ def _agent_page_name(agent_hash: str) -> str:
         db.close()
 
 
-def _redirect_to_subdomain(agent_hash: str, path: str = "") -> RedirectResponse:
+def _redirect_to_subdomain(agent_hash: str, path: str = "", query: str = "") -> RedirectResponse:
     """将根域名 agent 路径重定向到子域名
 
     有 FECLAW_PUBLIC_URL 配置时用子域名，否则返回 None（由调用方决定渲染逻辑）。
+    query 透传原请求的查询串（如 ?session=<id>），不丢深链接。
     """
     domain = settings.FECLAW_PUBLIC_URL
     if domain:
-        return RedirectResponse(url=f"https://{agent_hash}.{domain}{path}", status_code=302)
+        url = f"https://{agent_hash}.{domain}{path}"
+        query = (query or "").lstrip("?")
+        if query:
+            url += "?" + query
+        return RedirectResponse(url=url, status_code=302)
     return None  # 无域名时由调用方在根域名下渲染
 
 
@@ -1740,7 +1745,7 @@ async def agent_chat(agent_hash: str, request: Request):
         return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
         return RedirectResponse(url=f"/agent/{agent_hash}/configure?reason=unconfigured", status_code=302)
-    sub = _redirect_to_subdomain(agent_hash, "/chat")
+    sub = _redirect_to_subdomain(agent_hash, "/chat", str(getattr(request.url, "query", "") or ""))
     if sub:
         return sub
     return templates.TemplateResponse(request, "agent_chat.html", {
