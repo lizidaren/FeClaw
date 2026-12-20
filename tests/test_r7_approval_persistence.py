@@ -311,12 +311,12 @@ async def test_sensitive_payload_only_stored_as_digest(env):
 # R9 冻结基线更新：主 Base 新增 ``reply_deliveries``（外部投递账本）→ 42 张变 43 张
 # 同理由：只更新冻结数字与函数名，断言逻辑逐字不变。
 
-def test_model_is_registered_and_table_set_is_43(env):
+def test_model_is_registered_and_table_set_is_46(env):
     from models.approval_record import ApprovalRecord
 
     assert ApprovalRecord.__tablename__ == "approval_records"
     assert "approval_records" in Base.metadata.tables
-    assert len(Base.metadata.tables) == 43
+    assert len(Base.metadata.tables) == 46  # 46：学生认证/邀请码/分享等新表（2026-12-20）+3
     # 关键列契约（T08 / §6.1）
     cols = {c.name for c in Base.metadata.tables["approval_records"].columns}
     required = {

@@ -1328,12 +1328,4 @@ async def debug_test_message(
                 "result": intent_result
             })
 
-            # Auto suggest
-            auto_suggest = agent_tools.auto_suggest_session(message)
-            if auto_suggest:
-                result["steps"].append({
-                    "step": "auto_suggest",
-                    "result": auto_suggest
-                })
-
     return result

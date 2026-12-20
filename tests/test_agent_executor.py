@@ -13,7 +13,7 @@ Agent 执行引擎单元测试
 9. _get_tool_definitions (过滤禁用工具)
 10. _smart_crop (短文本/长文本头尾裁剪)
 11. _build_knowledge_injection (分组/低分过滤/截断)
-12. execute_tool (正常/禁用/未知/异常/list_subagent_roles/参数过滤)
+12. execute_tool (正常/禁用/未知/异常/参数过滤)
 13. chat_with_tools (pending/suspended/上下文压缩/SR direct_reply/inject_rules/熔断)
 
 所有测试 mock 外部依赖，不真调 LLM/VFS/DB。
@@ -797,15 +797,6 @@ class TestAgentExecutorExecuteTool:
         with patch("services.tool_registry.get_tool", return_value=mock_entry):
             result = await executor.execute_tool("search_file", {"query": "test"})
             assert result == "Error: boom"
-
-    @pytest.mark.asyncio
-    async def test_list_subagent_roles_special_path(self, executor):
-        """list_subagent_roles 应直接调用 tools.list_subagent_roles() 不走 get_tool"""
-        executor.tools.list_subagent_roles = MagicMock(return_value='[{"role": "coder"}]')
-
-        result = await executor.execute_tool("list_subagent_roles", {})
-        executor.tools.list_subagent_roles.assert_called_once()
-        assert "coder" in result
 
     @pytest.mark.asyncio
     async def test_injects_on_progress_callback_for_web_search(self, executor):

@@ -28,64 +28,6 @@ class SessionToolsMixin(AgentToolsServiceBase):
 
     # ========== 会话摘要 ==========
 
-    @tool(description="为一段对话生成简洁的摘要", category="agent")
-    def generate_summary(self, messages_json: str) -> str:
-        """
-        生成会话摘要
-
-        Args:
-            messages_json: JSON 序列化的消息列表
-
-        Returns:
-            生成的摘要字符串
-        """
-        from services.llm_service import LLMService
-        from services.model_registry import resolve as _sum_resolve
-
-        try:
-            messages = json.loads(messages_json)
-        except Exception:
-            return "Error: Invalid messages JSON"
-
-        if not messages:
-            return "Error: Empty messages"
-
-        conversation_text = "\n".join([
-            f"[{msg.get('role', 'unknown')}]: {msg.get('content', '')[:200]}"
-            for msg in messages[-10:]
-        ])
-
-        prompt = f"""请为以下对话生成一段简洁的摘要（100字以内）：
-- 涵盖主要话题
-- 包含关键结论或答案
-- 用中文回复
-
-对话内容：
-{conversation_text}
-
-摘要："""
-
-        def _run_async_in_thread():
-            async def collect_response():
-                llm = LLMService()
-                full_response = ""
-                async for chunk in llm.chat([{"role": "user", "content": prompt}], provider=_sum_resolve("deepseek-flash")["provider"]):
-                    full_response += chunk
-                return full_response.strip()
-
-            return asyncio.run(collect_response())
-
-        try:
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                # B3: asyncio.run 子线程内 LLM → _record_stat → SessionLocal()
-                # 写 LLMStat；submit 不复制 contextvars，显式带调用方 context。
-                future = executor.submit(
-                    contextvars.copy_context().run, _run_async_in_thread
-                )
-                return future.result(timeout=60)
-        except Exception as e:
-            return f"Error generating summary: {e}"
-
     @tool(description="结束当前对话并保存会话记录", category="agent")
     def end_conversation(self, messages_json: str = None, summary: str = None) -> str:
         """
@@ -874,16 +816,6 @@ JSON："""
             db.close()
 
     # ========== 意图分析 ==========
-
-    @tool(description="自动分析用户输入并在需要时建议加载相关会话（内部使用）", category="agent")
-    def auto_suggest_session(self, user_input: str) -> str:
-        """
-        自动分析用户意图并建议加载相关会话 - 已废弃
-
-        现在由 SessionMemory + 向量化检索提供更精确的会话推荐，
-        此功能已禁用，保留接口供向后兼容。
-        """
-        return ""
 
     def analyze_intent(self, user_input: str) -> str:
         """

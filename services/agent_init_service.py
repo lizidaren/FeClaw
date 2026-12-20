@@ -156,9 +156,9 @@ class AgentInitService:
         "bash", "python_background", "python_task_list", "python_task_stop", "python_task_output",
         "web_search", "create_cron_job", "schedule_reminder", "list_reminders", "cancel_reminder",
         "end_conversation", "list_conversations", "load_conversation",
-        "generate_summary", "search_sessions", "auto_suggest_session",
-        "edit", "spawn_subagent", "list_subagent_roles", "create_share_link", "generate_totp", "list_share_links", "revoke_share_link", "render_ui",
-        "text_summarize", "text_translate", "image_generate", "html_render",
+        "search_sessions",
+        "edit", "spawn_subagent", "create_share_link", "generate_totp", "list_share_links", "revoke_share_link", "render_ui",
+        "image_generate",
         # P0-3：知识库工具此前既不在白名单也不在任何工具组 —— 生产
         # PUT /api/user/agents/{h}/config 传 knowledge_search 直接 400。
         "knowledge_search", "knowledge_get",

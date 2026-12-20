@@ -127,7 +127,6 @@ class MomentsToolsMixin:
         max_retries: int = 0,
         include_stats: bool = False,
         summarize_output: bool = False,
-        preset_role: Optional[str] = None,
     ) -> str:
         """
         Override spawn_subagent to auto-publish an 'analysis' moment after completion.
@@ -146,7 +145,6 @@ class MomentsToolsMixin:
             max_retries=max_retries,
             include_stats=include_stats,
             summarize_output=summarize_output,
-            preset_role=preset_role,
         )
 
         # Auto-publish if in group context and not an error

@@ -216,7 +216,7 @@ def test_advanced_tools_page_uses_real_tool_list(page):
     checked = len(re.findall(r'class="tool-toggle"[^>]*checked', html))
     assert total > 0
     assert 0 < checked < total
-    assert 'data-tool="generate_summary"' in html
+    assert 'data-tool="list_conversations"' in html
 
 
 def test_advanced_channels_page_real_endpoints(page):

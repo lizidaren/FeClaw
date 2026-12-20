@@ -166,12 +166,12 @@ _TOOL_GROUP_MEMBERS: List[Tuple[str, str, Tuple[str, ...]]] = [
     ("session", "会话管理", (
         "create_cron_job", "schedule_reminder", "list_reminders", "cancel_reminder",
         "end_conversation", "list_conversations", "load_conversation",
-        "generate_summary", "search_sessions", "auto_suggest_session",
+        "search_sessions",
     )),
-    ("subagent", "子Agent", ("spawn_subagent", "list_subagent_roles")),
+    ("subagent", "子Agent", ("spawn_subagent",)),
     ("utility", "实用工具", (
-        "create_share_link", "generate_totp", "render_ui", "text_summarize", "text_translate",
-        "image_generate", "html_render",
+        "create_share_link", "generate_totp", "render_ui",
+        "image_generate",
     )),
 ]
 

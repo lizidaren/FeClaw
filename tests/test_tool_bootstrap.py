@@ -18,7 +18,7 @@ R1a — 确定性 builtin 工具 bootstrap（tests/test_tool_bootstrap.py）
 import main
 from services.tool_registry import TOOL_REGISTRY
 
-EXPECTED_TOOL_COUNT = 63  # eb6ebd7 基线 / lead 实测：正常注册 63 个 builtin 工具
+EXPECTED_TOOL_COUNT = 62  # eb6ebd7 基线 63；2026-12-20 清理 4 个僵尸/冗余工具后 -4（另 +3 为新工具）
 
 _BASELINE = dict(
     expose_docs=False,

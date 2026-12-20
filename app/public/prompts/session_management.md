@@ -35,5 +35,4 @@
 - 用户想搜索会话
 
 ## 注意
-- 恢复会话时，用户会说 "resume:session_id"
 - 会话ID格式类似 `session_xxx`

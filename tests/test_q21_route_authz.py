@@ -42,6 +42,7 @@ ANON_WHITELIST = [
     # --- 凭据登录 / 自助注册（凭据本身即认证；登录有 IP+username 限流 H17）---
     ({"POST"}, "/api/user/login", "用户名+口令登录（H17 限流）"),
     ({"POST"}, "/api/user/register", "自助注册（凭据创建入口）"),
+    ({"GET"}, "/register", "注册页面（公开 HTML 入口，无用户数据）"),
 
     # --- TOTP 登录（一次性口令即认证；verify 有 IP+hash 限流 C2）---
     ({"POST"}, "/api/totp/verify", "TOTP 持有即认证，IP+agent_hash 限流（Q19/C2）"),

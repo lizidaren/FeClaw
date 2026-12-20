@@ -1250,10 +1250,10 @@ async def _render_agent_config_page(request: Request, agent_id: int):
             '文件操作': ['file_read', 'file_write', 'file_list', 'file_delete'],
             '命令执行': ['bash', 'python_background', 'python_task_list', 'python_task_stop', 'python_task_output'],
             '网络工具': ['web_search'],
-            '会话管理': ['end_conversation', 'list_conversations', 'load_conversation', 'generate_summary', 'search_sessions', 'auto_suggest_session'],
+            '会话管理': ['end_conversation', 'list_conversations', 'load_conversation', 'search_sessions'],
             '文件编辑': ['edit'],
             '定时任务': ['create_cron_job', 'list_reminders', 'cancel_reminder'],
-            '子Agent': ['spawn_subagent', 'list_subagent_roles'],
+            '子Agent': ['spawn_subagent'],
             '分享与安全': ['create_share_link', 'generate_totp'],
             '交互卡片': ['render_ui'],
             // P0-3：知识库工具必须在可勾选工具组里，否则 UI 无法启用

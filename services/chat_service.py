@@ -1294,11 +1294,9 @@ class ChatService:
         else:
             parts.append("""【会话管理】
 你可以使用以下工具管理对话会话：
-- end_conversation: 结束当前对话并保存会话记录
 - list_conversations: 列出用户的所有已保存会话
 - load_conversation: 加载指定的历史会话继续对话
 - search_sessions: 根据关键词搜索相关会话
-- auto_suggest_session: 根据当前对话内容自动建议相关历史会话
 当用户想要回顾之前的讨论或切换到其他话题时，主动使用这些工具帮助管理会话。""")
 
         # 图片处理提示

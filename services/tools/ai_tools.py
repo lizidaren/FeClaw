@@ -2,7 +2,7 @@ from __future__ import annotations
 
 """
 Agent 工具服务 - AI/子Agent 工具
-包含 spawn_subagent, text_summarize, text_translate, image_generate 等
+包含 spawn_subagent, image_generate 等
 """
 
 import os
@@ -31,89 +31,6 @@ logger = logging.getLogger(__name__)
 
 class AIToolsMixin(AgentToolsServiceBase):
     """AI/子Agent 工具 Mixin"""
-
-    # ========== 文本工具（P2）==========
-
-    @tool(description="对长文本生成简洁摘要。传入需要总结的文本，返回精简后的摘要。", category="code")
-    def text_summarize(self, content: str) -> str:
-        """
-        对长文本生成简洁摘要，使用 DeepSeek。
-
-        Args:
-            content: 要总结的文本
-
-        Returns:
-            摘要文本
-        """
-        if not settings.DEEPSEEK_API_KEY:
-            return "Error: DEEPSEEK_API_KEY 未配置"
-
-        # 限制输入长度
-        if len(content) > 5000:
-            content = content[:5000] + "..."
-
-        try:
-            with httpx.Client(timeout=60.0) as client:
-                response = client.post(
-                    "https://api.deepseek.com/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {settings.DEEPSEEK_API_KEY}",
-                        "Content-Type": "application/json"
-                    },
-                    json={
-                        "model": settings.MAIN_TEXT_MODEL,
-                        "messages": [
-                            {"role": "system", "content": "你是一个文本摘要助手。请对用户提供的文本生成简洁、准确的摘要。保留关键信息和要点，去除冗余内容。摘要应简明扼要。"},
-                            {"role": "user", "content": f"请总结以下文本：\n\n{content}"}
-                        ]
-                    }
-                )
-                response.raise_for_status()
-                result = response.json()
-                summary = result.get("choices", [{}])[0].get("message", {}).get("content", "")
-                return summary.strip() or "(生成摘要失败)"
-        except Exception as e:
-            logger.error(f"[text_summarize] 摘要失败: {e}")
-            return f"Error: 摘要失败: {e}"
-
-    @tool(description="翻译文本到目标语言。默认翻译为中文。", category="code")
-    def text_translate(self, content: str, target_language: Optional[str] = "中文") -> str:
-        """
-        翻译文本到目标语言，使用 DeepSeek。
-
-        Args:
-            content: 要翻译的文本
-            target_language: 目标语言，默认"中文"
-
-        Returns:
-            翻译后的文本
-        """
-        if not settings.DEEPSEEK_API_KEY:
-            return "Error: DEEPSEEK_API_KEY 未配置"
-
-        try:
-            with httpx.Client(timeout=60.0) as client:
-                response = client.post(
-                    "https://api.deepseek.com/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {settings.DEEPSEEK_API_KEY}",
-                        "Content-Type": "application/json"
-                    },
-                    json={
-                        "model": settings.MAIN_TEXT_MODEL,
-                        "messages": [
-                            {"role": "system", "content": f"你是一个翻译助手。请将用户提供的文本翻译为{target_language}。只返回翻译结果，不要添加任何解释。"},
-                            {"role": "user", "content": content}
-                        ]
-                    }
-                )
-                response.raise_for_status()
-                result = response.json()
-                translated = result.get("choices", [{}])[0].get("message", {}).get("content", "")
-                return translated.strip() or "(翻译失败)"
-        except Exception as e:
-            logger.error(f"[text_translate] 翻译失败: {e}")
-            return f"Error: 翻译失败: {e}"
 
     @tool(description="根据提示词生成图片（文生图）。使用火山引擎 Doubao Seedream 5.0 模型。", category="code")
     def image_generate(self, prompt: str, size: Optional[str] = "2K") -> str:
@@ -156,12 +73,6 @@ class AIToolsMixin(AgentToolsServiceBase):
             logger.error(f"[image_generate] 生成失败: {e}")
             return f"Error: 图片生成失败: {e}"
 
-    # ========== 子Agent 角色列表（已禁用 2026-05-27） ==========
-
-    # @tool(description="...", category="agent")
-    # def list_subagent_roles(self) -> str:
-    #     pass
-
     # ========== 模式切换 ==========
 
     # ========== 权限工具 ==========
@@ -182,7 +93,7 @@ class AIToolsMixin(AgentToolsServiceBase):
         default_perm = self._perm_service.get_default_permission(path)
 
         if current_perm != default_perm:
-            return f"权限信息: 文件 {path} 当前权限为 {current_perm}（默认: {default_perm}）。如需修改权限，请使用 file_permission_grant。"
+            return f"权限信息: 文件 {path} 当前权限为 {current_perm}（默认: {default_perm}）。如需修改权限，请使用 request_permission。"
 
         return f"权限请求: Agent 需要访问 {path}。当前默认权限: {default_perm}。原因: {reason}"
 
@@ -377,7 +288,6 @@ class AIToolsMixin(AgentToolsServiceBase):
         max_retries: int = 0,
         include_stats: bool = False,
         summarize_output: bool = False,
-        preset_role: Optional[str] = None,  # 已弃用 2026-05-27
     ) -> str:
         """
         启动子Agent处理任务（支持视觉分析和通用任务）
@@ -389,7 +299,6 @@ class AIToolsMixin(AgentToolsServiceBase):
             image_base64: 图片Base64编码（可选）
             image_path: VFS图片路径（可选）
             custom_system_prompt: 自定义system prompt（可选）
-            preset_role: 已弃用，保留兼容
             timeout_seconds: 超时时间（秒），默认 600 秒
             max_retries: 最大重试次数，默认 0
             include_stats: 是否在返回结果中包含执行统计信息，默认 False
@@ -505,9 +414,6 @@ class AIToolsMixin(AgentToolsServiceBase):
             ]
         else:
             content = task
-
-        if preset_role:
-            pass  # preset_role 已禁用
 
         if custom_system_prompt:
             if len(custom_system_prompt) > 2000:

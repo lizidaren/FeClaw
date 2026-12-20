@@ -1118,17 +1118,14 @@ async def get_available_tools(user: User = Depends(get_current_user)):
                 {"id": "edit", "name": "编辑文件", "description": "精确替换文件中的字符串"},
                 {"id": "list_conversations", "name": "列出对话", "description": "列出历史对话"},
                 {"id": "load_conversation", "name": "加载对话", "description": "加载历史对话"},
-                {"id": "generate_summary", "name": "生成摘要", "description": "生成对话摘要"},
-                {"id": "search_sessions", "name": "搜索会话", "description": "搜索历史会话"},
-                {"id": "auto_suggest_session", "name": "自动建议", "description": "自动建议相关会话"}
+                {"id": "search_sessions", "name": "搜索会话", "description": "搜索历史会话"}
             ]
         },
         {
             "id": "subagent",
             "name": "子Agent",
             "tools": [
-                {"id": "spawn_subagent", "name": "启动子Agent", "description": "启动子 Agent 处理任务"},
-                {"id": "list_subagent_roles", "name": "列出角色", "description": "列出可用的子 Agent 角色"}
+                {"id": "spawn_subagent", "name": "启动子Agent", "description": "启动子 Agent 处理任务"}
             ]
         },
         {

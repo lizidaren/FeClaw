@@ -94,7 +94,7 @@
                             </div>
                             <div class="card-body">
                                 {% if student_verified %}
-                                <p class="text-secondary mb-md">已认证</p>
+                                <p class="text-secondary mb-md">已认证{% if student_no %} · 学号 {{ student_no }}{% endif %}</p>
                                 {% elif student_verification_status == 'pending' %}
                                 <p class="text-secondary mb-md">核验中，稍后自动重试</p>
                                 {% else %}

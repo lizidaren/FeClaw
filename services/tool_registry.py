@@ -307,11 +307,9 @@ class ToolEffectMetadata:
 # 逐个人工分类；新增工具必须在此登记，否则授权层按 unknown 拒绝执行。
 _DECLARED: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...], bool, bool]] = {
     # ── 会话 / 记忆 ────────────────────────────────────────────────────────
-    "auto_suggest_session": ((EFFECT_READ,), (CAP_SESSION_READ,), True, True),
     "list_conversations": ((EFFECT_READ,), (CAP_SESSION_READ,), True, True),
     "load_conversation": ((EFFECT_READ,), (CAP_SESSION_READ,), True, True),
     "search_sessions": ((EFFECT_READ,), (CAP_SESSION_READ,), True, True),
-    "generate_summary": ((), (CAP_LLM_COMPUTE,), True, True),
     "end_conversation": ((EFFECT_WRITE,), (CAP_SESSION_WRITE,), False, False),
     # ── 文件 / VFS ─────────────────────────────────────────────────────────
     "file_read": ((EFFECT_READ,), (CAP_FILE_READ,), True, True),
@@ -376,8 +374,6 @@ _DECLARED: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...], bool, bool]] = {
     "todo_complete": ((EFFECT_WRITE,), (CAP_FILE_WRITE,), True, True),
     "todo_list": ((EFFECT_READ,), (CAP_FILE_READ,), True, True),
     # ── 模型辅助计算（无持久副作用） ───────────────────────────────────────
-    "text_summarize": ((), (CAP_LLM_COMPUTE,), True, True),
-    "text_translate": ((), (CAP_LLM_COMPUTE,), True, True),
     "image_generate": ((), (CAP_MEDIA_GENERATE,), False, False),
     "tts": ((EFFECT_WRITE,), (CAP_MEDIA_GENERATE, CAP_FILE_WRITE), False, False),
     # ── 联网 / 知识库 ──────────────────────────────────────────────────────

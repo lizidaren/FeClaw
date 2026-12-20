@@ -1640,13 +1640,6 @@ class AgentExecutor:
         if tool_name in self.blocked_tools:
             return await finalize(f"Error: 工具 {tool_name} 已被禁用")
 
-        # list_subagent_roles 特殊处理（无参数工具，直接调用）
-        if tool_name == "list_subagent_roles":
-            try:
-                return await finalize(self.tools.list_subagent_roles())
-            except Exception as e:
-                return await finalize(f"Error: {e}")
-
         tool_entry = get_tool(tool_name)
         if not tool_entry:
             return await finalize(f"Error: 未知工具 {tool_name}")

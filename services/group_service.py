@@ -45,11 +45,8 @@ GROUP_ALLOWED_TOOLS: Set[str] = {
     "file_write", "edit",
     # 知识库
     "knowledge_search", "knowledge_get",
-    # 文本处理（无副作用）
-    "text_summarize", "text_translate", "generate_summary",
     # 会话检索（只读）
     "search_sessions", "list_conversations", "load_conversation",
-    "auto_suggest_session",
     # 分享引用解析
     "resolve_share_reference",
     # SubAgent 日志读取

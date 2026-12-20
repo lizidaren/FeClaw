@@ -44,12 +44,13 @@ import pytest
 # ⇒ normal 286 → 287；
 # 学生认证（Part 1）有意新增 POST /api/student-verification + GET
 # /api/student-verification/status ⇒ normal 287 → 289；
+# 学生认证/注册/协议/Agent 分享等页面（24 条新路由）⇒ normal 289 → 313；
 # cold 仍 17、指纹不变。这里固定的是**精确新值**，不是「任意数量都通过」。
-_NORMAL_ROUTE_COUNT = 289
+_NORMAL_ROUTE_COUNT = 313
 _COLD_ROUTE_COUNT = 17
-_NORMAL_FINGERPRINT = "25dc1a23d1b0ba11eef9217c60611febc8c767142c0762ea19c27ce0b2b785ee"
+_NORMAL_FINGERPRINT = "296cd44803db89eae5aaa63269666d239b76231ea1580d98c50581ebe10af8ac"
 _COLD_FINGERPRINT = "52d8bbb7ae0d0d02e9b2bcbe63229ffca47c06436046e243747b4a1a9b185c7f"
-_EXPECTED_TOOL_COUNT = 65
+_EXPECTED_TOOL_COUNT = 62
 
 # 纯构造参数：测试 app 的 lifespan 完全空转，不进入真实启动路径。
 _BASELINE = dict(

@@ -186,9 +186,7 @@ def test_readonly_allows_read_tools(tool_name, arguments):
 @pytest.mark.parametrize(
     "tool_name,arguments",
     [
-        ("text_summarize", {"content": "..."}),
-        ("text_translate", {"content": "..."}),
-        ("generate_summary", {"messages_json": "[]"}),
+        ("image_generate", {"prompt": "..."}),
     ],
 )
 def test_readonly_allows_declared_side_effect_free_tools(tool_name, arguments):
