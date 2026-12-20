@@ -1407,19 +1407,17 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         function _tlToolResultHtml(b) {
             const content = String(b.content || '');
             const name = String(b.name || '');
-            const preview = content || name || '（无输出）';
             const detailText = name && content ? (name + '\n' + content) : (content || name);
+            // 结果默认折叠：摘要行只留「结果」标签，点开才显示内容（避免把原始返回铺在时间线上）
             if (!detailText) {
                 return '<div class="tl-row tl-tool_result"><div class="tl-row-line">'
                     + _tlIconSvg('tool_result')
                     + '<span class="tl-label">结果</span>'
-                    + '<span class="tl-content">' + escapeHtml(_tlTruncatePreview(preview, 160)) + '</span>'
                     + '</div></div>';
             }
             return '<details class="tl-row tl-tool_result"><summary>'
                 + _tlIconSvg('tool_result')
                 + '<span class="tl-label">结果</span>'
-                + '<span class="tl-content">' + escapeHtml(_tlTruncatePreview(preview, 160)) + '</span>'
                 + '</summary><div class="tl-detail">' + escapeHtml(detailText) + '</div></details>';
         }
 
