@@ -1025,3 +1025,118 @@ def test_share_origin_allows_only_share_paths():
     for p in ("/", "/dashboard", "/login", "/api/user/me", "/api/agents", "/docs",
               "/staticX", "/api/share/referenceX"):
         assert not share_svc.is_share_origin_path_allowed(p), p
+
+
+# ── 非渲染类分享内容 COS 直连（2026-12-21）────────────────────────────────
+
+class FakeCosStorage(FakeStorage):
+    """具备预签名能力的 fake COS：记录调用顺序，便于断言「先探测再签名」。"""
+
+    def __init__(self, objects=None):
+        super().__init__(objects)
+        self.events = []
+        self.sign_calls = []
+
+    def get_object_public_url(self, key):
+        self.events.append(("public", key))
+        return f"https://fake-bucket.cos.example.com/{key}"
+
+    def generate_presigned_get_url(self, url, expired=86400, params=None):
+        self.events.append(("sign", expired, dict(params or {})))
+        self.sign_calls.append((url, expired, dict(params or {})))
+        from urllib.parse import urlencode
+        extra = ("&" + urlencode(params)) if params else ""
+        return url + f"?q-signature=fake&q-ak=fake{extra}"
+
+    def get_file_content(self, key):
+        self.events.append(("get", key))
+        return super().get_file_content(key)
+
+    def file_exists(self, key):
+        self.events.append(("exists", key))
+        return super().file_exists(key)
+
+
+@pytest.fixture()
+def cos_storage(monkeypatch):
+    storage = FakeCosStorage()
+    monkeypatch.setattr("services.file_storage.create_file_storage",
+                        lambda mode="auto": storage)
+    return storage
+
+
+class TestShareCosDirect:
+    def test_image_redirects_to_presigned_inline(self, client, db, cos_storage):
+        add_agent(db)
+        mapping = add_mapping(db, vfs_path="/workspace/pic.png")
+        cos_storage.objects[_agent_key("pic.png")] = b"\x89PNG\r\n\x1a\n"
+
+        resp = client.get(f"/s/{mapping.slug}", follow_redirects=False)
+
+        assert resp.status_code == 302, resp.text
+        loc = resp.headers["location"]
+        assert "q-signature=fake" in loc
+        assert "response-content-type=image%2Fpng" in loc
+        assert "response-content-disposition=inline" in loc
+        assert "response-cache-control=private" in loc
+        assert cos_storage.sign_calls[0][1] == 600
+        # 先探测存在，再签名；绝不读整份字节
+        kinds = [e[0] for e in cos_storage.events]
+        assert "exists" in kinds and "sign" in kinds
+        assert kinds.index("exists") < kinds.index("sign")
+        assert "get" not in kinds
+        assert resp.headers.get("cache-control") == "private, no-store"
+
+    def test_binary_attachment_redirects_with_octet_stream(self, client, db, cos_storage):
+        add_agent(db)
+        mapping = add_mapping(db, vfs_path="/workspace/report.pdf")
+        cos_storage.objects[_agent_key("report.pdf")] = b"%PDF-1.4 fake"
+
+        resp = client.get(f"/s/{mapping.slug}", follow_redirects=False)
+
+        assert resp.status_code == 302, resp.text
+        loc = resp.headers["location"]
+        assert "response-content-type=application%2Foctet-stream" in loc
+        assert "response-content-disposition=attachment" in loc
+
+    def test_missing_object_404_before_signing(self, client, db, cos_storage):
+        add_agent(db)
+        mapping = add_mapping(db, vfs_path="/workspace/gone.png")
+
+        resp = client.get(f"/s/{mapping.slug}", follow_redirects=False)
+
+        assert resp.status_code == 404
+        assert cos_storage.sign_calls == []
+
+    def test_markdown_share_page_stays_server_rendered(self, client, db, cos_storage):
+        add_agent(db)
+        mapping = add_mapping(db, vfs_path="/workspace/page.md")
+        cos_storage.objects[_agent_key("page.md")] = b"# title\n"
+
+        resp = client.get(f"/s/{mapping.slug}", follow_redirects=False)
+
+        assert resp.status_code == 200
+        assert cos_storage.sign_calls == []
+        assert "text/html" in resp.headers["content-type"]
+
+    def test_active_content_not_presigned(self, client, db, cos_storage, set_setting):
+        set_setting("SHARE_ACTIVE_ORIGIN", "https://share.example.test")
+        add_agent(db)
+        mapping = add_mapping(db, vfs_path="/workspace/page.html")
+        cos_storage.objects[_agent_key("page.html")] = b"<script>alert(1)</script>"
+
+        resp = client.get(f"/s/{mapping.slug}", follow_redirects=False)
+
+        assert resp.status_code == 302
+        assert resp.headers["location"] == f"https://share.example.test/s/{mapping.slug}"
+        assert cos_storage.sign_calls == []
+
+    def test_local_backend_keeps_inline_bytes_path(self, client, db, fake_storage):
+        add_agent(db)
+        mapping = add_mapping(db, vfs_path="/workspace/pic.png")
+        fake_storage.objects[_agent_key("pic.png")] = b"\x89PNG"
+
+        resp = client.get(f"/s/{mapping.slug}", follow_redirects=False)
+
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "image/png"

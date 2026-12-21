@@ -781,7 +781,6 @@ def confirm_share_identity(db, agent_hash: Optional[str], user_id: Optional[str]
 
 def create_share_link(
     vfs_path: str = "",
-    mode: str = "share",
     password: Optional[str] = None,
     user_id: Optional[str] = None,
     expires_hours: Optional[int] = None,
@@ -793,7 +792,6 @@ def create_share_link(
 
     Args:
         vfs_path: VFS 文件路径（如 `/workspace/output/a.md`）
-        mode: "share" 生成 token 链接（默认）；"path" 为历史兼容模式，已废弃
         password: 可选密码保护（只校验，不落明文）
         user_id: 用户 ID（owner）
         expires_hours: 过期小时数；缺省=24h；0=永久（仅 SHARE_ALLOW_PERMANENT 时生效）
@@ -806,13 +804,9 @@ def create_share_link(
     """
     from models.database import ShareMapping, SessionLocal
 
-    # 历史兼容：mode=path 只拼 URL，不落库。已废弃（URL 含明文路径，且 /share/{path}
-    # 现在必须能解码成 token），仅保留给既有调用/测试，勿在新代码使用。
-    if mode == "path":
-        logger.warning("[Share] mode='path' is deprecated and leaks the VFS path in the URL")
-        url = f"https://{_cfg('FECLAW_STATIC_DOMAIN', '')}/share/{str(vfs_path).lstrip('/')}"
-        return {"url": url, "deprecated": True}
-
+    # 已删除历史 mode="path" 分支（只拼明文路径 URL、不落库，且 /share/{token} 路由
+    # 只接受可解码的签名 token，无法解析明文路径）。路由层仍按 ShareMapping 的
+    # share_hash/slug 解析既有映射，老映射读取不受影响。
     try:
         rel_path = mapping_workspace_relpath(vfs_path)
     except ShareBoundaryError as exc:

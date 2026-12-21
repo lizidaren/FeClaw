@@ -28,7 +28,6 @@ class ShareToolsMixin(AgentToolsServiceBase):
     def create_share_link(
         self,
         path: str,
-        mode: str = "share",
         password: Optional[str] = None,
         expires_hours: int = _DEFAULT_EXPIRES_HOURS,
     ) -> str:
@@ -37,7 +36,6 @@ class ShareToolsMixin(AgentToolsServiceBase):
 
         Args:
             path: VFS文件路径，如 "workspace/output/test.2dggb"
-            mode: "share" 生成 hash 链接（推荐/默认）；"path" 为已废弃的路径映射
             password: 可选密码保护
             expires_hours: 有效期小时数，默认 24；0 表示“永久”，但只有服务端
                 显式允许（SHARE_ALLOW_PERMANENT）时才生效，否则自动降级为 24 小时
@@ -61,7 +59,6 @@ class ShareToolsMixin(AgentToolsServiceBase):
 
         result = _create_share_link(
             vfs_path=vfs_path,
-            mode=mode,
             password=password,
             user_id=self.user_id,
             expires_hours=requested_hours,

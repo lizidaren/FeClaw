@@ -136,7 +136,6 @@ class PptxToolsMixin(AgentToolsServiceBase):
                 # 这里显式传 None 表示“用服务端默认值”。
                 share_result = create_share_link(
                     vfs_path=f"/{vfs_output_path}",
-                    mode="share",
                     user_id=self.user_id,
                     expires_hours=None,
                     agent_hash=self.agent_hash,

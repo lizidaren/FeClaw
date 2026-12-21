@@ -145,37 +145,19 @@ class TestShareTokenCodec:
 
 
 # ============================================================================
-# 3. 分享链接创建测试（path 模式）
+# 3. 分享链接创建测试
 # ============================================================================
 
 class TestShareLinkCreation:
     """测试 create_share_link"""
 
-    def test_create_share_link_mode_path(self):
-        """mode=path 直接返回 URL"""
-        with patch("services.share_service.settings") as mock_settings:
-            mock_settings.FECLAW_STATIC_DOMAIN = "static.feclaw.chat"
-
-            result = create_share_link(
+    def test_create_share_link_rejects_legacy_path_mode(self):
+        """已废弃的 mode=path 分支已移除：不再接受明文路径 URL 模式"""
+        with pytest.raises(TypeError):
+            create_share_link(
                 vfs_path="/files/doc.pdf",
                 mode="path",
             )
-
-            assert result is not None
-            assert "url" in result
-            assert "/files/doc.pdf" in result["url"]
-
-    def test_create_share_link_mode_path_preserves_slash(self):
-        """mode=path 保留前导斜杠"""
-        with patch("services.share_service.settings") as mock_settings:
-            mock_settings.FECLAW_STATIC_DOMAIN = "static.feclaw.chat"
-
-            result = create_share_link(
-                vfs_path="/workspace/file.txt",
-                mode="path",
-            )
-
-            assert result["url"].startswith("https://")
 
 
 # ============================================================================

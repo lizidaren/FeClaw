@@ -655,6 +655,59 @@ def _share_content_response(content: bytes, rel_path: str, mapping, *, request: 
     )
 
 
+def _share_presigned_redirect(storage, key: str, rel_path: str, extra_headers: dict = None):
+    """分享内容走 COS 直连（302 预签名 GET）；不适用/失败返回 None 走服务端原路径。
+
+    范围（只在非渲染类文件上启用）：
+      - 可内联安全类（图片/纯文本）→ inline + 白名单 Content-Type
+      - 其余非主动内容 → attachment + application/octet-stream
+    不适用：`.md`（服务端渲染分享页）、主动内容（走独立分享域内联）。
+
+    签名前先 ``file_exists`` 探测：对象不存在 → 404（与原 ``content is None`` 语义一致），
+    避免签出一张注定 404 的 URL。TTL 600s。
+    """
+    gen = getattr(storage, "generate_presigned_get_url", None)
+    pub = getattr(storage, "get_object_public_url", None)
+    exists = getattr(storage, "file_exists", None)
+    if not (callable(gen) and callable(pub)):
+        return None
+    try:
+        import inspect as _inspect
+        params_supported = "params" in _inspect.signature(gen).parameters
+    except (TypeError, ValueError):
+        params_supported = False
+    if not params_supported:
+        return None
+
+    if callable(exists):
+        if not exists(key):
+            raise HTTPException(status_code=404, detail="文件不存在或已删除")
+
+    filename = os.path.basename(rel_path or "")
+    if share_svc.is_inline_safe(rel_path):
+        disposition = "inline"
+        ctype = _MIME_MAP.get(share_svc.file_extension(rel_path), "application/octet-stream")
+    else:
+        disposition = "attachment"
+        ctype = "application/octet-stream"
+    sign_params = {
+        "response-content-disposition": _content_disposition(disposition, filename),
+        "response-content-type": ctype,
+        "response-cache-control": "private, no-store",
+    }
+    try:
+        public_url = pub(key)
+        signed_url = gen(public_url, expired=600, params=sign_params) if public_url else ""
+    except Exception as exc:  # noqa: BLE001 - 签名失败回退服务端原路径
+        logger.warning("[Share] presign failed key=%s: %s", key, exc)
+        return None
+    if signed_url and signed_url != public_url:
+        return RedirectResponse(
+            url=signed_url, status_code=302, headers=_share_headers(extra_headers)
+        )
+    return None
+
+
 def _serve_share(mapping, request: Request, db: Session, *, slug: str = None,
                  token: str = None) -> Response:
     """统一解析出口：过期/撤销/密码/身份/路径全部 fail closed。"""
@@ -693,6 +746,16 @@ def _serve_share(mapping, request: Request, db: Session, *, slug: str = None,
 
     ident = slug or (token or "")[:12]
     storage = _storage_or_503("s", ident)
+
+    # 非渲染类文件：浏览器 ↔ COS 直连（302 预签名）—— 门禁全部在上面已通过
+    _rel = key_info.get("rel_path") or ""
+    if _rel and share_svc.file_extension(_rel) != ".md" and not share_svc.is_active_content(_rel):
+        _redirect = _share_presigned_redirect(
+            storage, key_info["key"], _rel, extra_headers=extra_headers
+        )
+        if _redirect is not None:
+            return _redirect
+
     try:
         content = storage.get_file_content(key_info["key"])
     except Exception as exc:
@@ -899,7 +962,6 @@ async def create_agent_share_api(
     _owned_agent_or_404(db, agent_hash, user.id)
     result = share_svc.create_share_link(
         vfs_path=body.path,
-        mode="share",
         password=body.password,
         user_id=str(user.id),
         expires_hours=body.expires_hours,
