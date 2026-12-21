@@ -302,14 +302,16 @@ class AgentToolsServiceBase:
             preview = preview[:-1]
 
         if log_path:
+            display_path = "/workspace/" + log_path.lstrip("/")
             hint = (
-                f"\n\n---\n[结果超过 50KB ({result_bytes} bytes)，已保存到 VFS: "
-                f"`{log_path}`，此处仅显示前 2KB 预览]\n---\n\n"
+                f"\n\n---\n[结果超过 50KB（{result_bytes} bytes）。完整内容已存成文件："
+                f"`{display_path}`（用 file_read 读取该路径即可查看全文）。"
+                f"以上仅为前 2KB 预览。]\n---\n\n"
             )
         else:
             hint = (
                 "\n\n---\n[结果超过 50KB，尝试保存到 VFS 失败，"
-                "此处仅显示前 2KB 预览]\n---\n\n"
+                "以上仅为前 2KB 预览]\n---\n\n"
             )
         return preview + hint
 

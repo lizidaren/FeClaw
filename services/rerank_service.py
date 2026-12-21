@@ -156,10 +156,9 @@ class RerankService:
             "model": DEFAULT_RERANK_MODEL,
             "query": query,
             "documents": texts,
-            "parameters": {
-                "top_n": min(top_n, len(texts)),
-                "return_documents": False,
-            },
+            # OpenAI 兼容端点（compatible-api/v1/reranks）只认顶层 top_n；
+            # 放在 parameters 里会被静默忽略，导致返回全部候选（曾致 98 条 / 129KB）。
+            "top_n": min(top_n, len(texts)),
         }
 
         headers = {
@@ -195,6 +194,9 @@ class RerankService:
                 doc = dict(documents[doc_idx])
                 doc["rerank_score"] = relevance
                 reranked.append(doc)
+
+        # 防御：即使上游忽略 top_n 也要截断
+        reranked = reranked[:top_n]
 
         logger.info(
             "Rerank: %d docs -> %d results, top score=%.4f",

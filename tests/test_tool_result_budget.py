@@ -66,6 +66,8 @@ class TestToolResultBudget:
         preview = result.split("---", 1)[0]
         assert len(preview.encode("utf-8")) <= service.TOOL_RESULT_PREVIEW_SIZE + 2
         assert log_path in result
+        assert f"/workspace/{log_path}" in result
+        assert "file_read" in result
         assert "结果超过 50KB" in result
         assert large_result not in result
 
