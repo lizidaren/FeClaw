@@ -728,7 +728,10 @@
         let lastDateKey = '';
         let isStreaming = false;
         let _composerHintTimer = null;    // U-7：空输入提示的自动隐藏定时器
-        let selectedImageBase64 = null;  // 选中的图片 base64 数据
+        let selectedImageBase64 = null;  // 选中的图片 base64 数据（本地预览 / 回退）
+        let selectedImagePath = null;    // 图片直传 VFS 后的路径（优先随请求发送）
+        let imageUploadPromise = null;   // 图片直传中的 Promise（发送前必须 await）
+        let imageUploadSeq = 0;          // 直传代次：清除/重选后作废旧上传结果
 let selectedFileName = null;     // 选中的文件名（非图片文件）
 let selectedFilePath = null;     // 上传后的 VFS 路径
 
@@ -1057,7 +1060,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             clearSelectedImage();
 
             if (file.type.startsWith('image/')) {
-                // 图片：原有流程（base64 预览 + 发送）
+                // 图片：本地 base64 预览 + 同时预签名 PUT 直传 VFS
                 if (file.size > 5 * 1024 * 1024) {
                     alert('图片大小不能超过 5MB');
                     return;
@@ -1070,6 +1073,16 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     updateSendButtonState();
                 };
                 reader.readAsDataURL(file);
+                // 直传路径：workspace/images/web_<ts>_<4位随机>.<ext>
+                const mimeToExt = {
+                    'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg',
+                    'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp'
+                };
+                const ext = mimeToExt[String(file.type || '').toLowerCase()] || 'png';
+                const rand = String(Math.floor(Math.random() * 10000)).padStart(4, '0');
+                const imagePath = 'workspace/images/web_' + Date.now() + '_' + rand + '.' + ext;
+                const seq = imageUploadSeq;
+                imageUploadPromise = uploadImageToVFS(file, imagePath, seq);
             } else {
                 // 非图片文件：上传到 VFS
                 if (file.size > 50 * 1024 * 1024) {
@@ -1080,12 +1093,79 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
-        // 上传文件到 Agent VFS
+        // 图片预签名 PUT 直传 VFS（失败返回 null ⇒ 发送时回退 base64）
+        async function uploadImageToVFS(file, path, seq) {
+            try {
+                const signedResp = await fetch('/api/file/signed-url?agent_hash=' + encodeURIComponent(AGENT_HASH), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ path: path, operation: 'upload' })
+                });
+                if (!signedResp.ok) throw new Error('signed-url HTTP ' + signedResp.status);
+                const data = await signedResp.json();
+                if (!data || !data.url) throw new Error('signed-url missing url');
+                const putResp = await fetch(data.url, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+                    body: file
+                });
+                if (!putResp.ok) throw new Error('PUT HTTP ' + putResp.status);
+                if (seq === imageUploadSeq) selectedImagePath = path;
+                return path;
+            } catch (e) {
+                if (seq === imageUploadSeq) selectedImagePath = null;
+                return null;
+            }
+        }
+
+        // 上传文件到 Agent VFS：优先预签名直传 COS，失败回退旧 multipart 流程
+        function _applySelectedFile(file, path) {
+            selectedFileName = file.name;
+            selectedFilePath = path;
+            // 显示文件名称在预览区
+            document.getElementById('imagePreview').style.display = 'none';
+            document.getElementById('filePreviewName').textContent = file.name;
+            document.getElementById('imagePreviewArea').style.display = 'block';
+            updateSendButtonState();
+        }
+
         async function uploadFileToVFS(file) {
+            const path = 'uploads/' + file.name;
+            try {
+                // 1) 获取预签名 PUT URL
+                const signedResp = await fetch('/api/file/signed-url?agent_hash=' + encodeURIComponent(AGENT_HASH), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ path: path, operation: 'upload' })
+                });
+                if (!signedResp.ok) throw new Error('signed-url HTTP ' + signedResp.status);
+                const data = await signedResp.json();
+                if (!data || !data.url) throw new Error('signed-url missing url');
+                // 2) 浏览器直传 COS
+                const putResp = await fetch(data.url, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+                    body: file
+                });
+                if (!putResp.ok) throw new Error('PUT HTTP ' + putResp.status);
+                // 3) 通知后端确认落盘并触发索引
+                const finResp = await fetch('/api/file/finalize-upload?agent_hash=' + encodeURIComponent(AGENT_HASH), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ path: path })
+                });
+                if (!finResp.ok) throw new Error('finalize HTTP ' + finResp.status);
+                _applySelectedFile(file, path);
+            } catch (e) {
+                // 4) 任一步失败 → 回退旧的经后端 multipart 上传（本地/兼容），只回退一次
+                await uploadFileToVFSMultipart(file, path);
+            }
+        }
+
+        // 旧上传流程（本地存储 / 直传不可用时回退）
+        async function uploadFileToVFSMultipart(file, path) {
             const formData = new FormData();
             formData.append('file', file);
-            const path = 'uploads/' + file.name;
-
             try {
                 const resp = await fetch('/api/file/upload?path=' + encodeURIComponent(path), {
                     method: 'POST',
@@ -1096,13 +1176,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     alert('上传失败: ' + err);
                     return;
                 }
-                selectedFileName = file.name;
-                selectedFilePath = path;
-                // 显示文件名称在预览区
-                document.getElementById('imagePreview').style.display = 'none';
-                document.getElementById('filePreviewName').textContent = file.name;
-                document.getElementById('imagePreviewArea').style.display = 'block';
-                updateSendButtonState();
+                _applySelectedFile(file, path);
             } catch (e) {
                 alert('上传失败: ' + e.message);
             }
@@ -1111,6 +1185,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         // 清除选中的图片/文件
         function clearSelectedImage() {
             selectedImageBase64 = null;
+            selectedImagePath = null;
+            imageUploadPromise = null;
+            imageUploadSeq++;
             selectedFileName = null;
             selectedFilePath = null;
             document.getElementById('imagePreviewArea').style.display = 'none';
@@ -2038,10 +2115,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // WebSocket 发送消息（使用持久连接）
         async function sendMessageWS() {
+            // 图片直传还在进行：等它结束，避免发出空路径
+            if (imageUploadPromise) {
+                try { await imageUploadPromise; } catch (e) {}
+            }
             const input = document.getElementById('inputField');
             const content = input.value.trim();
 
-            if ((!content && !selectedImageBase64 && !selectedFilePath) || isStreaming) return;
+            if ((!content && !selectedImageBase64 && !selectedImagePath && !selectedFilePath) || isStreaming) return;
 
             // 如果有文件但没有文字，自动添加提示
             const msgContent = (!content && selectedFilePath) ? '请查看并处理这个文件：' + selectedFileName : content;
@@ -2051,10 +2132,10 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             input.style.height = 'auto';
             stickToBottom = true;
 
-            // 显示用户消息
+            // 显示用户消息（气泡预览用本地 base64）
             appendMessage('user', msgContent, false, selectedImageBase64, selectedFileName);
 
-            const imageData = selectedImageBase64;
+            const imageData = selectedImagePath || selectedImageBase64;
             const fileDataPath = selectedFilePath;
             const fileDataName = selectedFileName;
             clearSelectedImage();
@@ -3161,7 +3242,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 agentHash: AGENT_HASH,
                 sessionId: currentSessionId,
                 content: content || '',
-                imageUrl: selectedImageBase64,
+                imageUrl: selectedImagePath || selectedImageBase64,
                 filePath: selectedFilePath,
                 fileName: selectedFileName,
                 transport: 'sse'
@@ -3174,14 +3255,19 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 return sendMessageWS();
             }
 
+            // 图片直传还在进行：等它结束，再决定传 VFS 路径还是回退 base64
+            if (imageUploadPromise) {
+                try { await imageUploadPromise; } catch (e) {}
+            }
+
             const input = document.getElementById('inputField');
             const content = input.value.trim();
 
-            console.log('[sendMessage] content:', content, 'image:', selectedImageBase64 ? 'yes' : 'no', 'file:', selectedFileName, 'isStreaming:', isStreaming);
+            console.log('[sendMessage] content:', content, 'image:', (selectedImagePath || selectedImageBase64) ? 'yes' : 'no', 'file:', selectedFileName, 'isStreaming:', isStreaming);
 
             // U-7：空输入不能「点了没反应」。按钮已置灰；键盘回车 / 程序化调用
             // 走到这里时给一条明确提示，绝不静默返回。
-            if ((!content && !selectedImageBase64 && !selectedFilePath) || isStreaming) {
+            if ((!content && !selectedImageBase64 && !selectedImagePath && !selectedFilePath) || isStreaming) {
                 if (!isStreaming) showComposerHint('请输入内容');
                 return;
             }
@@ -3206,10 +3292,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             // N-1：同一条内容还在补发队列里时，先触发补发而不是再发一遍；
             // 否则即时发送 + 队列补发会让同一条消息入库两次。
+            const _effectiveImageUrl = selectedImagePath || selectedImageBase64 || null;
             const duplicateQueued = offlineOutbox.some(function (it) {
                 return !it.failed
                     && String((it.turn && it.turn.content) || '').trim() === msgContent.trim()
-                    && (it.turn.image_url || null) === (selectedImageBase64 || null)
+                    && (it.turn.image_url || null) === _effectiveImageUrl
                     && (it.turn.file_path || null) === (selectedFilePath || null);
             });
             if (duplicateQueued) {
@@ -3226,8 +3313,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             // 显示用户消息（如果有图片，显示图片预览）
             const userMessageEl = appendMessage('user', msgContent, false, selectedImageBase64, selectedFileName);
 
-            // 保存数据用于发送
-            const imageData = selectedImageBase64;
+            // 保存数据用于发送（优先 VFS 路径，离线队列也因此更小）
+            const imageData = selectedImagePath || selectedImageBase64;
             const fileDataPath = selectedFilePath;
             const fileDataName = selectedFileName;
 
@@ -3602,7 +3689,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         function hasComposerContent() {
             const input = document.getElementById('inputField');
             const text = input ? String(input.value || '').trim() : '';
-            return !!(text || selectedImageBase64 || selectedFilePath);
+            return !!(text || selectedImageBase64 || selectedImagePath || selectedFilePath);
         }
 
         function updateSendButtonState() {

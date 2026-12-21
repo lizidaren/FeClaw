@@ -21,7 +21,7 @@ from config import settings
 from fastapi import APIRouter, Request, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func
 import os
 import base64
@@ -1178,9 +1178,6 @@ async def get_file_raw(
         )
 
     full_path = _vfs_path(agent_hash, path)
-    content = s().get_file_content(full_path)
-    if content is None:
-        raise HTTPException(status_code=404, detail="File not found")
     import mimetypes
     from urllib.parse import quote as _quote
     mime_type, _ = mimetypes.guess_type(path)
@@ -1191,7 +1188,63 @@ async def get_file_raw(
     # 下载（attachment + 降级 octet-stream），并统一加 nosniff 防 MIME 嗅探。
     _ACTIVE_MIMES = {"text/html", "image/svg+xml", "application/xhtml+xml",
                      "text/xml", "application/xml"}
-    if (mime_type or "") in _ACTIVE_MIMES:
+    is_active_mime = (mime_type or "") in _ACTIVE_MIMES
+
+    storage = s()
+    # 浏览器 ↔ COS 直连：后端支持预签名时，302 到预签名 GET，不再把整份文件
+    # 经后端中转（LocalStorage 无预签名能力 ⇒ 逐字走原流式返回）。
+    #
+    # 主动内容（html/svg/xml）不再单独中转：把 response-content-disposition=
+    # attachment 与 response-content-type=application/octet-stream 签进预签名 URL
+    # （response-* 参数会被 COS 写进响应头），效果同原字节分支的强制下载；
+    # 若存储后端的预签名实现不支持 params，则退回原流式返回（绝不裸 302 内联）。
+    if hasattr(storage, "generate_presigned_get_url") and hasattr(storage, "get_object_public_url"):
+        sign_params = None
+        can_presign = True
+        if is_active_mime:
+            try:
+                import inspect as _inspect
+                _params = _inspect.signature(storage.generate_presigned_get_url).parameters
+            except (TypeError, ValueError):
+                _params = {}
+            if "params" in _params:
+                sign_params = {
+                    "response-content-disposition":
+                        f"attachment; filename*=UTF-8''{_quote(_fname)}",
+                    "response-content-type": "application/octet-stream",
+                }
+            else:
+                # 不支持 response-* 参数的后端：主动内容绝不能裸 302 内联
+                can_presign = False
+        if can_presign:
+            try:
+                public_url = storage.get_object_public_url(full_path)
+                if public_url:
+                    signed_url = (
+                        storage.generate_presigned_get_url(public_url, expired=3600,
+                                                           params=sign_params)
+                        if sign_params else
+                        storage.generate_presigned_get_url(public_url, expired=3600)
+                    )
+                else:
+                    signed_url = ""
+            except Exception as exc:  # noqa: BLE001 - 签名失败必须回退流式返回，不 500
+                logger.warning("[File] 预签名 GET 生成失败 path=%s: %s", path, exc)
+                signed_url = ""
+            # CosStorage 生成失败时返回原 public_url 兜底：与 public_url 相同说明
+            # 并未真正签名，不能当作直连地址 302。
+            if signed_url and signed_url != public_url:
+                return RedirectResponse(
+                    url=signed_url,
+                    status_code=302,
+                    headers={"Cache-Control": "private, max-age=300"},
+                )
+
+    content = storage.get_file_content(full_path)
+    if content is None:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    if is_active_mime:
         return FastAPIResponse(
             content=content,
             media_type="application/octet-stream",
@@ -2141,6 +2194,36 @@ async def upload_file_vfs(
     s().upload_file(content, full_path)
     result = {"status": "success", "path": path, "size": len(content)}
     index_info = await _schedule_vfs_index(agent_hash, path)
+    if index_info:
+        result["index"] = index_info
+    return result
+
+
+class FinalizeUploadRequest(PydanticModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+
+
+@router.post("/api/file/finalize-upload")
+async def finalize_upload(
+    body: FinalizeUploadRequest,
+    request: Request,
+    agent_hash: str = Depends(get_authorized_agent_hash),
+    _csrf: None = Depends(csrf_protect),
+):
+    """直传 COS 完成后的收尾端点：确认对象已落盘并触发向量索引。
+
+    前端用 ``/api/file/signed-url`` 拿预签名 PUT 直传 COS 后调用本接口；
+    本接口不重新上传、不改内容，只做路径校验 + 存在性检查 + 索引。
+    """
+    if not body.path or body.path.endswith("/"):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    full_path = _assert_writable_vfs_path(agent_hash, body.path)
+    if not s().file_exists(full_path):
+        raise HTTPException(status_code=404, detail="File not found")
+    result = {"status": "success", "path": body.path}
+    index_info = await _schedule_vfs_index(agent_hash, body.path)
     if index_info:
         result["index"] = index_info
     return result

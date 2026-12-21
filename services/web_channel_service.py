@@ -276,6 +276,27 @@ async def _download_and_save_image_to_vfs(image_url: str, user_id: int, agent_ha
         return None, None
 
     try:
+        # 前端预签名 PUT 直传：image_url 本身已是 VFS 里的 workspace/images/ 路径。
+        # 不重新保存、不做去重 —— 对象已在存储中，只读回字节供视觉/描述使用。
+        _vfs_raw = str(image_url).strip()
+        _vfs_rel = _vfs_raw.lstrip('/')
+        if _vfs_rel.startswith('workspace/images/'):
+            if '..' in _vfs_rel:
+                logger.warning(f"[FeClaw] Reject VFS image path with traversal: {image_url!r}")
+                return None, None
+            vfs_path = '/' + _vfs_rel
+            storage = _create_image_storage()
+            if agent_hash:
+                abs_key = f"feclaw/agents/{agent_hash}/{vfs_path.lstrip('/')}"
+            else:
+                abs_key = f"feclaw/user_workspaces/{user_id}/{vfs_path.lstrip('/')}"
+            image_bytes = storage.get_file_content(abs_key)
+            if image_bytes is None:
+                logger.warning(f"[FeClaw] Direct-uploaded image not found in VFS: {vfs_path}")
+                return None, None
+            logger.info(f"[FeClaw] Reusing direct-uploaded VFS image: {vfs_path}")
+            return vfs_path, image_bytes
+
         # 处理 data URI 或直接 URL
         if image_url.startswith('data:'):
             # data:image/png;base64,... 格式

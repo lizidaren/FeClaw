@@ -293,13 +293,16 @@ class CosStorage(FileStorage):
         """Build the public COS URL for an object key."""
         return f"https://{settings.TENCENT_COS_BUCKET}.cos.{settings.TENCENT_COS_REGION}.myqcloud.com/{key}"
 
-    def generate_presigned_get_url(self, url: str, expired: int = 86400) -> str:
+    def generate_presigned_get_url(self, url: str, expired: int = 86400,
+                                   params: Optional[dict] = None) -> str:
         """
         生成预签名下载URL（用于显示图片）
 
         Args:
             url: 图片URL
             expired: 有效期（秒）
+            params: 可选，签入签名的 response-* 参数（如
+                ``response-content-disposition`` / ``response-content-type``）。
 
         Returns:
             预签名下载URL
@@ -308,12 +311,13 @@ class CosStorage(FileStorage):
             # 从URL中提取key
             key = url.split(f'/{settings.TENCENT_COS_BUCKET}.cos.{settings.TENCENT_COS_REGION}.myqcloud.com/')[-1]
 
-            # 生成预签名GET URL
+            # 生成预签名GET URL（params 会先参与签名，再拼到 query 上）
             presigned_url = self.client.get_presigned_url(
                 Method='GET',
                 Bucket=settings.TENCENT_COS_BUCKET,
                 Key=key,
-                Expired=expired
+                Expired=expired,
+                Params=dict(params or {}),
             )
 
             return presigned_url
