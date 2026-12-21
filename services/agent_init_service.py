@@ -175,7 +175,7 @@ class AgentInitService:
         "bash", "web_search", "spawn_subagent",
         "create_share_link", "list_share_links", "revoke_share_link", "edit", "list_conversations",
         "load_conversation", "create_cron_job", "generate_totp",
-        "python_background", "python_task_list", "python_task_output",
+        "python_background", "python_task_list", "python_task_stop", "python_task_output",
         "get_group_history", "knowledge_search", "knowledge_get", "render_ui",
     )
 

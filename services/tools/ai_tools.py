@@ -281,7 +281,6 @@ class AIToolsMixin(AgentToolsServiceBase):
         model: str,
         reasoning_effort: str,
         task: str,
-        image_base64: Optional[str] = None,
         image_path: Optional[str] = None,
         custom_system_prompt: Optional[str] = None,
         timeout_seconds: Optional[int] = None,
@@ -296,7 +295,6 @@ class AIToolsMixin(AgentToolsServiceBase):
             model: 模型名称
             reasoning_effort: 深度思考强度
             task: 任务描述
-            image_base64: 图片Base64编码（可选）
             image_path: VFS图片路径（可选）
             custom_system_prompt: 自定义system prompt（可选）
             timeout_seconds: 超时时间（秒），默认 600 秒
@@ -376,7 +374,7 @@ class AIToolsMixin(AgentToolsServiceBase):
                 f.write(f"\n=== {datetime.now().isoformat()} [{call_id}] ===\n")
                 f.write(f"model={model}, reasoning_effort={reasoning_effort}\n")
                 f.write(f"task={task[:100]}...\n")
-                f.write(f"image_path={image_path}, image_base64={image_base64 is not None}\n")
+                f.write(f"image_path={image_path}\n")
         except Exception as e:
             logger.debug(f"[Subagent] Debug trace dump failed: {e}")
 
@@ -386,7 +384,8 @@ class AIToolsMixin(AgentToolsServiceBase):
             logger.debug(line.strip())
         logger.debug("==================")
 
-        if image_path and not image_base64:
+        image_base64 = None
+        if image_path:
             normalized = image_path if image_path.startswith("/") else f"/{image_path}"
             cos_key = f"{settings.STORAGE_PREFIX}agents/{self.agent_hash}{normalized}"
             try:

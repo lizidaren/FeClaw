@@ -1330,25 +1330,13 @@ class ChatService:
         if local_skills and len(local_skills) > 50:
             parts.append(f"【个人技能】\n{local_skills}")
 
-        # 知识库 RAG：搜索相关 VFS 索引内容（静默失败，不阻塞主流程）
-        try:
-            from services.vector_search_service import VectorSearchService
-            vs = VectorSearchService(agent_hash=self.agent_hash)
-            # 使用空查询搜索最近索引的内容（最多 3 条）
-            rag_results = await vs.search("", top_k=3)
-            if rag_results:
-                rag_lines = ["【知识库参考】", "以下内容来自您之前创建的文件："]
-                for r in rag_results:
-                    meta = r.get("metadata", {})
-                    fp = meta.get("file_path", r.get("key", ""))
-                    text = meta.get("text", "")[:200]
-                    score = r.get("score", 0)
-                    if score > 0.3:  # 相关性阈值
-                        rag_lines.append(f"- {fp}: {text}")
-                if len(rag_lines) > 2:
-                    parts.append("\n".join(rag_lines))
-        except Exception as e:
-            logger.debug(f"[ChatService] RAG search skipped: {e}")
+        # 说明：此处原有一段每轮系统提示都会执行的 `vs.search("", top_k=3)`
+        # （试图用空查询拿“最近索引内容”并拼成【知识库参考】）。`search()` 会先调用
+        # `embed(query)`，空查询既产生一次无意义的 embedding 网络调用（每轮都白调、
+        # 离线时还可能拖慢系统提示构建），返回的相似度分数对空查询也没有意义。
+        # 在 VectorSearchService 提供不依赖 embedding 的“最近索引”能力之前直接移除，
+        # 保证每轮系统提示构建不产生任何 embedding 调用。知识库工具
+        # （knowledge_search / knowledge_get）仍负责按需检索。
 
         # BOOTSTRAP.md 初始化引导（存在时注入，不存在则忽略）
         if bootstrap_content:

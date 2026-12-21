@@ -28,7 +28,7 @@
 
 **spawn_subagent 参数示例**：
 ```
-model="doubao-seed-2-0-pro-260215"
+model="doubao-seed-2.0-lite"
 reasoning_effort="high"
 task="分析图片中的数学内容。如果是2D图形（如函数、平面几何）用2D命令描述，如果是3D图形（如立体几何）用3D命令描述。只返回GeoGebra命令（每行一条，如 A=(0,0,0), Segment(A,B)），不要返回其他内容。"
 image_path="用户消息中「图片路径:」后面标注的路径，原样复制到这里"
