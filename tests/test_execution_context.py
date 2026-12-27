@@ -59,7 +59,12 @@ def test_restricted_mode_allows_write_but_not_execute_or_publish():
     assert authorize_tool(ctx, "file_write", {"path": "workspace/a.md"}).allowed is True
     denied_exec = authorize_tool(ctx, "bash", {"command": "id"})
     assert denied_exec.allowed is False
-    assert "execute" in denied_exec.denied_effects
+    # python_task_* 已移除后 restricted 能力集不再包含 sandbox.execute，
+    # 因此拒绝原因可能是能力缺失或 effects 越权；两者都表示执行被拒绝。
+    assert (
+        "execute" in denied_exec.denied_effects
+        or "sandbox.execute" in denied_exec.missing_capabilities
+    )
     assert authorize_tool(ctx, "create_post", {"content": "x"}).allowed is False
     assert authorize_tool(ctx, "create_cron_job", {"content": "x"}).allowed is False
 

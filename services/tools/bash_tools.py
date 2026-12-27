@@ -24,10 +24,41 @@ class BashToolsMixin(AgentToolsServiceBase):
 
     # ========== Bash 工具 ==========
 
-    @tool(description='执行 bash 命令。在 bwrap 沙箱中执行，支持任意 shell 命令，包括 python3 / python3.12 / pip 等。可访问 /workspace/（Agent 工作区）和 /uploads/ 等目录。Python 代码推荐用 -c "code" 或 script.py 方式执行。', category="code")
-    async def bash(self, command: str) -> str:
-        """执行 bash 命令（委托给 VirtualFileSystem 或 Python 沙箱）"""
+    @tool(
+        description=(
+            '在一个隔离的 Linux 沙箱中执行 bash 命令（每个 agent 有自己的持久工作机）。'
+            '可访问 /workspace/（持久工作区，挂载 COS，跨会话保留）和 /uploads/ 等目录；'
+            '支持任意 shell 命令，包括 python3 / python3.12 / pip 等。'
+            'Python 代码推荐用 -c "code" 或 script.py 方式执行。'
+            'background=true 时在后台运行命令，返回 pid 与日志路径（仅 AGSX 后端可用）。'
+        ),
+        category="code",
+    )
+    async def bash(self, command: str, background: bool = False) -> str:
+        """执行 bash 命令（AGSX 优先，回退 VirtualFileSystem / Python 沙箱）"""
         stripped = command.strip()
+
+        # FeHub 命令（fe init / fe vcs / fe publish）
+        if stripped.startswith("fe "):
+            return await self._handle_fe_command(stripped)
+
+        # AGSX 远程沙箱（主路径）：返回 None 表示回退本地 bwrap/VFS 路径
+        from config import settings
+        if getattr(settings, "SANDBOX_BACKEND", "bwrap") == "agsx":
+            from services.agsx_sandbox import get_agsx_service
+            result = await asyncio.to_thread(
+                get_agsx_service().run,
+                self.agent_hash,
+                stripped,
+                background=background,
+            )
+            if result is not None:
+                return self._format_agsx_result(stripped, result)
+            if background:
+                return "Error: 后台执行只在 AGSX 沙箱可用（AGSX 当前不可用，已回退本地执行环境）"
+            # 继续走现有本地执行逻辑
+        elif background:
+            return "Error: 后台执行只在 AGSX 沙箱可用"
 
         # Python 命令路由到沙箱执行
         py_prefixes = ("python3 ", "python ", "python3.12 ")
@@ -37,10 +68,6 @@ class BashToolsMixin(AgentToolsServiceBase):
         # 检测包含 python3/python 的复合命令
         if any(c in stripped for c in (" python3 ", " python ", " python3.12 ")):
             return await self._exec_python_compound(stripped)
-
-        # FeHub 命令（fe init / fe vcs / fe publish）
-        if stripped.startswith("fe "):
-            return await self._handle_fe_command(stripped)
 
         # FUSE 模式：用 sandbox 的真实 bash 执行
         from services.vfs_fuse_daemon import check_fuse_available
@@ -241,6 +268,7 @@ class BashToolsMixin(AgentToolsServiceBase):
         result = self._sandbox.exec_command(
             f"/bin/bash -c {shlex.quote(command)}",
             timeout=30,
+            cwd="/workspace",
         )
         output = ""
         if result.stdout:
@@ -251,62 +279,16 @@ class BashToolsMixin(AgentToolsServiceBase):
             output += "\n[执行超时]"
         return self._hint_binary_file(command, output if output else "(no output)")
 
-    # ========== 后台 Python 任务 ==========
-
-    @tool(description="在后台持续运行 Python 代码，返回 task_id", category="code")
-    def python_background(self, code: str, name: str = None, port: int = None) -> str:
-        """在后台持续运行 Python 代码"""
-        if not hasattr(self, "_sandbox"):
-            try:
-                from services.wasm_python import WasmPythonSandbox
-                self._sandbox = WasmPythonSandbox(self._vfs, self.user_id)
-            except Exception:
-                from services.sandbox_manager import SandboxManager
-                self._sandbox = SandboxManager(self._vfs, self.user_id)
-
-        task_id = self._sandbox.start_background(code, name, port)
-        if task_id.startswith("Error:"):
-            return task_id
-
-        return f"OK: 后台任务已启动，task_id={task_id}"
-
-    @tool(description="列出所有后台 Python 任务", category="code")
-    def python_task_list(self) -> str:
-        """列出所有后台 Python 任务"""
-        if not hasattr(self, "_sandbox"):
-            return "(无后台任务)"
-
-        tasks = self._sandbox.list_background_tasks()
-        if not tasks:
-            return "(无后台任务)"
-
-        lines = []
-        for task in tasks:
-            status = "运行中" if task["running"] else f"已结束(退出码:{task['exit_code']})"
-            port_info = f", 端口:{task['port']}" if task["port"] else ""
-            lines.append(f"[{task['task_id']}] {task['name']} - {status}{port_info}")
-
-        return "\n".join(lines)
-
-    @tool(description="停止后台 Python 任务", category="code")
-    def python_task_stop(self, task_id: str) -> str:
-        """停止后台任务"""
-        if not hasattr(self, "_sandbox"):
-            return "Error: 沙箱未初始化"
-
-        success = self._sandbox.stop_background(task_id)
-        if success:
-            return f"OK: 已停止任务 {task_id}"
-        return f"Error: 停止任务失败或任务不存在"
-
-    @tool(description="获取后台 Python 任务的输出", category="code")
-    def python_task_output(self, task_id: str, lines: int = 50) -> str:
-        """获取后台任务输出"""
-        if not hasattr(self, "_sandbox"):
-            return "Error: 沙箱未初始化"
-
-        output = self._sandbox.get_task_output(task_id, lines)
-        return output if output else "(无输出)"
+    def _format_agsx_result(self, command: str, result) -> str:
+        """把 AgsxResult 拼成与 _exec_bash_in_sandbox 一致的文本输出。"""
+        output = ""
+        if result.stdout:
+            output += result.stdout
+        if result.stderr:
+            output += ("\n" if output else "") + f"[stderr] {result.stderr}"
+        if result.timed_out:
+            output += "\n[执行超时]"
+        return self._hint_binary_file(command, output if output else "(no output)")
 
     # ========== FeHub 命令处理 ==========
 

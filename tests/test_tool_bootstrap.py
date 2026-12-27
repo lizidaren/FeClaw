@@ -18,7 +18,8 @@ R1a — 确定性 builtin 工具 bootstrap（tests/test_tool_bootstrap.py）
 import main
 from services.tool_registry import TOOL_REGISTRY
 
-EXPECTED_TOOL_COUNT = 62  # eb6ebd7 基线 63；2026-12-20 清理 4 个僵尸/冗余工具后 -4（另 +3 为新工具）
+EXPECTED_TOOL_COUNT = 58  # eb6ebd7 基线 63；2026-12-20 清理 4 个僵尸/冗余工具后 -4（另 +3 为新工具）；
+# 2026-12-23 AGSX 沙箱主路径：删除 python_background/python_task_list/python_task_stop/python_task_output → -4
 
 _BASELINE = dict(
     expose_docs=False,

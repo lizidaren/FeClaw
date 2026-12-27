@@ -312,13 +312,13 @@ SUBAGENT_PERMISSION_SETS = {
         "blocked": [
             "spawn_subagent", "end_conversation", "create_cron_job",
             "schedule_reminder", "file_write", "file_delete",
-            "file_append", "edit", "bash", "python_background",
+            "file_append", "edit", "bash",
         ]
     },
     SubagentPermission.STANDARD: {
         "blocked": [
             "spawn_subagent", "end_conversation", "create_cron_job",
-            "schedule_reminder", "bash", "python_background",
+            "schedule_reminder", "bash",
         ]
     },
     SubagentPermission.FULL: {

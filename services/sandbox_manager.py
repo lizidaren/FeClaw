@@ -661,36 +661,48 @@ class SandboxManager:
         finally:
             _global_concurrency_limiter.release(sandbox_id)
 
-    def _get_fuse_bind_source(self) -> str:
-        """获取 FUSE bind mount 源路径
-
-        优先使用 sandbox 专属 FUSE（其根直接包含 workspace/config/public）。
-        回退到全局 FUSE（带完整路径）。
-        """
-        # 优先使用 sandbox 专属 FUSE
+    def _get_fuse_root_dir(self) -> str:
+        """FUSE 挂载根目录（sandbox 专属优先，否则全局）"""
         if hasattr(self, '_fuse_mount_dir') and self._fuse_mount_dir:
-            return self._fuse_mount_dir  # sandbox FUSE 根直接作为 /workspace
+            return self._fuse_mount_dir
+        return settings.FUSE_MOUNT_DIR
+
+    def _get_fuse_bind_source(self) -> str:
+        """获取沙箱 /workspace 的 bind mount 源路径（即 VFS /workspace）
+
+        VFS 根是 /（= COS feclaw/agents/<hash>/），/workspace 只是根下的普通
+        一级目录。因此 bind 源必须是 FUSE 里的 workspace 子目录，而不是 FUSE
+        根 —— 绑根会把 /workspace 变成 FUSE 根（里面再套一层 workspace/）。
+        """
+        # 优先使用 sandbox 专属 FUSE（其根下包含 workspace/ agent/ config/ public/）
+        if hasattr(self, '_fuse_mount_dir') and self._fuse_mount_dir:
+            if self.agent_hash:
+                return os.path.join(self._fuse_mount_dir, "workspace")
+            safe_uid = re.sub(r'[^a-zA-Z0-9\-_]', '_', str(self.user_id))
+            return os.path.join(self._fuse_mount_dir, "user_workspaces", safe_uid, "workspace")
         # 回退：使用全局 FUSE（带了完整路径）
         if self.agent_hash:
             if not re.match(r'^[a-f0-9\-]+$', self.agent_hash):
                 logger.error(f"Invalid agent_hash: {self.agent_hash}")
-                return settings.FUSE_MOUNT_DIR  # fallback to safe path
+                # 无法给出安全的 workspace 路径：返回空串（绝不返回 FUSE 根，
+                # 那会引入 workspace/workspace 双层嵌套），由调用方按不可用处理
+                return ""
             return f"{settings.FUSE_MOUNT_DIR}/agents/{self.agent_hash}/workspace"
         else:
             safe_uid = re.sub(r'[^a-zA-Z0-9\-_]', '_', str(self.user_id))
             return f"{settings.FUSE_MOUNT_DIR}/user_workspaces/{safe_uid}/workspace"
 
     def _is_fuse_ready(self) -> bool:
-        """检查 FUSE 是否实际已挂载且可用（检查关键子目录是否存在）"""
+        """检查 FUSE 是否实际已挂载且可用（检查 FUSE 根的关键子目录是否存在）"""
         if not settings.FUSE_ENABLED:
             return False
         if not _check_fuse_cached():
             return False
         try:
-            mount_dir = self._get_fuse_bind_source()
-            if os.path.isdir(mount_dir):
-                items = os.listdir(mount_dir)
-                if any(d in items for d in ("agents", "config", "public", "user_workspaces")):
+            root = self._get_fuse_root_dir()
+            if os.path.isdir(root):
+                items = os.listdir(root)
+                if any(d in items for d in ("agents", "config", "public", "user_workspaces", "workspace")):
                     return True
         except Exception:
             pass
@@ -927,11 +939,20 @@ class SandboxManager:
     SECCOMP_ENFORCER_PATH = "/usr/local/libexec/feclaw/seccomp-enforcer"
 
     def _init_seccomp_bpf_file(self):
-        """确保 seccomp BPF 文件存在"""
-        if not os.path.exists(self.BWRAP_BPF_PATH):
-            os.makedirs(os.path.dirname(self.BWRAP_BPF_PATH), exist_ok=True)
-            with open(self.BWRAP_BPF_PATH, "wb") as f:
-                f.write(_SECCOMP_BPF)
+        """确保 seccomp BPF 文件存在且与当前白名单一致（内容变了原子替换）。"""
+        if not _SECCOMP_BPF:
+            return
+        try:
+            with open(self.BWRAP_BPF_PATH, "rb") as f:
+                if f.read() == _SECCOMP_BPF:
+                    return
+        except OSError:
+            pass
+        os.makedirs(os.path.dirname(self.BWRAP_BPF_PATH), exist_ok=True)
+        tmp = f"{self.BWRAP_BPF_PATH}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(_SECCOMP_BPF)
+        os.replace(tmp, self.BWRAP_BPF_PATH)
 
     # ========================================================================
     # bubblewrap 命令构建
@@ -1022,8 +1043,21 @@ class SandboxManager:
 
         if self._is_fuse_ready():
             self._ensure_sandbox_fuse()
-            opts += ["--bind", self._get_fuse_bind_source(), "/workspace"]
-            # FECLAW_USE_FUSE 改由 _build_sandbox_env() 统一注入（env -i 白名单）
+            bind_src = self._get_fuse_bind_source()
+            # bind 源是 FUSE 里的 workspace 子目录（不是 FUSE 根）；sandbox 专属
+            # FUSE 刚启动时挂载可能尚未完成，短暂等待 workspace 条目出现
+            for _ in range(10):
+                if bind_src and os.path.isdir(bind_src):
+                    break
+                time.sleep(0.05)
+            if bind_src and os.path.isdir(bind_src):
+                opts += ["--bind", bind_src, "/workspace"]
+                # FECLAW_USE_FUSE 改由 _build_sandbox_env() 统一注入（env -i 白名单）
+            else:
+                logger.warning(
+                    f"[Sandbox] FUSE 工作区目录不可用（{bind_src!r}），回退 UDS 绑定"
+                )
+                opts += _vfs_uds_bind_opts()
         else:
             # 非 FUSE 模式：把同进程 VFS UDS listener 的 socket bind 进沙箱。
             # 沙箱内 seccomp 只放行 AF_UNIX；bootstrap 的 httpx 走 UDS。

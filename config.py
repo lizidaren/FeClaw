@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     # LLM 配置
     ZHIPU_API_KEY: str = ""
     DEEPSEEK_API_KEY: str = ""
+    CPA_API_KEY: str = ""  # CLIProxyAPI (本机 8317 → frp → 127.0.0.1:6002)
+    OPENROUTER_API_KEY: str = ""  # OpenRouter (139 直连 https://openrouter.ai/api/v1)
     DOUBAO_API_KEY: str = ""
     QWEN_API_KEY: str = ""
     # 阿里云 DashScope（语音识别 ASR 等）
@@ -541,6 +543,18 @@ class Settings(BaseSettings):
     # 同时进行的大 body 上传数（>8MB 视为大 body）。每个 100MB 上传在服务端
     # 解析 JSON 时可能占用数百 MB，必须单独限并发，否则 64 连接可打爆内存。
     VFS_UDS_MAX_LARGE_UPLOADS: int = 2
+
+    # ── AGSX 远程沙箱（主路径；bwrap 仍为回退）──
+    SANDBOX_BACKEND: str = "bwrap"            # "bwrap" | "agsx"
+    AGSX_E2B_DOMAIN: str = ""                 # 例 ap-guangzhou.tencentags.com
+    AGSX_API_KEY: str = ""                    # 从 .env 注入，不写死
+    AGSX_TEMPLATE: str = ""                   # AGSX 沙箱工具名（生产填 feclaw-agent-v2；挂载由存储模板 + metadata.agent_hash 复用键决定）
+    AGSX_IDLE_PAUSE_SECONDS: int = 600        # 无后台进程空闲多久 → pause
+    AGSX_PAUSED_RETENTION_SECONDS: int = 21600  # 暂停后保留多久 → 彻底删（6h）
+    AGSX_TIMEOUT_SECONDS: int = 86400         # 每次使用续期的 timeout（max 24h）
+    AGSX_MAX_INSTANCES: int = 45              # 即将超限阈值（配额 50，留余量）→ 超了转 bwrap
+    AGSX_MAX_PAUSED: int = 16                 # 暂停额度阈值（配额 20）
+    AGSX_SWEEP_INTERVAL_SECONDS: int = 60
 
     # FUSE 文件系统配置
     FUSE_ENABLED: bool = True

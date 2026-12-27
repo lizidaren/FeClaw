@@ -585,6 +585,10 @@ REPLY_DELIVERY_MODULES = ("reply_delivery",)
 # 同 R4/R7/R8b/R9：不扩写冻结的 REQUIRED_MODEL_MODULES，以 strict 语义注册、缺模块即抛。
 STUDENT_VERIFICATION_MODULES = ("student_verification",)
 
+# AGSX 远程沙箱（agent_sandboxes / sandbox_events）的独立**严格**注册元组。
+# 同 R4/R7/R8b/R9：不扩写冻结的 REQUIRED_MODEL_MODULES，以 strict 语义注册。
+SANDBOX_MODULES = ("agent_sandbox",)
+
 
 def load_all_modules(strict: bool = True) -> None:
     """把所有 model 模块 import 一遍，确保 ``Base.metadata`` 里的 FK 目标表齐全。
@@ -608,6 +612,7 @@ def load_all_modules(strict: bool = True) -> None:
         + INTERRUPT_RECORD_MODULES
         + REPLY_DELIVERY_MODULES
         + STUDENT_VERIFICATION_MODULES
+        + SANDBOX_MODULES
     ):
         try:
             importlib.import_module(f"models.{name}")

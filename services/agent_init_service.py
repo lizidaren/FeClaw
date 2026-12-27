@@ -153,7 +153,7 @@ class AgentInitService:
     # 仍留在白名单里（否则老配置校验会直接报 Invalid tool name），但新默认值只用标准名。
     AVAILABLE_TOOLS = [
         "file_read", "file_write", "file_list", "file_delete",
-        "bash", "python_background", "python_task_list", "python_task_stop", "python_task_output",
+        "bash",
         "web_search", "create_cron_job", "schedule_reminder", "list_reminders", "cancel_reminder",
         "end_conversation", "list_conversations", "load_conversation",
         "search_sessions",
@@ -163,6 +163,12 @@ class AgentInitService:
         # PUT /api/user/agents/{h}/config 传 knowledge_search 直接 400。
         "knowledge_search", "knowledge_get",
     ]
+
+    # 已移除的后台 Python 任务工具名：存量配置里可能仍保留，加载/校验/保存时
+    # 一律忽略（不报 Invalid tool name），不再暴露任何能力。
+    LEGACY_REMOVED_TOOLS = frozenset({
+        "python_background", "python_task_list", "python_task_stop", "python_task_output",
+    })
 
     # 兼容别名 → 标准名的映射**不在这里**：唯一权威是
     # services/tool_registry.py 的 TOOL_NAME_ALIASES + normalize_tool_name()。
@@ -175,7 +181,6 @@ class AgentInitService:
         "bash", "web_search", "spawn_subagent",
         "create_share_link", "list_share_links", "revoke_share_link", "edit", "list_conversations",
         "load_conversation", "create_cron_job", "generate_totp",
-        "python_background", "python_task_list", "python_task_stop", "python_task_output",
         "get_group_history", "knowledge_search", "knowledge_get", "render_ui",
     )
 
@@ -686,9 +691,17 @@ class AgentInitService:
         value = self._read_config_db(agent_hash, "tools")
         if value:
             try:
-                return json.loads(value)
+                data = json.loads(value)
             except json.JSONDecodeError:
                 return None
+            if isinstance(data, dict):
+                for key in ("enabled", "disabled"):
+                    if isinstance(data.get(key), list):
+                        data[key] = [
+                            t for t in data[key]
+                            if t not in self.LEGACY_REMOVED_TOOLS
+                        ]
+            return data
         return None
 
     def load_agent_config(self, agent_hash: str) -> Optional[Dict]:
@@ -747,8 +760,10 @@ class AgentInitService:
         if not isinstance(enabled, list) or not isinstance(disabled, list):
             return False, "enabled and disabled must be lists"
 
-        # 检查工具名是否有效
+        # 检查工具名是否有效（已移除的后台 Python 工具视为未知并忽略）
         for tool in enabled + disabled:
+            if tool in self.LEGACY_REMOVED_TOOLS:
+                continue
             if tool not in self.AVAILABLE_TOOLS:
                 return False, f"Invalid tool name: {tool}"
 
@@ -799,7 +814,14 @@ class AgentInitService:
         if not valid:
             return False, error
 
-        self._write_config_db(agent_hash, "tools", json.dumps(tools_config))
+        cleaned = dict(tools_config)
+        for key in ("enabled", "disabled"):
+            if isinstance(cleaned.get(key), list):
+                cleaned[key] = [
+                    t for t in cleaned[key]
+                    if t not in self.LEGACY_REMOVED_TOOLS
+                ]
+        self._write_config_db(agent_hash, "tools", json.dumps(cleaned))
 
         logger.info(f"Saved tools config for agent {agent_hash}")
         return True, None

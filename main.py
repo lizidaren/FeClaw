@@ -441,10 +441,26 @@ async def lifespan(app: FastAPI):
 
     # B2：纳入本 app 的 TaskSupervisor（create_task 自动 copy_context，shutdown
     # 时统一 cancel+await），关闭一个 app 不影响另一个 app 的任务。
+    # AGSX 远程沙箱 sweeper：空闲 running → pause；有后台进程 → 保持 running；
+    # paused 超保留期 → kill。仅 SANDBOX_BACKEND == "agsx" 时启动。
+    async def periodic_agsx_sandbox_sweep():
+        interval = max(1, int(getattr(settings, "AGSX_SWEEP_INTERVAL_SECONDS", 60) or 60))
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                from services.agsx_sandbox import get_agsx_service
+                result = await asyncio.to_thread(get_agsx_service().sweep)
+                if result.get("paused") or result.get("killed") or result.get("errors"):
+                    logger.info("[AGSX] sweep: %s", result)
+            except Exception as e:
+                logger.warning(f"[AGSX] periodic sweep failed: {type(e).__name__}")
+
     runtime.tasks.spawn(periodic_share_ref_cleanup())
     runtime.tasks.spawn(periodic_tool_log_cleanup())
     if getattr(settings, "STUDENT_VERIFICATION_ENABLED", False):
         runtime.tasks.spawn(periodic_student_verification_retry())
+    if getattr(settings, "SANDBOX_BACKEND", "bwrap") == "agsx":
+        runtime.tasks.spawn(periodic_agsx_sandbox_sweep())
 
     # R5c：单进程 Runner（缺省关闭）。开启后，accept 出的持久 run 由**本 app 的**
     # RunSupervisor claim，并在独立 asyncio task 里执行；SSE/WS 只订阅事件

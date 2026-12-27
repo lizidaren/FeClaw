@@ -718,3 +718,47 @@ def apply_r9_expand(engine: Engine) -> Dict[str, Any]:
             result["columns_added"].append(f"{table}.{column}")
 
     return result
+
+
+# ── R10 AGSX 远程沙箱 expand（独立于 SCHEMA_STEPS / SCHEMA_VERSION）──────────
+#
+# 同 R4 / R7 / R8b / R9 理由：create_table 不能塞进 SCHEMA_STEPS（kind 断言与
+# "current_version: 1" 的 CLI 断言被现有测试冻结），因此 R10 的沙箱账本表走
+# 独立的 r10_expand_plan / apply_r10_expand，由同一个显式迁移入口
+# scripts/migrate_learning_runtime.py 的 --plan / --apply 驱动：
+# --plan 只读、--apply 仅 CREATE 缺失表，绝不 DROP、不回填、不改旧表。
+R10_SANDBOX_TABLES: Tuple[str, ...] = ("agent_sandboxes", "sandbox_events")
+
+
+def r10_expand_plan(engine: Engine) -> List[Dict[str, Any]]:
+    """R10 expand 只读预览：沙箱账本表当前状态 + 将执行的 DDL。不写库、不 import models。"""
+    rows: List[Dict[str, Any]] = []
+    for table in R10_SANDBOX_TABLES:
+        present = table_columns(engine, table) is not None
+        rows.append({
+            "name": f"create_table.{table}",
+            "table": table,
+            "column": "",
+            "kind": "create_table",
+            "state": "present" if present else "pending",
+            "ddl": (f"CREATE TABLE {_q(table)} (...)  -- from models.agent_sandbox, "
+                    f"create_all(checkfirst=True)"),
+            "note": ("R10 expand-only AGSX 沙箱账本/事件表；只建缺失表，不动既有表、"
+                     "不存命令文本或输出正文"),
+        })
+    return rows
+
+
+def apply_r10_expand(engine: Engine) -> Dict[str, Any]:
+    """R10 expand 执行：只创建缺失的沙箱账本表（幂等、expand-only）。"""
+    result: Dict[str, Any] = {"tables_created": []}
+    missing = [t for t in R10_SANDBOX_TABLES if table_columns(engine, t) is None]
+    if not missing:
+        return result
+
+    from models.orm import Base, load_all_models
+    load_all_models(strict=True)
+    for table in missing:
+        Base.metadata.tables[table].create(bind=engine, checkfirst=True)
+        result["tables_created"].append(table)
+    return result

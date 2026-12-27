@@ -1091,11 +1091,7 @@ async def get_available_tools(user: User = Depends(get_current_user)):
             "id": "execution",
             "name": "代码执行",
             "tools": [
-                {"id": "bash", "name": "Bash 命令", "description": "执行 bash 命令"},
-                {"id": "python_background", "name": "Python 后台任务", "description": "启动后台 Python 任务"},
-                {"id": "python_task_list", "name": "任务列表", "description": "列出后台任务"},
-                {"id": "python_task_stop", "name": "停止任务", "description": "停止后台任务"},
-                {"id": "python_task_output", "name": "获取任务输出", "description": "获取后台任务输出"}
+                {"id": "bash", "name": "Bash 命令", "description": "执行 bash 命令"}
             ]
         },
         {

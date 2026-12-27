@@ -41,6 +41,14 @@ PROVIDER_META = {
         "api_key_attr": "DEEPSEEK_API_KEY",
         "base_url": "http://127.0.0.1:58081/v1"
     },
+    "cpa": {
+        "api_key_attr": "CPA_API_KEY",
+        "base_url": "http://127.0.0.1:6002/v1"
+    },
+    "openrouter": {
+        "api_key_attr": "OPENROUTER_API_KEY",
+        "base_url": "https://openrouter.ai/api/v1"
+    },
     "qwen": {
         "api_key_attr": "QWEN_API_KEY",
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -58,6 +66,31 @@ PROVIDER_META = {
 # ─── 模型注册表 ───
 
 MODEL_REGISTRY = {
+    # ─── CLIProxyAPI (OpenAI 兼容，经 frp 到本机 CPA) ───
+    # ─── OpenRouter (高速模型；模型 id 含斜杠) ───
+    "qwen/qwen3.8-27b": {
+        "provider": "openrouter",
+        "supports_thinking": False,
+        "supports_vision": False,
+        "openrouter_provider": "Wafer",
+    },
+    "qwen/qwen4-35b-a3b": {
+        "provider": "openrouter",
+        "supports_thinking": False,
+        "supports_vision": False,
+        "openrouter_provider": "PrimeIntellect",
+    },
+    "qwen/qwen3.8-flash": {
+        "provider": "openrouter",
+        "supports_thinking": False,
+        "supports_vision": False,
+        "openrouter_provider": "Alibaba",
+    },
+    "gpt-6-luna": {
+        "provider": "cpa",
+        "supports_thinking": False,
+        "supports_vision": False,
+    },
     # ─── DeepSeek ───
     # 主模型：DeepSeek V4.1 Flash —— 官方 GET /models 已返回 input_modalities=["text","image"]
     # ⇒ 真支持图片输入，标记 supports_vision=True（图片直通主模型，不再预识别转文字）。

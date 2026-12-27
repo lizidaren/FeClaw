@@ -45,7 +45,34 @@ async def get_metrics(
         "caches": _cache_stats(),
         "llm_usage": _llm_usage_rollup(),
         "active_agents": _active_agents(),
+        "sandbox": _sandbox_metrics(),
     }
+
+
+@router.get("/metrics/sandbox")
+async def get_sandbox_metrics(
+    days: int = 14,
+    admin: User = Depends(get_admin_user),
+) -> dict:
+    """AGSX 沙箱观测摘要（admin-only；可按 days 调整窗口）。"""
+    return _sandbox_metrics(days=days)
+
+
+def _sandbox_metrics(days: int = 14) -> dict:
+    """AGSX 沙箱指标：current / 每日事件 / gap 分桶 / 耗时 / fallback 率。
+
+    独立 SessionLocal，表不存在/查询失败时容错返回 {"error": ...}，
+    不影响 /internal/metrics 其余字段。
+    """
+    db = _db_module.SessionLocal()
+    try:
+        from services.agsx_sandbox import compute_sandbox_metrics
+        return compute_sandbox_metrics(db, days=days)
+    except Exception as e:
+        logger.warning(f"[metrics] sandbox metrics failed: {e}")
+        return {"error": str(e)}
+    finally:
+        db.close()
 
 
 def _worker_stats() -> dict:

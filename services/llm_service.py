@@ -935,6 +935,82 @@ class QwenProvider(LLMProvider):
                 yield content
 
 
+class OpenRouterProvider(LLMProvider):
+    """OpenRouter (OpenAI 兼容) 大模型提供商"""
+
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        self.base_url = "https://openrouter.ai/api/v1"
+
+    async def chat(
+        self,
+        messages: List[Dict[str, str]],
+        stream: bool = True,
+        response_format: Optional[Dict[str, str]] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        disable_thinking: bool = False,
+        usage_holder: Optional[List[Optional[Dict[str, Any]]]] = None,
+    ) -> AsyncGenerator[str, None]:
+        """调用 OpenRouter API (OpenAI 兼容接口)"""
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://feclaw.lizidaren.cn",
+            "X-Title": "FeClaw",
+        }
+        payload = {
+            "model": model or "qwen/qwen4-35b-a3b",
+            "messages": messages,
+            "stream": stream,
+        }
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
+        if response_format:
+            payload["response_format"] = response_format
+        payload["reasoning"] = {"enabled": bool(reasoning_effort in ("high", "max") and not disable_thinking)}
+        _prov = resolve(payload["model"]).get("openrouter_provider")
+        if _prov:
+            payload["provider"] = {"only": [_prov], "allow_fallbacks": False}
+
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            if stream:
+                async with client.stream("POST", f"{self.base_url}/chat/completions", headers=headers, json=payload) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if line.startswith("data: "):
+                            data = line[6:]
+                            if data == "[DONE]":
+                                break
+                            try:
+                                parsed = json.loads(data)
+                                if "usage" in parsed:
+                                    usage = parsed["usage"]
+                                    if usage_holder is not None:
+                                        usage_holder[0] = usage
+                                    self.last_usage = usage
+                                choices = parsed.get("choices", [])
+                                if not choices:
+                                    continue
+                                content = choices[0].get("delta", {}).get("content", "")
+                                if content:
+                                    yield content
+                            except json.JSONDecodeError:
+                                continue
+            else:
+                response = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                response.raise_for_status()
+                result = response.json()
+                if result.get("error"):
+                    raise RuntimeError(f"OpenRouter error: {result["error"]}")
+                usage = result.get("usage")
+                if usage_holder is not None:
+                    usage_holder[0] = usage
+                self.last_usage = usage
+                content = result.get("choices", [{}])[0].get("message", {}).get("content", "")
+                yield content
+
 def _resolve_provider(provider_name: str) -> tuple:
     """
     共享的 provider 解析函数，用于 chat_with_tools 和 chat_with_tools_stream。
@@ -999,6 +1075,8 @@ class LLMService:
             self.providers["mimo"] = MimoProvider(settings.MIMO_API_KEY)
         if settings.QWEN_API_KEY:
             self.providers["qwen"] = QwenProvider(settings.QWEN_API_KEY)
+        if settings.OPENROUTER_API_KEY:
+            self.providers["openrouter"] = OpenRouterProvider(settings.OPENROUTER_API_KEY)
 
     @property
     def client_rebuild_count(self) -> int:
@@ -1413,6 +1491,11 @@ class LLMService:
         }
         if tools:
             payload["tools"] = tools
+        if provider_name == "openrouter":
+            payload["reasoning"] = {"enabled": False}
+            _or_prov = resolve(actual_model).get("openrouter_provider")
+            if _or_prov:
+                payload["provider"] = {"only": [_or_prov], "allow_fallbacks": False}
 
         # L-3：client 通过可变引用持有 —— 超时/传输异常后 _discard 会关闭并置空
         # 共享 client，重试/fallback 必须换新 client，不能拿关闭的池再发。
@@ -1689,6 +1772,13 @@ class LLMService:
                 payload["thinking"] = {"type": "enabled"}
             elif reasoning_effort == "off":
                 payload["thinking"] = {"type": "disabled"}
+
+        # OpenRouter 推理控制（qwen 系默认可能开思考；off 时显式关掉，省 TTFT）
+        if provider_name == "openrouter":
+            payload["reasoning"] = {"enabled": reasoning_effort in ("high", "max")}
+            _or_prov = resolve(actual_model).get("openrouter_provider")
+            if _or_prov:
+                payload["provider"] = {"only": [_or_prov], "allow_fallbacks": False}
 
         full_content = ""
         full_reasoning = ""

@@ -29,6 +29,10 @@ R9 expand-only 外部投递账本表（reply_deliveries）同理由同一入口�
 --plan 只读预览、--apply 仅 CREATE 缺失表；投递记录只存 payload_digest 与白名单
 metadata、不存正文。interrupt_records 只做 IRQ 去重，不是 delivery 存储。
 
+R10 expand-only AGSX 远程沙箱账本表（agent_sandboxes / sandbox_events）同理由
+同一入口驱动：--plan 只读预览、--apply 仅 CREATE 缺失表；只存事件元数据，不存
+命令文本或输出正文。
+
 退出码：0 = 没有 pending/blocked；2 = 仍有 blocked（重复数据需人工批准去重）
 或执行后仍有 pending；1 = 运行错误（连不上库等）。
 
@@ -162,8 +166,10 @@ def main(argv=None) -> int:
     r8_rows = sv.r8_expand_plan(engine)
     # R9 expand-only 外部投递账本表（reply_deliveries）：同样独立于 SCHEMA_STEPS。
     r9_rows = sv.r9_expand_plan(engine)
+    # R10 expand-only AGSX 远程沙箱账本表（agent_sandboxes / sandbox_events）。
+    r10_rows = sv.r10_expand_plan(engine)
     combined = (list(plan_rows) + list(r4_rows) + list(r7_rows) + list(r8_rows)
-                + list(r9_rows))
+                + list(r9_rows) + list(r10_rows))
     if not args.apply:
         if args.json:
             print(json.dumps(combined, ensure_ascii=False, default=str, indent=2))
@@ -177,6 +183,8 @@ def main(argv=None) -> int:
             _print_plan(r8_rows)
             print("\n# R9 reply-delivery expand (read-only):")
             _print_plan(r9_rows)
+            print("\n# R10 agsx-sandbox expand (read-only):")
+            _print_plan(r10_rows)
             counts = sv.summarize(combined)
             print(f"\nsummary: {counts}")
         pending = [r for r in combined if r["state"] in ("pending", "blocked")]
@@ -187,18 +195,21 @@ def main(argv=None) -> int:
     r7_result = sv.apply_r7_expand(engine)
     r8_result = sv.apply_r8_expand(engine)
     r9_result = sv.apply_r9_expand(engine)
+    r10_result = sv.apply_r10_expand(engine)
     after = sv.plan(engine, selected)
     r4_after = sv.r4_expand_plan(engine)
     r7_after = sv.r7_expand_plan(engine)
     r8_after = sv.r8_expand_plan(engine)
     r9_after = sv.r9_expand_plan(engine)
+    r10_after = sv.r10_expand_plan(engine)
     counts = sv.summarize(list(after) + list(r4_after) + list(r7_after)
-                          + list(r8_after) + list(r9_after))
+                          + list(r8_after) + list(r9_after) + list(r10_after))
 
     if args.json:
         print(json.dumps({"applied": result, "r4_expand": r4_result,
                           "r7_expand": r7_result, "r8_expand": r8_result,
                           "r9_expand": r9_result,
+                          "r10_expand": r10_result,
                           "state": counts,
                           "current_version": sv.current_version(engine)},
                          ensure_ascii=False, default=str, indent=2))
@@ -217,6 +228,7 @@ def main(argv=None) -> int:
         print(f"r7 expand: tables_created={r7_result['tables_created'] or '-'}")
         print(f"r8 expand: tables_created={r8_result['tables_created'] or '-'}")
         print(f"r9 expand: tables_created={r9_result['tables_created'] or '-'}")
+        print(f"r10 expand: tables_created={r10_result['tables_created'] or '-'}")
         print(f"current_version: {sv.current_version(engine)}")
         print(f"summary: {counts}")
 

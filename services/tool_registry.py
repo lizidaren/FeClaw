@@ -328,10 +328,6 @@ _DECLARED: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...], bool, bool]] = {
     "cleanup_logs": ((EFFECT_DELETE, EFFECT_SYSTEM), (CAP_SYSTEM_LOGS,), False, False),
     # ── 代码执行 ───────────────────────────────────────────────────────────
     "bash": ((EFFECT_EXECUTE, EFFECT_WRITE), (CAP_SANDBOX_EXECUTE,), False, False),
-    "python_background": ((EFFECT_EXECUTE, EFFECT_WRITE), (CAP_SANDBOX_EXECUTE,), False, False),
-    "python_task_list": ((EFFECT_READ,), (CAP_SANDBOX_EXECUTE,), True, True),
-    "python_task_output": ((EFFECT_READ,), (CAP_SANDBOX_EXECUTE,), True, True),
-    "python_task_stop": ((EFFECT_EXECUTE,), (CAP_SANDBOX_EXECUTE,), True, True),
     # ── 子 Agent ───────────────────────────────────────────────────────────
     "spawn_subagent": ((EFFECT_DELEGATE,), (CAP_AGENT_DELEGATE,), False, False),
     "read_subagent_log": ((EFFECT_READ,), (CAP_AGENT_DELEGATE,), True, True),

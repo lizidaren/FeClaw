@@ -161,7 +161,7 @@ def _current_model(db: Session, agent_hash: str) -> str:
 
 _TOOL_GROUP_MEMBERS: List[Tuple[str, str, Tuple[str, ...]]] = [
     ("file", "文件操作", ("file_read", "file_write", "file_list", "file_delete", "edit")),
-    ("execution", "代码执行", ("bash", "python_background", "python_task_list", "python_task_output", "python_task_stop")),
+    ("execution", "代码执行", ("bash",)),
     ("search", "搜索与网络", ("web_search", "knowledge_search", "knowledge_get")),
     ("session", "会话管理", (
         "create_cron_job", "schedule_reminder", "list_reminders", "cancel_reminder",

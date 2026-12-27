@@ -1248,7 +1248,7 @@ async def _render_agent_config_page(request: Request, agent_id: int):
         // 工具分组
         const toolGroups = {
             '文件操作': ['file_read', 'file_write', 'file_list', 'file_delete'],
-            '命令执行': ['bash', 'python_background', 'python_task_list', 'python_task_stop', 'python_task_output'],
+            '命令执行': ['bash'],
             '网络工具': ['web_search'],
             '会话管理': ['end_conversation', 'list_conversations', 'load_conversation', 'search_sessions'],
             '文件编辑': ['edit'],

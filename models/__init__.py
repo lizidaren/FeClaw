@@ -54,6 +54,12 @@ from models.zentrim import (  # noqa: F401
     ZentrimReference,
 )
 
+# AGSX 远程沙箱模型（注册到同一个 Base）
+from models.agent_sandbox import (  # noqa: F401
+    AgentSandbox,
+    SandboxEvent,
+)
+
 # 运行期适配器名字：只留给 models.database，惰性转发（B1 不让 import models 读 config）。
 _LAZY_RUNTIME_NAMES = frozenset({"SessionLocal", "engine", "get_db", "init_db"})
 
