@@ -131,10 +131,18 @@ def model_efforts(model_id: str) -> List[str]:
     return ["off"]
 
 
+DEFAULT_EFFORT_BY_MODEL = {
+    "gpt-5.6-terra": "low",
+    "gpt-6-luna": "high",
+}
+
+
 def default_effort_for(model_id: str) -> str:
     name = canonical_model(model_id) or model_id
     info = MODEL_REGISTRY.get(name) or {}
-    return "high" if bool(info.get("supports_thinking")) else "off"
+    if not bool(info.get("supports_thinking")):
+        return "off"
+    return DEFAULT_EFFORT_BY_MODEL.get(name, "high")
 
 
 def list_chat_models() -> List[Dict[str, Any]]:
@@ -151,7 +159,7 @@ def list_chat_models() -> List[Dict[str, Any]]:
             "provider": provider,
             "overseas": provider in OVERSEAS_PROVIDERS,
             "efforts": list(THINKING_EFFORTS) if supports else ["off"],
-            "default_effort": "high" if supports else "off",
+            "default_effort": default_effort_for(model_id),
         })
     return out
 
@@ -161,8 +169,8 @@ def slider_stops(consent: bool) -> List[Dict[str, str]]:
     if consent is True:
         raw = [
             ("qwen/qwen4-35b-a3b", "off"),
-            ("gpt-5.6-terra", "high"),
-            ("gpt-6-luna", "max"),
+            ("gpt-5.6-terra", "low"),
+            ("gpt-6-luna", "high"),
             ("deepseek-flash", "high"),
         ]
     else:

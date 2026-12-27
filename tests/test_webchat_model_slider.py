@@ -210,8 +210,8 @@ class TestSliderStopsAndCatalog:
         stops = slider_stops(True)
         assert [(s["model"], s["effort"]) for s in stops] == [
             ("qwen/qwen4-35b-a3b", "off"),
-            ("gpt-5.6-terra", "high"),
-            ("gpt-6-luna", "max"),
+            ("gpt-5.6-terra", "low"),
+            ("gpt-6-luna", "high"),
             ("deepseek-flash", "high"),
         ]
         assert stops[0]["model_label"] == "Qwen4-35b-a3b"
@@ -247,9 +247,10 @@ class TestSliderStopsAndCatalog:
 
         assert models["gpt-5.6-terra"]["overseas"] is True
         assert models["gpt-5.6-terra"]["efforts"] == ["low", "high", "max"]
-        assert models["gpt-5.6-terra"]["default_effort"] == "high"
+        assert models["gpt-5.6-terra"]["default_effort"] == "low"
         assert models["gpt-6-luna"]["overseas"] is True
         assert models["gpt-6-luna"]["efforts"] == ["low", "high", "max"]
+        assert models["gpt-6-luna"]["default_effort"] == "high"
         # 无 thinking 模型
         assert models["qwen/qwen4-35b-a3b"]["overseas"] is True
         assert models["qwen/qwen4-35b-a3b"]["efforts"] == ["off"]
@@ -264,6 +265,39 @@ class TestSliderStopsAndCatalog:
         assert resolve("gpt-5.6-terra")["supports_thinking"] is True
         assert resolve("gpt-6-luna")["supports_thinking"] is True
         assert resolve("qwen/qwen4-35b-a3b")["supports_thinking"] is False
+
+    def test_default_effort_by_model(self):
+        from services.web_model_settings import (
+            DEFAULT_EFFORT_BY_MODEL,
+            default_effort_for,
+        )
+
+        assert DEFAULT_EFFORT_BY_MODEL == {
+            "gpt-5.6-terra": "low",
+            "gpt-6-luna": "high",
+        }
+        assert default_effort_for("gpt-5.6-terra") == "low"
+        assert default_effort_for("gpt-6-luna") == "high"
+        assert default_effort_for("deepseek-flash") == "high"
+        assert default_effort_for("qwen/qwen4-35b-a3b") == "off"
+
+    def test_resolve_default_effort_uses_new_table(self, monkeypatch):
+        from services.web_model_settings import resolve_effective_settings
+
+        engine, Session = _make_sessionmaker()
+        _patch_sessions(monkeypatch, Session)
+        monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", True)
+        _set_consent(Session, True)
+        _seed_config_json(Session, {"llm_model": "gpt-5.6-terra"})
+        db = Session()
+        try:
+            resolved = resolve_effective_settings(
+                db, AGENT_HASH, consent=True,
+            )
+        finally:
+            db.close()
+            engine.dispose()
+        assert resolved == ("gpt-5.6-terra", "low")
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -476,7 +510,8 @@ class TestWebSettingsApi:
             engine.dispose()
         assert data["model"] == "gpt-6-luna"
         assert data["reasoning_effort"] == "max"
-        assert data["matched_stop"] == 2
+        # luna 默认档位已改为 high（max 不再是滑轨档位）
+        assert data["matched_stop"] is None
         assert data["can_cross_border"] is True
 
     def test_put_rejects_invalid_model_and_unsupported_effort(self, monkeypatch):
@@ -1166,6 +1201,52 @@ console.log(JSON.stringify({ok: true}));
             cwd=self.ROOT,
             capture_output=True, text=True, encoding="utf-8",
             env={**os.environ, "DURABLE_JS": os.path.join(self.ROOT, "static", "js", "chat-durable-run.js")},
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert '"ok":true' in proc.stdout
+
+    def test_thinking_block_uses_latest_line_preview_and_markdown(self):
+        html = self._template()
+        assert "function _tlLatestLinePreview(text, maxLen)" in html
+        assert "tl-thinking-detail" in html
+        assert "renderMarkdown(text)" in html
+        start = html.index("function _tlThinkingHtml(b)")
+        end = html.index("function _tlTextBlockHtml(b)", start)
+        body = html[start:end]
+        assert "_tlLatestLinePreview(text, 160)" in body
+        assert "escapeHtml(_tlTruncatePreview(text, 160))" not in body
+        assert "tl-detail tl-thinking-detail" in body
+        assert "renderMarkdown(text)" in body
+        assert "escapeHtml(text)" not in body
+
+    def test_latest_line_preview_helper_node(self):
+        import os
+        import shutil
+        import subprocess
+
+        if not shutil.which("node"):
+            pytest.skip("需要 node")
+        html = self._template()
+        start = html.index("function _tlLatestLinePreview(text, maxLen)")
+        end = html.index("function _normalizeBlocks(raw)", start)
+        fn_src = html[start:end]
+        script = fn_src + r"""
+function assert(c, msg) { if (!c) { console.error(msg); process.exit(1); } }
+assert(_tlLatestLinePreview('第一行\n第二行\n') === '第二行', 'last non-empty line');
+assert(_tlLatestLinePreview('第一行\r\n第二行\r\n\r\n  ') === '第二行', 'crlf + blanks');
+assert(_tlLatestLinePreview('') === '', 'empty');
+assert(_tlLatestLinePreview('\n \n') === '', 'only blanks');
+assert(_tlLatestLinePreview('line  two  spaces') === 'line  two  spaces', 'keep spaces');
+const long = 'x'.repeat(200);
+assert(_tlLatestLinePreview(long) === 'x'.repeat(160) + '…', 'truncate 160');
+assert(_tlLatestLinePreview(long, 10) === 'x'.repeat(10) + '…', 'custom maxLen');
+assert(_tlLatestLinePreview('a\n' + 'x'.repeat(11), 10) === 'x'.repeat(10) + '…', 'latest line truncated');
+console.log(JSON.stringify({ok: true}));
+"""
+        proc = subprocess.run(
+            ["node", "-e", script],
+            cwd=self.ROOT,
+            capture_output=True, text=True, encoding="utf-8",
         )
         assert proc.returncode == 0, proc.stderr
         assert '"ok":true' in proc.stdout
