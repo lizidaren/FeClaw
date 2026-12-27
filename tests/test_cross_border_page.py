@@ -112,6 +112,46 @@ def test_next_url_points_to_verify_student_when_enabled(page, monkeypatch):
     assert 'window.location.href = "/verify-student"' in resp.text
 
 
+def test_next_url_uses_valid_relative_path(page, monkeypatch):
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", True)
+    user_id, username = _seed_user(page.session)
+    _login(page, user_id, username)
+
+    resp = page.client.get(PAGE_PATH, params={"next": "/chat/8d85?foo=1"})
+    assert resp.status_code == 200, resp.text
+    assert 'window.location.href = "/chat/8d85?foo=1"' in resp.text
+
+
+@pytest.mark.parametrize(
+    "bad_next",
+    [
+        "https://evil.com",
+        "//evil.com",
+        "/\\evil.com",
+        "http://evil.com/x",
+    ],
+)
+def test_next_url_rejects_unsafe_values(page, monkeypatch, bad_next):
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", True)
+    user_id, username = _seed_user(page.session)
+    _login(page, user_id, username)
+
+    resp = page.client.get(PAGE_PATH, params={"next": bad_next})
+    assert resp.status_code == 200, resp.text
+    assert 'window.location.href = "/verify-student"' in resp.text
+    assert "evil.com" not in resp.text
+
+
+def test_next_url_empty_falls_back_to_default(page, monkeypatch):
+    monkeypatch.setattr(settings, "STUDENT_VERIFICATION_ENABLED", True)
+    user_id, username = _seed_user(page.session)
+    _login(page, user_id, username)
+
+    resp = page.client.get(PAGE_PATH, params={"next": ""})
+    assert resp.status_code == 200, resp.text
+    assert 'window.location.href = "/verify-student"' in resp.text
+
+
 def test_logged_in_renders_consent_page(page):
     user_id, username = _seed_user(page.session)
     _login(page, user_id, username)

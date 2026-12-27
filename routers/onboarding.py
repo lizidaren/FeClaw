@@ -10,6 +10,7 @@
 
 import os
 from typing import Optional
+from urllib.parse import urlsplit
 
 import jinja2
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -86,6 +87,29 @@ def _safe_back_url(from_: str) -> str:
     return "/"
 
 
+def _safe_next_url(raw: Optional[str]) -> Optional[str]:
+    """校验 consent 后的回跳地址：仅接受站内相对路径，非法返回 None。
+
+    允许保留 query string / fragment（如 ``/chat/8d85?foo=1``）。
+    """
+    if not raw:
+        return None
+    value = raw.strip()
+    if not value or len(value) > 512:
+        return None
+    if not value.startswith("/") or value.startswith("//"):
+        return None
+    if "\\" in value:
+        return None
+    # 拒绝控制字符（含 CR/LF/TAB），避免 header/JS 注入
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    parsed = urlsplit(value)
+    if parsed.scheme or parsed.netloc:
+        return None
+    return value
+
+
 @router.get("/legal/terms", response_class=HTMLResponse)
 async def legal_terms_page(
     request: Request,
@@ -152,6 +176,7 @@ def _consent_state(user: User) -> Optional[str]:
 @router.get("/onboarding/cross-border", response_class=HTMLResponse)
 async def cross_border_page(
     request: Request,
+    next_path: Optional[str] = Query(None, alias="next"),
     _legal: None = Depends(_require_legal_onboarding_enabled),
     user: Optional[User] = Depends(get_current_user_optional),
 ):
@@ -159,7 +184,7 @@ async def cross_border_page(
     if user is None:
         return RedirectResponse(url="/login", status_code=302)
 
-    next_url = (
+    next_url = _safe_next_url(next_path) or (
         "/verify-student"
         if getattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
         else (

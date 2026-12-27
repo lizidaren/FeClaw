@@ -1006,7 +1006,8 @@
             </div>
             <div class="model-consent-banner" id="modelConsentBanner" hidden>
                 <span>尚未同意数据出境，海外模型不可用</span>
-                <a class="model-consent-link" href="/onboarding/cross-border" target="_blank" rel="noopener">去同意</a>
+                <a class="model-consent-link" id="modelConsentLink" href="/onboarding/cross-border" rel="noopener"
+                   onclick="this.href='/onboarding/cross-border?next='+encodeURIComponent(location.pathname+location.search)">去同意</a>
             </div>
             <div class="model-advanced-body">
                 <div class="model-group" id="modelGroupDomestic">
