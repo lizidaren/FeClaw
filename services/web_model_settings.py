@@ -26,6 +26,15 @@ CROSS_BORDER_REQUIRED_CODE = "cross_border_consent_required"
 
 OVERSEAS_PROVIDERS = frozenset({"openrouter", "cpa"})
 
+# WebChat 模型选择器只开放产品选定的这几个模型（不等于 MODEL_REGISTRY 全量）
+WEB_CHAT_MODEL_IDS = (
+    "qwen/qwen4-35b-a3b",
+    "gpt-5.6-terra",
+    "gpt-6-luna",
+    "deepseek-flash",
+)
+WEB_CHAT_MODEL_SET = frozenset(WEB_CHAT_MODEL_IDS)
+
 EFFORT_LABELS = {
     "off": "无深度思考",
     "low": "low",
@@ -146,9 +155,10 @@ def default_effort_for(model_id: str) -> str:
 
 
 def list_chat_models() -> List[Dict[str, Any]]:
-    """返回可聊天的模型目录（保持 MODEL_REGISTRY 声明顺序）。"""
+    """返回 WebChat 模型选择器目录（仅产品白名单模型）。"""
     out: List[Dict[str, Any]] = []
-    for model_id, info in MODEL_REGISTRY.items():
+    for model_id in WEB_CHAT_MODEL_IDS:
+        info = MODEL_REGISTRY.get(model_id) or {}
         if not _is_chat_model_entry(model_id, info):
             continue
         provider = info.get("provider", "")

@@ -236,6 +236,14 @@ class TestSliderStopsAndCatalog:
 
         models = {m["id"]: m for m in list_chat_models()}
 
+        # WebChat 选择器只开放产品白名单模型
+        assert list(models) == [
+            "qwen/qwen4-35b-a3b",
+            "gpt-5.6-terra",
+            "gpt-6-luna",
+            "deepseek-flash",
+        ]
+
         # 非聊天 / 别名模型不在目录中
         for hidden in (
             "text-embedding-v4", "embedding-3", "qwen3-rerank",
