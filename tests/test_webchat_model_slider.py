@@ -1241,6 +1241,8 @@ const long = 'x'.repeat(200);
 assert(_tlLatestLinePreview(long) === 'x'.repeat(160) + '…', 'truncate 160');
 assert(_tlLatestLinePreview(long, 10) === 'x'.repeat(10) + '…', 'custom maxLen');
 assert(_tlLatestLinePreview('a\n' + 'x'.repeat(11), 10) === 'x'.repeat(10) + '…', 'latest line truncated');
+assert(_tlLatestLinePreview('**我在显微镜下寻找计数网格**') === '我在显微镜下寻找计数网格', 'strip bold');
+assert(_tlLatestLinePreview('- `code` 和 [链接](http://x)') === 'code 和 链接', 'strip markdown markers');
 console.log(JSON.stringify({ok: true}));
 """
         proc = subprocess.run(

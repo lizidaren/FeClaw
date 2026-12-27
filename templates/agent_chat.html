@@ -1783,6 +1783,17 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 const line = lines[i].trim();
                 if (line) { latest = line; break; }
             }
+            // 摘要行只显示纯文本：去掉 markdown 记号，避免露出 ** / ` / # 等
+            latest = latest
+                .replace(/^#{1,6}\s+/, '')
+                .replace(/^>\s?/, '')
+                .replace(/^\s*[-*+]\s+/, '')
+                .replace(/^\s*\d+\.\s+/, '')
+                .replace(/\*\*(.*?)\*\*/g, '$1')
+                .replace(/__(.*?)__/g, '$1')
+                .replace(/`([^`]+)`/g, '$1')
+                .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+                .replace(/\*([^*]+)\*/g, '$1');
             const max = maxLen || 160;
             return latest.length > max ? latest.slice(0, max) + '…' : latest;
         }
