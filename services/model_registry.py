@@ -86,9 +86,14 @@ MODEL_REGISTRY = {
         "supports_vision": False,
         "openrouter_provider": "Alibaba",
     },
+    "gpt-5.6-terra": {
+        "provider": "cpa",
+        "supports_thinking": True,
+        "supports_vision": False,
+    },
     "gpt-6-luna": {
         "provider": "cpa",
-        "supports_thinking": False,
+        "supports_thinking": True,
         "supports_vision": False,
     },
     # ─── DeepSeek ───

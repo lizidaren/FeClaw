@@ -425,6 +425,8 @@ class WebChannelService:
         channel: Optional[str] = None,
         accepted: Optional[Dict[str, Any]] = None,
         budget_ledger: Any = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """流式聊天的 public 入口；同会话串行化后委派给 ``_chat_stream_turn``。
 
@@ -433,7 +435,8 @@ class WebChannelService:
         锁内完成。后到请求会等前一轮结束，随后重读权威历史再开始，不会把对方的
         user 当成自己的上下文（串答 / 后到者回答丢失）。
 
-        参数语义见 ``_chat_stream_turn``。
+        参数语义见 ``_chat_stream_turn``。``model`` / ``reasoning_effort`` 为
+        本轮显式覆盖（WebChat 模型滑块），缺省时运行时按渠道配置解析。
         """
         effective_channel = channel or self.channel
         if not effective_channel:
@@ -447,6 +450,8 @@ class WebChannelService:
             channel=effective_channel,
             accepted=accepted,
             budget_ledger=budget_ledger,
+            model=model,
+            reasoning_effort=reasoning_effort,
         )
 
         _lock_key = (session_id or "").strip()
@@ -471,6 +476,8 @@ class WebChannelService:
         channel: Optional[str] = None,
         accepted: Optional[Dict[str, Any]] = None,
         budget_ledger: Any = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """流式聊天 - 调用统一的 ChatService（``chat_stream`` 的处理体）。
 
@@ -926,6 +933,8 @@ class WebChannelService:
             session_id=session.session_id,
             message_store=_ms_enabled,
             message_store_session=(self.db if _ms_active else None),
+            model=model,
+            reasoning_effort=reasoning_effort,
         )
 
         # R5c / R6 接线：Runner 注入的 RunBudgetLedger 由 supervisor 持有并在结束时

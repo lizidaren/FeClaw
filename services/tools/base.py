@@ -63,6 +63,7 @@ DEFAULT_CONFIG = {
     'streaming': True,
     'show_tool_calls': False,
     'deep_thinking': False,
+    'reasoning_effort': 'off',
 }
 
 

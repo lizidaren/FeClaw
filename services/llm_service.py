@@ -1011,6 +1011,72 @@ class OpenRouterProvider(LLMProvider):
                 content = result.get("choices", [{}])[0].get("message", {}).get("content", "")
                 yield content
 
+
+class CPAProvider(LLMProvider):
+    """CLIProxyAPI (OpenAI 兼容，经 frp 到本机 CPA)"""
+
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        self.base_url = "http://127.0.0.1:6002/v1"
+
+    async def chat(
+        self,
+        messages: List[Dict[str, str]],
+        stream: bool = True,
+        response_format: Optional[Dict[str, str]] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        disable_thinking: bool = False,
+        usage_holder: Optional[List[Optional[Dict[str, Any]]]] = None,
+    ) -> AsyncGenerator[str, None]:
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        payload = {"model": model or "gpt-6-luna", "messages": messages, "stream": stream}
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
+        if response_format:
+            payload["response_format"] = response_format
+        if reasoning_effort in ("low", "high", "max"):
+            payload["reasoning_effort"] = reasoning_effort
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            if stream:
+                async with client.stream("POST", f"{self.base_url}/chat/completions", headers=headers, json=payload) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        data = line[6:]
+                        if data == "[DONE]":
+                            break
+                        try:
+                            parsed = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        if "usage" in parsed:
+                            usage = parsed["usage"]
+                            if usage_holder is not None:
+                                usage_holder[0] = usage
+                            self.last_usage = usage
+                        choices = parsed.get("choices", [])
+                        if not choices:
+                            continue
+                        content = choices[0].get("delta", {}).get("content", "") or ""
+                        if content:
+                            yield content
+            else:
+                response = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                response.raise_for_status()
+                result = response.json()
+                if result.get("error"):
+                    raise RuntimeError(f"CPA error: {result['error']}")
+                usage = result.get("usage")
+                if usage_holder is not None:
+                    usage_holder[0] = usage
+                self.last_usage = usage
+                content = result.get("choices", [{}])[0].get("message", {}).get("content", "") or ""
+                yield content
+
+
 def _resolve_provider(provider_name: str) -> tuple:
     """
     共享的 provider 解析函数，用于 chat_with_tools 和 chat_with_tools_stream。
@@ -1077,6 +1143,8 @@ class LLMService:
             self.providers["qwen"] = QwenProvider(settings.QWEN_API_KEY)
         if settings.OPENROUTER_API_KEY:
             self.providers["openrouter"] = OpenRouterProvider(settings.OPENROUTER_API_KEY)
+        if getattr(settings, "CPA_API_KEY", ""):
+            self.providers["cpa"] = CPAProvider(settings.CPA_API_KEY)
 
     @property
     def client_rebuild_count(self) -> int:
@@ -1766,12 +1834,18 @@ class LLMService:
         if tools:
             payload["tools"] = tools
 
-        # DeepSeek 深度思考控制
+        # DeepSeek 深度思考控制（V4.1 Flash 支持 low/high/max 三档）
         if provider_name == "deepseek":
-            if reasoning_effort in ("high", "max"):
+            if reasoning_effort in ("low", "high", "max"):
                 payload["thinking"] = {"type": "enabled"}
+                payload["reasoning_effort"] = reasoning_effort
             elif reasoning_effort == "off":
                 payload["thinking"] = {"type": "disabled"}
+
+        # CPA（OpenAI 兼容）：GPT 5.6 Terra / GPT 6 Luna 的思考强度
+        if provider_name == "cpa":
+            if reasoning_effort in ("low", "high", "max"):
+                payload["reasoning_effort"] = reasoning_effort
 
         # OpenRouter 推理控制（qwen 系默认可能开思考；off 时显式关掉，省 TTFT）
         if provider_name == "openrouter":
@@ -2044,6 +2118,7 @@ class LLMService:
             provider_name = fallback_prov
             payload["model"] = fallback_model
             payload.pop("thinking", None)  # DeepSeek 特定参数，fallback 时移除
+            payload.pop("reasoning_effort", None)  # DeepSeek/CPA 特定参数，fallback 时移除
             api_key, base_url = _resolve_provider(provider_name)
             headers = {
                 "Authorization": f"Bearer {api_key}",

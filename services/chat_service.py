@@ -581,6 +581,8 @@ class ChatService:
         message_store: Any = None,
         message_store_session: Any = None,
         message_store_session_factory: Optional[Callable[[], Any]] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ):
         """
         初始化聊天服务
@@ -605,6 +607,9 @@ class ChatService:
         self.session_reset_at = session_reset_at
         self.pre_process_hook = pre_process_hook
         self.group_id = group_id
+        # WebChat 模型滑块：本轮显式覆盖（None = 运行时按渠道配置解析）
+        self._model_override = model
+        self._reasoning_effort_override = reasoning_effort
         self._agent_status = None
         self._user_id = None
 
@@ -2014,7 +2019,14 @@ class ChatService:
                             "content": txt,
                         })
 
-            async for step in self.executor.chat_with_tools(messages=messages):
+            _executor_kwargs = {}
+            if getattr(self, "_model_override", None) is not None:
+                _executor_kwargs["model"] = self._model_override
+            if getattr(self, "_reasoning_effort_override", None) is not None:
+                _executor_kwargs["reasoning_effort"] = self._reasoning_effort_override
+            async for step in self.executor.chat_with_tools(
+                messages=messages, **_executor_kwargs
+            ):
                 if step.step_type == "token":
                     # 流式输出文本片段（真正的流式）
                     response_text += step.content

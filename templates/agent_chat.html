@@ -631,11 +631,278 @@
             letter-spacing: 2px; user-select: none;
         }
 
+        /* ── WebChat 模型 / 思考强度滑块（输入区上方右侧胶囊 + 滑轨卡片） ── */
+        .model-bar[hidden],
+        .model-slider-card[hidden],
+        .model-advanced-overlay[hidden],
+        .model-consent-banner[hidden],
+        .model-group[hidden] { display: none !important; }
+        .model-bar {
+            position: relative;
+            display: flex;
+            justify-content: flex-end;
+            margin-bottom: 6px;
+        }
+        .model-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            max-width: 100%;
+            padding: 5px 10px;
+            border-radius: 999px;
+            border: 1px solid var(--border-strong);
+            background: rgba(255, 255, 255, 0.045);
+            color: var(--text-2);
+            font-size: 12px;
+            line-height: 1.2;
+            white-space: nowrap;
+            backdrop-filter: blur(8px);
+        }
+        .model-pill:hover, .model-pill:focus-visible {
+            color: var(--text);
+            border-color: var(--accent);
+            background: var(--surface-3);
+        }
+        .model-pill-bolt { color: var(--text); font-size: 12px; }
+        .model-pill-text { overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+        .model-pill-arrow { color: var(--text-3); font-size: 14px; line-height: 1; }
+
+        .model-slider-card {
+            position: absolute;
+            right: 0;
+            bottom: calc(100% + 8px);
+            width: min(360px, calc(100vw - 24px));
+            padding: 12px 14px 10px;
+            border-radius: 14px;
+            border: 1px solid var(--border-strong);
+            background: var(--surface);
+            box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+            z-index: 40;
+        }
+        .model-slider-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 10px;
+        }
+        .model-slider-title {
+            font-size: 12px;
+            color: var(--text-2);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .model-advanced-link {
+            flex: 0 0 auto;
+            border: 0;
+            background: transparent;
+            color: var(--text-2);
+            font-size: 12px;
+            padding: 2px 4px;
+            border-radius: 6px;
+        }
+        .model-advanced-link:hover { color: var(--text); background: var(--surface-3); }
+
+        .model-slider-track {
+            position: relative;
+            height: 30px;
+            margin: 0 10px;
+            cursor: pointer;
+            touch-action: none;
+            user-select: none;
+            border-radius: 999px;
+        }
+        .model-slider-track::before {
+            content: "";
+            position: absolute;
+            left: 0;
+            right: 0;
+            top: 50%;
+            height: 4px;
+            transform: translateY(-50%);
+            border-radius: 999px;
+            background: var(--surface-3);
+        }
+        .model-slider-fill {
+            position: absolute;
+            left: 0;
+            top: 50%;
+            height: 4px;
+            transform: translateY(-50%);
+            border-radius: 999px;
+            background: var(--accent);
+            width: 0;
+            pointer-events: none;
+        }
+        .model-slider-dots { position: absolute; inset: 0; pointer-events: none; }
+        .model-slider-dot {
+            position: absolute;
+            top: 50%;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--border-strong);
+            transform: translate(-50%, -50%);
+        }
+        .model-slider-dot.active { background: var(--accent); }
+        .model-slider-thumb {
+            position: absolute;
+            top: 50%;
+            left: 0;
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            background: #fff;
+            border: 1px solid rgba(0, 0, 0, 0.12);
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+        }
+        .model-slider-labels {
+            display: flex;
+            margin: 2px 10px 0;
+        }
+        .model-slider-stop-label {
+            flex: 1 1 0;
+            min-width: 0;
+            text-align: center;
+            font-size: 10px;
+            color: var(--text-3);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .model-slider-stop-label.active { color: var(--text); }
+
+        /* 高级面板（底部抽屉） */
+        .model-advanced-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 1100;
+            background: rgba(0, 0, 0, 0.58);
+            display: flex;
+            align-items: flex-end;
+            justify-content: center;
+        }
+        .model-advanced-sheet {
+            width: min(520px, 100vw);
+            max-height: 84vh;
+            display: flex;
+            flex-direction: column;
+            background: var(--surface);
+            border: 1px solid var(--border-strong);
+            border-radius: 16px 16px 0 0;
+            padding: 14px 16px calc(14px + env(safe-area-inset-bottom));
+            box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.5);
+        }
+        .model-advanced-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 10px;
+        }
+        .model-advanced-head h2 { font-size: 15px; font-weight: 600; color: var(--text); }
+        .model-advanced-close {
+            width: 32px;
+            height: 32px;
+            border: 0;
+            border-radius: 8px;
+            background: transparent;
+            color: var(--text-2);
+            font-size: 16px;
+        }
+        .model-advanced-close:hover { background: var(--surface-3); color: var(--text); }
+        .model-consent-banner {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 10px;
+            padding: 8px 10px;
+            border-radius: 10px;
+            border: 1px solid var(--border-strong);
+            background: var(--surface-2);
+            color: var(--text-2);
+            font-size: 12px;
+        }
+        .model-consent-link {
+            flex: 0 0 auto;
+            color: var(--accent);
+            font-weight: 600;
+            font-size: 12px;
+        }
+        .model-consent-link:hover { text-decoration: underline; }
+        .model-advanced-body { flex: 1 1 auto; overflow-y: auto; min-height: 0; }
+        .model-group { margin-bottom: 12px; }
+        .model-group-title {
+            font-size: 11px;
+            color: var(--text-3);
+            margin-bottom: 6px;
+            letter-spacing: 0.04em;
+        }
+        .model-list { display: flex; flex-direction: column; gap: 6px; }
+        .model-option {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            width: 100%;
+            text-align: left;
+            padding: 9px 11px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            background: var(--surface-2);
+            color: var(--text);
+        }
+        .model-option:hover:not(:disabled) { border-color: var(--accent); }
+        .model-option.selected {
+            border-color: var(--accent);
+            background: var(--surface-3);
+        }
+        .model-option:disabled { opacity: 0.45; cursor: not-allowed; }
+        .model-option-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+        .model-option-label { font-size: 13px; color: var(--text); }
+        .model-option-id { font-size: 10px; color: var(--text-3); word-break: break-all; }
+        .model-option-tag { flex: 0 0 auto; font-size: 10px; color: var(--text-3); }
+        .model-effort-section { margin-top: 4px; }
+        .model-effort-list { display: flex; flex-wrap: wrap; gap: 6px; }
+        .model-effort-option {
+            padding: 6px 12px;
+            border-radius: 999px;
+            border: 1px solid var(--border);
+            background: var(--surface-2);
+            color: var(--text-2);
+            font-size: 12px;
+        }
+        .model-effort-option.selected {
+            border-color: var(--accent);
+            color: var(--text);
+            background: var(--surface-3);
+        }
+        .model-advanced-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 14px;
+        }
+        .model-action-cancel, .model-action-ok {
+            padding: 8px 16px;
+            border-radius: 10px;
+            font-size: 13px;
+            border: 1px solid var(--border-strong);
+        }
+        .model-action-cancel { background: transparent; color: var(--text-2); }
+        .model-action-cancel:hover { background: var(--surface-3); color: var(--text); }
+        .model-action-ok { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
+        .model-action-ok:disabled { opacity: 0.5; cursor: not-allowed; }
+
         @media (max-width: 600px) {
             .topbar-title { font-size: 16px; }
             .messages-container { padding: 14px 12px 10px; }
             .message.user .bubble-wrap { max-width: 88%; }
             .ws-status-tooltip { display: none; }
+            .model-pill-text { max-width: 180px; }
         }
         @media (max-width: 768px) {
             .mobile-menu-btn { display: flex; }
@@ -690,6 +957,26 @@
                     </div>
                 </div>
 
+                <div class="model-bar" id="modelBar" hidden>
+                    <button type="button" class="model-pill" id="modelPill" aria-haspopup="dialog" aria-expanded="false" title="切换模型与思考强度">
+                        <span class="model-pill-bolt" aria-hidden="true">⚡</span>
+                        <span class="model-pill-text" id="modelPillText"></span>
+                        <span class="model-pill-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <div class="model-slider-card" id="modelSliderCard" hidden role="dialog" aria-label="模型与思考强度">
+                        <div class="model-slider-head">
+                            <span class="model-slider-title" id="modelSliderTitle"></span>
+                            <button type="button" class="model-advanced-link" id="modelAdvancedBtn">高级 ›</button>
+                        </div>
+                        <div class="model-slider-track" id="modelSliderTrack" role="slider" tabindex="0" aria-label="模型与思考强度" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="">
+                            <div class="model-slider-fill" id="modelSliderFill"></div>
+                            <div class="model-slider-dots" id="modelSliderDots"></div>
+                            <div class="model-slider-thumb" id="modelSliderThumb"></div>
+                        </div>
+                        <div class="model-slider-labels" id="modelSliderLabels"></div>
+                    </div>
+                </div>
+
                 <div class="input-wrapper">
                     <button class="image-btn" type="button" onclick="document.getElementById('imageInput').click()" title="上传文件（图片 / 文档）" aria-label="上传文件">
                         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
@@ -709,6 +996,37 @@
                 <input type="file" id="imageInput" aria-label="选择文件" style="display: none;" onchange="handleImageSelect(event)">
             </div>
         </main>
+    </div>
+
+    <div class="model-advanced-overlay" id="modelAdvancedOverlay" hidden>
+        <div class="model-advanced-sheet" role="dialog" aria-modal="true" aria-labelledby="modelAdvancedTitle">
+            <div class="model-advanced-head">
+                <h2 id="modelAdvancedTitle">模型与思考强度</h2>
+                <button type="button" class="model-advanced-close" id="modelAdvancedClose" aria-label="关闭">✕</button>
+            </div>
+            <div class="model-consent-banner" id="modelConsentBanner" hidden>
+                <span>尚未同意数据出境，海外模型不可用</span>
+                <a class="model-consent-link" href="/onboarding/cross-border" target="_blank" rel="noopener">去同意</a>
+            </div>
+            <div class="model-advanced-body">
+                <div class="model-group" id="modelGroupDomestic">
+                    <div class="model-group-title">国内</div>
+                    <div class="model-list" id="modelListDomestic"></div>
+                </div>
+                <div class="model-group" id="modelGroupOverseas">
+                    <div class="model-group-title">海外</div>
+                    <div class="model-list" id="modelListOverseas"></div>
+                </div>
+                <div class="model-effort-section">
+                    <div class="model-group-title">思考强度</div>
+                    <div class="model-effort-list" id="modelEffortList" role="radiogroup" aria-label="思考强度"></div>
+                </div>
+            </div>
+            <div class="model-advanced-actions">
+                <button type="button" class="model-action-cancel" id="modelAdvancedCancel">取消</button>
+                <button type="button" class="model-action-ok" id="modelAdvancedOk">确定</button>
+            </div>
+        </div>
     </div>
 
     <script>
@@ -1005,6 +1323,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 // 聊天走 SSE 持久 run；这里只让页头的在线状态点反映「通道已就绪」
                 ConnectionManager.setStatus('connected');
             }
+
+            // WebChat 模型滑块：异步初始化，失败时隐藏控件、不阻塞聊天
+            initWebModelSettings();
 
             // 刷新/断线恢复：若上一轮没有终止 DONE，用同一 client_request_id 重放。
             // 只有真正恢复了一轮才跳过自动打开最近会话（避免覆盖恢复视图）。
@@ -2154,7 +2475,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 imageUrl: imageData,
                 filePath: fileDataPath,
                 fileName: fileDataName,
-                transport: 'ws'
+                transport: 'ws',
+                ..._modelTurnFields()
             }) : null;
             if (wsTurn) _persistTurn(wsTurn);
 
@@ -2455,6 +2777,544 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         // 复用原轮 ID：后端只按 client_request_id 幂等（没有 regenerate 语义），
         // 换新 ID 会把同一句 user 再写进库一次。
         const sentTurns = new Map();
+
+        // ======== WebChat 模型 / 思考强度滑块（agent 级 Web 设置） ========
+        // 折叠态胶囊「闪电 模型名 强度 ›」→ 滑轨卡片 → 高级面板（模型 + 强度）。
+        // 初始化失败时隐藏控件，不阻塞聊天主流程。
+        let webModelState = null;      // GET/PUT /api/chat/web-settings 返回的最新载荷
+        let webModelSelection = { model: null, reasoning_effort: null };
+        let webModelConfirmed = null;  // 最后一次服务端确认的状态（保存失败时回退基准）
+        let webModelSliderOpen = false;
+        let webModelBound = false;
+        let webModelDraft = null;      // 高级面板草稿（取消不改）
+        let webModelSaveSeq = 0;
+        let webModelSavePromise = Promise.resolve({ ok: true });
+
+        function _modelEl(id) {
+            try { return document.getElementById(id); } catch (e) { return null; }
+        }
+
+        function _webModelFetch(url, options) {
+            if (typeof Auth !== 'undefined' && Auth && typeof Auth.fetch === 'function') {
+                return Auth.fetch(url, options);
+            }
+            return fetch(url, options);
+        }
+
+        function _modelEffortLabel(eff) {
+            return eff === 'off' ? '无深度思考' : String(eff || '');
+        }
+
+        function _modelLabelFromId(id) {
+            var models = (webModelState && webModelState.models) || [];
+            for (var i = 0; i < models.length; i++) {
+                if (models[i].id === id) return models[i].label || models[i].id;
+            }
+            var stops = (webModelState && webModelState.stops) || [];
+            for (var j = 0; j < stops.length; j++) {
+                if (stops[j].model === id) return stops[j].model_label || stops[j].model;
+            }
+            return id || '模型';
+        }
+
+        function _modelEffortRank(eff) {
+            var ranks = { off: 0, low: 1, high: 2, max: 3 };
+            return Object.prototype.hasOwnProperty.call(ranks, eff) ? ranks[eff] : 1;
+        }
+
+        function _modelTurnFields() {
+            if (!webModelSelection.model || !webModelSelection.reasoning_effort) return {};
+            return {
+                model: webModelSelection.model,
+                reasoningEffort: webModelSelection.reasoning_effort
+            };
+        }
+
+        function _modelToast(text) {
+            if (typeof showComposerHint === 'function') {
+                showComposerHint(String(text || ''));
+            }
+        }
+
+        function _modelErrorMessage(data, fallback) {
+            if (data && typeof data.detail === 'object' && data.detail) {
+                if (data.detail.message) return String(data.detail.message);
+                if (data.detail.error_code) return String(data.detail.error_code);
+            }
+            if (data && typeof data.detail === 'string') return data.detail;
+            if (data && data.message) return String(data.message);
+            return fallback || '';
+        }
+
+        function _stopIndexForSelection(model, effort) {
+            var stops = (webModelState && webModelState.stops) || [];
+            if (!stops.length) return 0;
+            for (var i = 0; i < stops.length; i++) {
+                if (stops[i].model === model && stops[i].effort === effort) return i;
+            }
+            var sameModel = [];
+            for (var j = 0; j < stops.length; j++) {
+                if (stops[j].model === model) sameModel.push(j);
+            }
+            if (sameModel.length) {
+                var targetRank = _modelEffortRank(effort);
+                var best = sameModel[0];
+                var bestDist = Math.abs(_modelEffortRank(stops[best].effort) - targetRank);
+                for (var k = 1; k < sameModel.length; k++) {
+                    var idx = sameModel[k];
+                    var dist = Math.abs(_modelEffortRank(stops[idx].effort) - targetRank);
+                    if (dist < bestDist) { best = idx; bestDist = dist; }
+                }
+                return best;
+            }
+            return 0;
+        }
+
+        function _renderWebModelUI(previewIdx) {
+            var bar = _modelEl('modelBar');
+            if (!webModelState) {
+                if (bar) bar.hidden = true;
+                return;
+            }
+            if (bar) bar.hidden = false;
+            var stops = Array.isArray(webModelState.stops) ? webModelState.stops : [];
+            var sel = webModelSelection || {};
+            var modelLabel = _modelLabelFromId(sel.model);
+            var effortLabel = _modelEffortLabel(sel.reasoning_effort);
+            var pillText = _modelEl('modelPillText');
+            if (pillText) pillText.textContent = modelLabel + ' ' + effortLabel;
+            var pill = _modelEl('modelPill');
+            if (pill) pill.setAttribute('aria-label', '当前模型 ' + modelLabel + '，思考强度 ' + effortLabel);
+            var title = _modelEl('modelSliderTitle');
+            if (title) title.textContent = modelLabel + ' · ' + effortLabel;
+
+            var idx = _stopIndexForSelection(sel.model, sel.reasoning_effort);
+            var visualIdx = (typeof previewIdx === 'number') ? previewIdx : idx;
+            visualIdx = Math.max(0, Math.min(Math.max(0, stops.length - 1), visualIdx));
+            var pct = stops.length > 1 ? (visualIdx / (stops.length - 1)) * 100 : 0;
+            var thumb = _modelEl('modelSliderThumb');
+            if (thumb) thumb.style.left = pct + '%';
+            var fill = _modelEl('modelSliderFill');
+            if (fill) fill.style.width = pct + '%';
+            var track = _modelEl('modelSliderTrack');
+            if (track) {
+                track.setAttribute('aria-valuemin', '0');
+                track.setAttribute('aria-valuemax', String(Math.max(0, stops.length - 1)));
+                track.setAttribute('aria-valuenow', String(visualIdx));
+                track.setAttribute('aria-valuetext', modelLabel + ' ' + effortLabel);
+            }
+            var dots = _modelEl('modelSliderDots');
+            if (dots) {
+                dots.innerHTML = '';
+                stops.forEach(function(stop, i) {
+                    var d = document.createElement('span');
+                    d.className = 'model-slider-dot' + (i === visualIdx ? ' active' : '');
+                    d.style.left = (stops.length > 1 ? (i / (stops.length - 1)) * 100 : 0) + '%';
+                    dots.appendChild(d);
+                });
+            }
+            var labels = _modelEl('modelSliderLabels');
+            if (labels) {
+                labels.innerHTML = '';
+                stops.forEach(function(stop, i) {
+                    var s = document.createElement('span');
+                    s.className = 'model-slider-stop-label' + (i === visualIdx ? ' active' : '');
+                    s.textContent = stop.model_label || stop.model || '';
+                    if (s.setAttribute) {
+                        s.setAttribute('title', (stop.model_label || stop.model || '') + ' · ' + (stop.effort_label || stop.effort || ''));
+                    }
+                    labels.appendChild(s);
+                });
+            }
+        }
+
+        function _applyWebModelPayload(data) {
+            if (!data || data.ok !== true) return;
+            webModelState = data;
+            webModelSelection = {
+                model: data.model || '',
+                reasoning_effort: data.reasoning_effort || ''
+            };
+            webModelConfirmed = {
+                state: data,
+                selection: {
+                    model: webModelSelection.model,
+                    reasoning_effort: webModelSelection.reasoning_effort
+                }
+            };
+            _renderWebModelUI();
+        }
+
+        function _setModelSliderOpen(open) {
+            webModelSliderOpen = !!open;
+            var card = _modelEl('modelSliderCard');
+            if (card) card.hidden = !webModelSliderOpen;
+            var pill = _modelEl('modelPill');
+            if (pill) pill.setAttribute('aria-expanded', webModelSliderOpen ? 'true' : 'false');
+            if (webModelSliderOpen) {
+                _renderWebModelUI();
+                var _track = _modelEl('modelSliderTrack');
+                if (_track && typeof _track.focus === 'function') {
+                    try { _track.focus(); } catch (err) { /* 忽略 */ }
+                }
+            }
+        }
+
+        function _saveWebModelSelection(model, effort) {
+            if (!webModelState) return Promise.resolve({ ok: false });
+            var confirmedState = webModelConfirmed ? webModelConfirmed.state : webModelState;
+            var confirmedSel = webModelConfirmed ? webModelConfirmed.selection : {
+                model: webModelSelection.model,
+                reasoning_effort: webModelSelection.reasoning_effort
+            };
+            var seq = ++webModelSaveSeq;
+            // 乐观更新显示；失败时回退到最后一次服务端确认的状态（最新一次交互为准）
+            webModelSelection = { model: model, reasoning_effort: effort };
+            webModelState = Object.assign({}, webModelState, {
+                model: model,
+                reasoning_effort: effort,
+                matched_stop: _stopIndexForSelection(model, effort)
+            });
+            _renderWebModelUI();
+
+            var put = webModelSavePromise.then(function() {
+                return _webModelFetch('/api/chat/web-settings', {
+                    method: 'PUT',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                    body: JSON.stringify({
+                        agent_hash: AGENT_HASH,
+                        model: model,
+                        reasoning_effort: effort
+                    })
+                });
+            }).then(function(resp) {
+                if (!resp || !resp.ok) {
+                    var status = resp ? resp.status : 0;
+                    var parse = (resp && typeof resp.json === 'function')
+                        ? resp.json().catch(function() { return {}; })
+                        : Promise.resolve({});
+                    return parse.then(function(data) {
+                        var msg = _modelErrorMessage(data, '保存失败（HTTP ' + status + '）');
+                        throw new Error(msg);
+                    });
+                }
+                return resp.json();
+            }).then(function(data) {
+                if (!data || data.ok !== true) throw new Error('保存失败');
+                if (seq === webModelSaveSeq) _applyWebModelPayload(data);
+                return { ok: true, data: data };
+            }).catch(function(err) {
+                var msg = (err && err.message) ? err.message : '请重试';
+                if (seq === webModelSaveSeq) {
+                    webModelSelection = {
+                        model: confirmedSel.model,
+                        reasoning_effort: confirmedSel.reasoning_effort
+                    };
+                    webModelState = confirmedState;
+                    _renderWebModelUI();
+                    _modelToast('保存失败：' + msg);
+                }
+                return { ok: false, error: err };
+            });
+
+            webModelSavePromise = put;
+            return put;
+        }
+
+        function _sliderIndexFromClientX(clientX) {
+            var stops = (webModelState && webModelState.stops) || [];
+            if (stops.length <= 1) return 0;
+            var track = _modelEl('modelSliderTrack');
+            if (!track || typeof track.getBoundingClientRect !== 'function') {
+                return _stopIndexForSelection(webModelSelection.model, webModelSelection.reasoning_effort);
+            }
+            var rect = track.getBoundingClientRect();
+            if (!rect || !rect.width) {
+                return _stopIndexForSelection(webModelSelection.model, webModelSelection.reasoning_effort);
+            }
+            var ratio = (Number(clientX) - rect.left) / rect.width;
+            ratio = Math.max(0, Math.min(1, ratio));
+            return Math.round(ratio * (stops.length - 1));
+        }
+
+        function _selectSliderStop(idx) {
+            var stops = (webModelState && webModelState.stops) || [];
+            if (!stops.length) return;
+            idx = Math.max(0, Math.min(stops.length - 1, idx));
+            var stop = stops[idx];
+            if (!stop) return;
+            if (webModelSelection.model === stop.model
+                    && webModelSelection.reasoning_effort === stop.effort) {
+                _renderWebModelUI();
+                return;
+            }
+            _saveWebModelSelection(stop.model, stop.effort);
+        }
+
+        function _fillModelList(listId, groupId, models, canCrossBorder) {
+            var list = _modelEl(listId);
+            var group = _modelEl(groupId);
+            if (group) group.hidden = !models.length;
+            if (!list) return;
+            list.innerHTML = '';
+            models.forEach(function(m) {
+                var disabled = !!m.overseas && !canCrossBorder;
+                var btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'model-option' + ((webModelDraft && webModelDraft.model === m.id) ? ' selected' : '');
+                btn.disabled = disabled;
+                if (btn.setAttribute) btn.setAttribute('data-model', m.id);
+                var main = document.createElement('span');
+                main.className = 'model-option-main';
+                var label = document.createElement('span');
+                label.className = 'model-option-label';
+                label.textContent = m.label || m.id;
+                var idEl = document.createElement('span');
+                idEl.className = 'model-option-id';
+                idEl.textContent = m.id;
+                main.appendChild(label);
+                main.appendChild(idEl);
+                btn.appendChild(main);
+                if (m.overseas) {
+                    var tag = document.createElement('span');
+                    tag.className = 'model-option-tag';
+                    tag.textContent = disabled ? '需同意出境' : '海外';
+                    btn.appendChild(tag);
+                }
+                btn.addEventListener('click', function() {
+                    if (disabled || !webModelDraft) return;
+                    webModelDraft.model = m.id;
+                    var efforts = m.efforts || ['off'];
+                    if (efforts.indexOf(webModelDraft.reasoning_effort) < 0) {
+                        webModelDraft.reasoning_effort = m.default_effort || efforts[0] || 'off';
+                    }
+                    _renderAdvancedModelPanel();
+                });
+                list.appendChild(btn);
+            });
+        }
+
+        function _renderAdvancedModelPanel() {
+            if (!webModelState || !webModelDraft) return;
+            var can = !!webModelState.can_cross_border;
+            var banner = _modelEl('modelConsentBanner');
+            if (banner) banner.hidden = can;
+            var models = webModelState.models || [];
+            var domestic = models.filter(function(m) { return !m.overseas; });
+            var overseas = models.filter(function(m) { return !!m.overseas; });
+            _fillModelList('modelListDomestic', 'modelGroupDomestic', domestic, can);
+            _fillModelList('modelListOverseas', 'modelGroupOverseas', overseas, can);
+
+            var current = null;
+            for (var i = 0; i < models.length; i++) {
+                if (models[i].id === webModelDraft.model) { current = models[i]; break; }
+            }
+            var efforts = (current && current.efforts) || ['off'];
+            var effortList = _modelEl('modelEffortList');
+            if (effortList) {
+                effortList.innerHTML = '';
+                efforts.forEach(function(eff) {
+                    var btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'model-effort-option'
+                        + (webModelDraft.reasoning_effort === eff ? ' selected' : '');
+                    btn.textContent = _modelEffortLabel(eff);
+                    if (btn.setAttribute) {
+                        btn.setAttribute('role', 'radio');
+                        btn.setAttribute('aria-checked',
+                            webModelDraft.reasoning_effort === eff ? 'true' : 'false');
+                    }
+                    btn.addEventListener('click', function() {
+                        if (!webModelDraft) return;
+                        webModelDraft.reasoning_effort = eff;
+                        _renderAdvancedModelPanel();
+                    });
+                    effortList.appendChild(btn);
+                });
+            }
+            var okBtn = _modelEl('modelAdvancedOk');
+            if (okBtn) okBtn.disabled = !webModelDraft.model || !webModelDraft.reasoning_effort;
+        }
+
+        function _openAdvancedModelPanel() {
+            if (!webModelState) return;
+            var models = webModelState.models || [];
+            var can = !!webModelState.can_cross_border;
+            webModelDraft = {
+                model: webModelSelection.model,
+                reasoning_effort: webModelSelection.reasoning_effort
+            };
+            var found = null;
+            for (var i = 0; i < models.length; i++) {
+                if (models[i].id === webModelDraft.model) { found = models[i]; break; }
+            }
+            if (!found || (found.overseas && !can)) {
+                var firstAllowed = null;
+                for (var j = 0; j < models.length; j++) {
+                    if (!models[j].overseas || can) { firstAllowed = models[j]; break; }
+                }
+                if (firstAllowed) {
+                    webModelDraft.model = firstAllowed.id;
+                    var efs = firstAllowed.efforts || ['off'];
+                    if (efs.indexOf(webModelDraft.reasoning_effort) < 0) {
+                        webModelDraft.reasoning_effort = firstAllowed.default_effort || efs[0] || 'off';
+                    }
+                }
+            } else if ((found.efforts || []).indexOf(webModelDraft.reasoning_effort) < 0) {
+                webModelDraft.reasoning_effort = found.default_effort
+                    || (found.efforts && found.efforts[0]) || 'off';
+            }
+            _renderAdvancedModelPanel();
+            var overlay = _modelEl('modelAdvancedOverlay');
+            if (overlay) overlay.hidden = false;
+            var focusTarget = _modelEl('modelAdvancedClose');
+            if (focusTarget && typeof focusTarget.focus === 'function') {
+                try { focusTarget.focus(); } catch (err) { /* 忽略 */ }
+            }
+        }
+
+        function _closeAdvancedModelPanel() {
+            var overlay = _modelEl('modelAdvancedOverlay');
+            if (overlay) overlay.hidden = true;
+            webModelDraft = null;
+        }
+
+        async function _confirmAdvancedModelPanel() {
+            if (!webModelDraft || !webModelDraft.model || !webModelDraft.reasoning_effort) return;
+            var model = webModelDraft.model;
+            var effort = webModelDraft.reasoning_effort;
+            var okBtn = _modelEl('modelAdvancedOk');
+            if (okBtn) okBtn.disabled = true;
+            var result = await _saveWebModelSelection(model, effort);
+            if (okBtn) okBtn.disabled = false;
+            if (result && result.ok) _closeAdvancedModelPanel();
+        }
+
+        function _bindWebModelEvents() {
+            if (webModelBound) return;
+            webModelBound = true;
+            var pill = _modelEl('modelPill');
+            if (pill) {
+                pill.addEventListener('click', function(e) {
+                    if (e && e.stopPropagation) e.stopPropagation();
+                    _setModelSliderOpen(!webModelSliderOpen);
+                });
+            }
+            var advBtn = _modelEl('modelAdvancedBtn');
+            if (advBtn) {
+                advBtn.addEventListener('click', function(e) {
+                    if (e && e.stopPropagation) e.stopPropagation();
+                    _setModelSliderOpen(false);
+                    _openAdvancedModelPanel();
+                });
+            }
+            var track = _modelEl('modelSliderTrack');
+            if (track) {
+                var pointerActive = false;
+                var dragIndex = null;
+                var previewAt = function(clientX) {
+                    dragIndex = _sliderIndexFromClientX(clientX);
+                    _renderWebModelUI(dragIndex);
+                };
+                track.addEventListener('pointerdown', function(e) {
+                    pointerActive = true;
+                    dragIndex = null;
+                    try {
+                        if (typeof track.setPointerCapture === 'function' && e && e.pointerId !== undefined) {
+                            track.setPointerCapture(e.pointerId);
+                        }
+                    } catch (err) { /* 忽略：capture 失败仍可拖动 */ }
+                    previewAt(e && e.clientX);
+                    if (e && e.preventDefault) e.preventDefault();
+                });
+                track.addEventListener('pointermove', function(e) {
+                    if (!pointerActive) return;
+                    previewAt(e && e.clientX);
+                });
+                var finishDrag = function(e) {
+                    if (!pointerActive) return;
+                    pointerActive = false;
+                    var idx = (dragIndex !== null) ? dragIndex : _sliderIndexFromClientX(e && e.clientX);
+                    dragIndex = null;
+                    _selectSliderStop(idx);
+                };
+                track.addEventListener('pointerup', finishDrag);
+                track.addEventListener('pointercancel', function() {
+                    pointerActive = false;
+                    dragIndex = null;
+                    _renderWebModelUI();
+                });
+                track.addEventListener('keydown', function(e) {
+                    var stops = (webModelState && webModelState.stops) || [];
+                    if (!stops.length) return;
+                    var idx = _stopIndexForSelection(webModelSelection.model, webModelSelection.reasoning_effort);
+                    var next = idx;
+                    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = Math.max(0, idx - 1);
+                    else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = Math.min(stops.length - 1, idx + 1);
+                    else if (e.key === 'Home') next = 0;
+                    else if (e.key === 'End') next = stops.length - 1;
+                    else if (e.key === 'Escape') { _setModelSliderOpen(false); return; }
+                    else return;
+                    if (e.preventDefault) e.preventDefault();
+                    if (e.stopPropagation) e.stopPropagation();
+                    _selectSliderStop(next);
+                });
+            }
+            var card = _modelEl('modelSliderCard');
+            if (card) {
+                card.addEventListener('keydown', function(e) {
+                    if (e && e.key === 'Escape') _setModelSliderOpen(false);
+                });
+            }
+            document.addEventListener('click', function(e) {
+                if (!webModelSliderOpen) return;
+                var c = _modelEl('modelSliderCard');
+                var p = _modelEl('modelPill');
+                var target = e && e.target;
+                if (c && target && c.contains && c.contains(target)) return;
+                if (p && target && p.contains && p.contains(target)) return;
+                _setModelSliderOpen(false);
+            });
+            var closeBtn = _modelEl('modelAdvancedClose');
+            if (closeBtn) closeBtn.addEventListener('click', _closeAdvancedModelPanel);
+            var cancelBtn = _modelEl('modelAdvancedCancel');
+            if (cancelBtn) cancelBtn.addEventListener('click', _closeAdvancedModelPanel);
+            var okBtn = _modelEl('modelAdvancedOk');
+            if (okBtn) okBtn.addEventListener('click', _confirmAdvancedModelPanel);
+            var overlay = _modelEl('modelAdvancedOverlay');
+            if (overlay) {
+                overlay.addEventListener('click', function(e) {
+                    if (e && e.target === overlay) _closeAdvancedModelPanel();
+                });
+            }
+            document.addEventListener('keydown', function(e) {
+                if (!e || e.key !== 'Escape') return;
+                var ov = _modelEl('modelAdvancedOverlay');
+                if (ov && !ov.hidden) {
+                    if (e.preventDefault) e.preventDefault();
+                    _closeAdvancedModelPanel();
+                }
+            });
+        }
+
+        async function initWebModelSettings() {
+            try {
+                var resp = await _webModelFetch(
+                    '/api/chat/web-settings?agent_hash=' + encodeURIComponent(AGENT_HASH),
+                    { method: 'GET', credentials: 'same-origin', headers: { 'Accept': 'application/json' } }
+                );
+                if (!resp || !resp.ok) throw new Error('HTTP ' + (resp ? resp.status : 'ERR'));
+                var data = await resp.json();
+                if (!data || data.ok !== true) throw new Error('invalid payload');
+                _applyWebModelPayload(data);
+                _bindWebModelEvents();
+            } catch (e) {
+                console.warn('[web-model-settings] 初始化失败，隐藏模型控件:', e);
+                var bar = _modelEl('modelBar');
+                if (bar) bar.hidden = true;
+            }
+        }
 
         function _turnPayload(turn) {
             if (!DURABLE_RUN || !turn) return null;
@@ -3245,7 +4105,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 imageUrl: selectedImagePath || selectedImageBase64,
                 filePath: selectedFilePath,
                 fileName: selectedFileName,
-                transport: 'sse'
+                transport: 'sse',
+                ..._modelTurnFields()
             });
         }
 
@@ -3343,7 +4204,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 imageUrl: imageData,
                 filePath: fileDataPath,
                 fileName: fileDataName,
-                transport: 'sse'
+                transport: 'sse',
+                ..._modelTurnFields()
             });
             currentTurn = turn;
             _persistTurn(turn);
@@ -3576,7 +4438,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                         agentHash: AGENT_HASH,
                         sessionId: currentSessionId,
                         content: text,
-                        transport: 'sse'
+                        transport: 'sse',
+                        ..._modelTurnFields()
                     });
                 }
             }

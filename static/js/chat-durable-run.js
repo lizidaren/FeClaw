@@ -90,7 +90,7 @@
     function begin(opts, now) {
         opts = opts || {};
         var at = _now(now);
-        return {
+        var turn = {
             v: 1,
             client_request_id: newClientRequestId(opts.agentHash, at),
             agent_hash: String(opts.agentHash || ''),
@@ -106,6 +106,11 @@
             attempts: 0,
             created_at: at
         };
+        // WebChat 模型/思考强度快照（本轮原子生效；重试/恢复复用同一值）
+        if (opts.model) turn.model = String(opts.model);
+        var effort = opts.reasoningEffort || opts.reasoning_effort;
+        if (effort) turn.reasoning_effort = String(effort);
+        return turn;
     }
 
     /** 同一 turn → 同一请求体（字段与 ChatRequest 对齐，extra="forbid"）。 */
@@ -113,7 +118,7 @@
         if (!turn || !ID_RE.test(String(turn.client_request_id || ''))) {
             throw new Error('client_request_id 缺失或格式非法');
         }
-        return {
+        var payload = {
             content: turn.content || '',
             session_id: turn.session_id || null,
             image_url: turn.image_url || null,
@@ -123,6 +128,14 @@
             agent_hash: agentHash || turn.agent_hash || '',
             client_request_id: turn.client_request_id
         };
+        // 仅在显式设置过时附加（旧客户端/旧 turn 的请求体形状不变）
+        if (typeof turn.model === 'string' && turn.model) {
+            payload.model = turn.model;
+        }
+        if (typeof turn.reasoning_effort === 'string' && turn.reasoning_effort) {
+            payload.reasoning_effort = turn.reasoning_effort;
+        }
+        return payload;
     }
 
     function save(turn, storage) {

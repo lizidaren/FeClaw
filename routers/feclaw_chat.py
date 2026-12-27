@@ -14,7 +14,7 @@ import hashlib
 import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 from typing import Any, Dict, Optional, List, Union
 from datetime import datetime
 
@@ -68,6 +68,40 @@ class ChatRequest(BaseModel):
     agent_hash: str = Field(..., min_length=1)  # body 优先于同名 query 参数
     # R5b/T06：可选幂等键。缺省=None **完整保留旧客户端行为**（无自动重试去重保障）。
     client_request_id: Optional[str] = Field(default=None, max_length=64)
+    # WebChat 模型/思考强度滑块：本轮显式覆盖（不传则用 agent 级 Web 设置）
+    model: Optional[str] = None
+    reasoning_effort: Optional[str] = None  # off | low | high | max
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value):
+        if value is None:
+            return None
+        from services.web_model_settings import canonical_model
+        canon = canonical_model(value)
+        if canon is None:
+            raise ValueError(f"未知或不支持的模型: {value}")
+        return canon
+
+    @field_validator("reasoning_effort")
+    @classmethod
+    def _validate_reasoning_effort(cls, value):
+        if value is None:
+            return None
+        text = str(value).strip().lower()
+        if text not in ("off", "low", "high", "max"):
+            raise ValueError(f"非法思考强度: {value}")
+        return text
+
+
+class WebSettingsUpdateRequest(BaseModel):
+    """PUT /api/chat/web-settings 请求体。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_hash: str = Field(..., min_length=1)
+    model: str = Field(..., min_length=1)
+    reasoning_effort: str = Field(..., min_length=1)
 
 
 class SessionResponse(BaseModel):
@@ -278,6 +312,8 @@ def request_fingerprint_payload(request: "ChatRequest") -> Dict[str, Any]:
         "image_sha256": _digest(request.image_url),
         "file_path": request.file_path,
         "file_name": request.file_name,
+        "model": request.model,
+        "reasoning_effort": request.reasoning_effort,
     }
 
 
@@ -451,6 +487,8 @@ def _build_runner_factory(
     message_store_flag: Optional[str],
     accepted: Dict[str, Any],
     budget_ledger: Any = None,
+    model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
 ):
     """构造 run task 的执行入口：**自己开会话**，绝不复用请求作用域 session。
 
@@ -482,6 +520,8 @@ def _build_runner_factory(
                     channel=channel,
                     accepted=accepted,
                     budget_ledger=budget_ledger,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
                 ):
                     yield chunk
             finally:
@@ -620,6 +660,8 @@ def _runner_reconnect_response(
     target_hash: str,
     request: "ChatRequest",
     message_store_flag: Optional[str],
+    model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
 ):
     """幂等命中（同 ID 重试/重连）的 runner 分支：不新增路由、不重复执行。"""
     run_id = accepted_run["run_id"]
@@ -646,6 +688,8 @@ def _runner_reconnect_response(
             message_store_flag=message_store_flag,
             accepted=accepted_run,
             budget_ledger=budget_ledger,
+            model=model,
+            reasoning_effort=reasoning_effort,
         )
         started = supervisor.start(
             run_id,
@@ -778,6 +822,129 @@ def serialize_session_detail(session, agent=None) -> SessionDetailResponse:
     )
 
 
+def _resolve_request_web_settings(
+    db: Session,
+    *,
+    user_id: int,
+    agent_hash: str,
+    channel: str,
+    model: Optional[str],
+    reasoning_effort: Optional[str],
+):
+    """把请求级 model / reasoning_effort（或 web 渠道配置默认）解析为最终值。
+
+    非 web 渠道且请求未显式携带时返回 ``(None, None)``，保持原有行为。
+    校验失败抛 ``HTTPException``（携带机器可读 ``error_code``）。
+    """
+    from services.web_model_settings import (
+        WebModelSettingsError,
+        get_consent_state,
+        resolve_effective_settings,
+    )
+
+    has_explicit = (model is not None) or (reasoning_effort is not None)
+    if channel != "web" and not has_explicit:
+        return None, None
+
+    _state, consent = get_consent_state(db, user_id)
+    try:
+        resolved_model, resolved_effort = resolve_effective_settings(
+            db,
+            agent_hash,
+            consent=consent,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+    except WebModelSettingsError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error_code": exc.error_code, "message": str(exc)},
+        ) from exc
+    return resolved_model, resolved_effort
+
+
+def _authorize_web_settings_agent(
+    request: Request, agent_hash: str, db: Session, user_id: int
+) -> str:
+    from models.database import AgentProfile
+
+    target = (agent_hash or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="agent_hash is required")
+    agent = db.query(AgentProfile).filter(AgentProfile.hash == target).first()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    if not agent_belongs_to_user(agent, user_id):
+        raise HTTPException(status_code=403, detail="无权访问")
+    require_totp_scope(request, target)
+    return target
+
+
+@router.get("/api/chat/web-settings")
+async def get_web_settings(
+    request: Request,
+    agent_hash: str = Query(..., description="Agent hash"),
+    user_id: int = Depends(get_agent_scoped_user_id),
+    db: Session = Depends(get_db),
+):
+    """读取当前 agent 的 Web 模型/思考强度设置（登录 + 归属校验）。"""
+    from services.web_model_settings import build_web_settings_payload
+
+    target = _authorize_web_settings_agent(request, agent_hash, db, user_id)
+    return build_web_settings_payload(db, target, user_id)
+
+
+@router.put("/api/chat/web-settings")
+async def put_web_settings(
+    request: Request,
+    body: WebSettingsUpdateRequest,
+    user_id: int = Depends(get_agent_scoped_user_id),
+    _csrf: None = Depends(csrf_protect),
+    db: Session = Depends(get_db),
+):
+    """保存当前 agent 的 Web 模型/思考强度设置（登录 + 归属 + CSRF）。"""
+    from services.web_model_settings import (
+        CrossBorderConsentRequiredError,
+        WebModelSettingsError,
+        build_web_settings_payload,
+        get_consent_state,
+        resolve_effective_settings,
+        save_web_settings,
+    )
+
+    target = _authorize_web_settings_agent(request, body.agent_hash, db, user_id)
+    _state, consent = get_consent_state(db, user_id)
+    try:
+        model, effort = resolve_effective_settings(
+            db,
+            target,
+            consent=consent,
+            model=body.model,
+            reasoning_effort=body.reasoning_effort,
+        )
+    except CrossBorderConsentRequiredError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"error_code": exc.error_code, "message": str(exc)},
+        ) from exc
+    except WebModelSettingsError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error_code": exc.error_code, "message": str(exc)},
+        ) from exc
+
+    try:
+        save_web_settings(db, target, model, effort)
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logging.getLogger(__name__).error(
+            "[web-settings] 保存失败 agent=%s: %s", target, exc
+        )
+        raise HTTPException(status_code=500, detail="保存设置失败") from exc
+
+    return build_web_settings_payload(db, target, user_id)
+
+
 # ========== 路由 ==========
 
 @router.post("/api/chat/stream")
@@ -871,6 +1038,17 @@ async def chat_stream(
     # FIX-A：totp 令牌（Agent 作用域）只能聊它自己的那个 Agent，不能越界同用户的其他 Agent
     require_totp_scope(req, target_hash)
 
+    # WebChat 模型滑块：解析有效设置（含数据出境强制校验）。非法/未同意在返回
+    # StreamingResponse 之前直接 4xx，绝不发给上游。
+    effective_model, effective_effort = _resolve_request_web_settings(
+        db,
+        user_id=user_id,
+        agent_hash=target_hash,
+        channel=request.channel,
+        model=request.model,
+        reasoning_effort=request.reasoning_effort,
+    )
+
     # ===== Gen 2 (IM Agent) 分支 =====
     if getattr(target_agent, "agent_mode", "classic") == "im":
         # Gen 2 不允许显式 session_id —— 服务端按 (agent_hash, channel) 自动组合
@@ -955,6 +1133,8 @@ async def chat_stream(
                         target_hash=target_hash,
                         request=request,
                         message_store_flag=req.headers.get("x-feclaw-message-store"),
+                        model=effective_model,
+                        reasoning_effort=effective_effort,
                     )
             # 幂等命中：不建会话、不下载、不调模型，只报告已有 run 状态。
             return StreamingResponse(
@@ -1012,6 +1192,8 @@ async def chat_stream(
             message_store_flag=req.headers.get("x-feclaw-message-store"),
             accepted=accepted_run,
             budget_ledger=budget_ledger,
+            model=effective_model,
+            reasoning_effort=effective_effort,
         )
         started = supervisor.start(
             accepted_run["run_id"], factory=factory, expected_version=1,
@@ -1048,6 +1230,8 @@ async def chat_stream(
             file_name=request.file_name,
             channel=request.channel,
             accepted=accepted_run,
+            model=effective_model,
+            reasoning_effort=effective_effort,
         ),
         media_type="text/event-stream",
         headers={
@@ -1465,6 +1649,8 @@ async def chat_websocket(websocket: WebSocket):
             image_url = data.get("image_url")
             file_path = data.get("file_path")
             file_name = data.get("file_name")
+            req_model = data.get("model")
+            req_effort = data.get("reasoning_effort")
 
             if not content and not image_url and not file_path:
                 await websocket.send_json({"type": "error", "code": "EMPTY_INPUT", "message": "消息内容为空"})
@@ -1550,8 +1736,32 @@ async def chat_websocket(websocket: WebSocket):
                 await websocket.send_json({"type": "done", "session_id": session_id, "usage": {"input_tokens": 0, "output_tokens": 0}})
                 continue
 
+            ws_model = None
+            ws_effort = None
+            if req_model is not None or req_effort is not None:
+                try:
+                    ws_model, ws_effort = _resolve_request_web_settings(
+                        db,
+                        user_id=user_id,
+                        agent_hash=agent_hash,
+                        channel="web",
+                        model=req_model,
+                        reasoning_effort=req_effort,
+                    )
+                except HTTPException as exc:
+                    detail = exc.detail if isinstance(exc.detail, dict) else {}
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": detail.get("error_code") or "INVALID_MODEL_SETTINGS",
+                        "message": detail.get("message") or str(exc.detail),
+                    })
+                    continue
+
             try:
-                async for sse_str in chat_service.chat_stream(content, session_id, image_url, file_path, file_name):
+                async for sse_str in chat_service.chat_stream(
+                    content, session_id, image_url, file_path, file_name,
+                    model=ws_model, reasoning_effort=ws_effort,
+                ):
                     event_type, event_data = _parse_sse(sse_str)
                     if event_type:
                         payload = {"type": event_type}

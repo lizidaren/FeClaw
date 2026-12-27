@@ -763,6 +763,70 @@ class AgentExecutor:
             return False
         return config.get("deep_thinking") is True
 
+    def _resolve_web_reasoning_effort(self) -> str:
+        """Web 渠道的思考强度配置优先级：reasoning_effort > deep_thinking > 全局默认。
+
+        仅在 ``_runtime_channel() == "web"`` 时调用；其他渠道保持原行为。
+        """
+        config = None
+        try:
+            config = self.tools.get_effective_config(self._runtime_channel())
+        except Exception as exc:  # noqa: BLE001 - 配置读取失败不应中断对话
+            logger.warning(
+                "[AgentExecutor] web reasoning_effort 读取失败 hash=%s: %s",
+                self.agent_hash, exc,
+            )
+        if isinstance(config, dict):
+            sources = getattr(config, "sources", None)
+            if not isinstance(sources, dict):
+                sources = {}
+
+            def _from_db(key: str) -> bool:
+                # 无 sources 元信息（mock dict）时按「值存在」处理；有元信息时只认 db 行。
+                if key not in config:
+                    return False
+                if not sources:
+                    return True
+                return sources.get(key) == "db"
+
+            raw_effort = config.get("reasoning_effort")
+            if _from_db("reasoning_effort") and isinstance(raw_effort, str):
+                effort = raw_effort.strip().lower()
+                if effort in ("off", "low", "high", "max"):
+                    return effort
+
+            if _from_db("deep_thinking"):
+                raw_dt = config.get("deep_thinking")
+                if isinstance(raw_dt, bool):
+                    return "high" if raw_dt else "off"
+                parsed = str(raw_dt).strip().lower()
+                if parsed in ("true", "1", "yes"):
+                    return "high"
+                if parsed in ("false", "0", "no", "off"):
+                    return "off"
+
+        default = str(getattr(settings, "AGENT_LLM_REASONING_EFFORT", "off") or "off")
+        default = default.strip().lower()
+        return default if default in ("off", "low", "high", "max") else "off"
+
+    def _resolve_runtime_model(self, explicit_model: Optional[str]) -> str:
+        """模型优先级：显式 passed model > agent config.llm_model（web） > MAIN_TEXT_MODEL。
+
+        非 web 渠道不读新的 agent 级 Web 模型配置，保持原有行为。
+        """
+        if isinstance(explicit_model, str) and explicit_model.strip():
+            return explicit_model.strip()
+        if self._runtime_channel() == "web":
+            try:
+                from services.web_model_settings import configured_model_for_agent
+                return configured_model_for_agent(self.agent_hash)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[AgentExecutor] llm_model 读取失败 hash=%s: %s",
+                    self.agent_hash, exc,
+                )
+        return settings.MAIN_TEXT_MODEL
+
     async def chat_with_tools(
         self,
         messages: List[Dict],
@@ -774,22 +838,33 @@ class AgentExecutor:
 
         Args:
             messages: 对话消息列表
-            provider: LLM 提供商（默认从 MAIN_TEXT_MODEL 的 registry 解析）
-            model: 模型名称（默认 settings.MAIN_TEXT_MODEL）
-            reasoning_effort: 深度思考强度（默认 settings.AGENT_LLM_REASONING_EFFORT）
+            provider: LLM 提供商（默认从最终模型的 registry 解析）
+            model: 模型名称（默认：web 读 agent config.llm_model，其余 MAIN_TEXT_MODEL）
+            reasoning_effort: 深度思考强度（显式传参优先级最高）
         """
         _t0 = time.time()
-        logger.warning(f"[TIMING] chat_with_tools start, agent={self.agent_hash}, model={model or settings.MAIN_TEXT_MODEL}")
+        actual_model = self._resolve_runtime_model(model)
+        logger.warning(f"[TIMING] chat_with_tools start, agent={self.agent_hash}, model={actual_model}")
 
-        actual_model = model or settings.MAIN_TEXT_MODEL
         from services.model_registry import resolve as _exec_resolve
         actual_provider = provider or _exec_resolve(actual_model)["provider"]
-        actual_reasoning = reasoning_effort if reasoning_effort is not None else settings.AGENT_LLM_REASONING_EFFORT
-        # C-2：deep_thinking 的运行时读取（命名空间 / 大小写由
-        # _resolve_deep_thinking 统一，避免「设置页保存成功但不生效」）。
-        if self._resolve_deep_thinking():
-            actual_reasoning = 'high'
-            logger.info(f"[AgentExecutor] deep_thinking=True for {self.agent_hash}")
+
+        explicit_effort = (
+            reasoning_effort.strip().lower()
+            if isinstance(reasoning_effort, str) and reasoning_effort.strip()
+            else None
+        )
+        if explicit_effort in ("off", "low", "high", "max"):
+            # 显式 passed reasoning_effort 优先级最高（不被 deep_thinking 覆盖）。
+            actual_reasoning = explicit_effort
+        elif self._runtime_channel() == "web":
+            actual_reasoning = self._resolve_web_reasoning_effort()
+        else:
+            actual_reasoning = settings.AGENT_LLM_REASONING_EFFORT
+            # C-2：非 web 渠道保持原有 deep_thinking 覆盖行为。
+            if self._resolve_deep_thinking():
+                actual_reasoning = 'high'
+                logger.info(f"[AgentExecutor] deep_thinking=True for {self.agent_hash}")
 
         # 0. 检查 Agent 状态
         if self.agent_profile.status == "pending":
