@@ -547,6 +547,7 @@ class Settings(BaseSettings):
     # ── AGSX 远程沙箱（主路径；bwrap 仍为回退）──
     SANDBOX_BACKEND: str = "bwrap"            # "bwrap" | "agsx"
     AGSX_E2B_DOMAIN: str = ""                 # 例 ap-guangzhou.tencentags.com
+    E2B_DOMAIN: str = ""                      # 兼容 e2b SDK 的全局环境变量（生产 .env 可能单独设置）
     AGSX_API_KEY: str = ""                    # 从 .env 注入，不写死
     AGSX_TEMPLATE: str = ""                   # AGSX 沙箱工具名（生产填 feclaw-agent-v2；挂载由存储模板 + metadata.agent_hash 复用键决定）
     AGSX_IDLE_PAUSE_SECONDS: int = 600        # 无后台进程空闲多久 → pause

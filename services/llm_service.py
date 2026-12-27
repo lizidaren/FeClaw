@@ -1003,7 +1003,7 @@ class OpenRouterProvider(LLMProvider):
                 response.raise_for_status()
                 result = response.json()
                 if result.get("error"):
-                    raise RuntimeError(f"OpenRouter error: {result["error"]}")
+                    raise RuntimeError(f"OpenRouter error: {result['error']}")
                 usage = result.get("usage")
                 if usage_holder is not None:
                     usage_holder[0] = usage

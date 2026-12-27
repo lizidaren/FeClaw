@@ -154,7 +154,7 @@ echo
 # 排除规则直接复用仓库的 .gitignore（rsync 不读它，得显式引入），避免把 dev 产物传上去。
 echo "--- 1. 同步代码（rsync）---"
 rsync -az $DRY_RUN --itemize-changes \
-  --exclude '.git/' --exclude 'venv/' --exclude '.venv/' \
+  --exclude '.git' --exclude 'venv/' --exclude '.venv/' \
   --filter=':- .gitignore' \
   -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=no" \
   "$LOCAL_DIR/" "$SERVER:$REMOTE_DIR/"
