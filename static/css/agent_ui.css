@@ -341,15 +341,17 @@ a.list-card:hover { border-color: var(--accent); }
   line-height: 1.5;
 }
 .qr-box {
-  width: 200px;
-  height: 200px;
+  width: 252px;
+  height: 252px;
+  padding: 36px;
+  box-sizing: border-box;
   margin: 16px auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--surface-2);
+  background: #ffffff;
   border-radius: 12px;
-  color: var(--text-3);
+  color: #888;
   font-size: 13px;
   overflow: hidden;
 }
