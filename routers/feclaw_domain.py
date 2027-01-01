@@ -135,6 +135,16 @@ def _forbidden_page(request: Request, message: str = "无权访问该页面") ->
     return brand_error_page(403, message=message, heading="403")
 
 
+def _cst_text(value):
+    """存储层 UTC datetime → 北京时间显示文本（YYYY-MM-DD HH:MM）。"""
+    if not value:
+        return None
+    moment = value
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(_CST).strftime("%Y-%m-%d %H:%M")
+
+
 def get_agent_info(agent_hash: str) -> Optional[dict]:
     """获取 Agent 信息"""
     db = SessionLocal()
@@ -157,8 +167,8 @@ def get_agent_info(agent_hash: str) -> Optional[dict]:
             "name": agent.name or f"Agent {agent.hash}",
             "user_id": agent.user_id,
             "status": agent.status,
-            "created_at": agent.created_at.strftime("%Y-%m-%d %H:%M") if agent.created_at else "未知",
-            "initialized_at": agent.initialized_at.strftime("%Y-%m-%d %H:%M") if agent.initialized_at else None,
+            "created_at": _cst_text(agent.created_at) or "未知",
+            "initialized_at": _cst_text(agent.initialized_at),
             "channels": channels,
             "totp_secret": agent.totp_secret
         }
