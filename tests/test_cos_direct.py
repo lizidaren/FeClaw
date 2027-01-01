@@ -389,14 +389,13 @@ class TestChatPageCosDirectFrontend:
 
     def test_chat_page_image_path_state_and_precedence(self):
         text = _read("templates/agent_chat.html")
-        assert "let selectedImagePath" in text
-        assert "let imageUploadPromise" in text
+        assert "let pendingAttachments" in text
         assert "workspace/images/web_" in text
         assert "function uploadImageToVFS" in text
-        # 发送时优先 VFS 路径
-        assert "selectedImagePath || selectedImageBase64" in text
-        # 发送前 await 上传
-        assert "await imageUploadPromise" in text
-        # 清除时重置路径与 Promise
-        assert "selectedImagePath = null" in text
-        assert "imageUploadPromise = null" in text
+        # 发送时优先 VFS 路径（失败回退本地 base64 预览）
+        assert "item.path || item.localPreview" in text
+        # 发送前 await 全部附件上传
+        assert "await waitForPendingUploads()" in text
+        # 发送后清空待发送附件
+        assert "function clearPendingAttachments" in text
+        assert "function _uniqueUploadPath" in text
