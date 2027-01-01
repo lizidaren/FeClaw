@@ -27,7 +27,7 @@ class BashToolsMixin(AgentToolsServiceBase):
     @tool(
         description=(
             '在一个隔离的 Linux 沙箱中执行 bash 命令（每个 agent 有自己的持久工作机）。'
-            '可访问 /workspace/（持久工作区，挂载 COS，跨会话保留）和 /uploads/ 等目录；'
+            '可访问 /workspace/（持久工作区，挂载 COS，跨会话保留；上传文件在 /workspace/uploads/）；'
             '支持任意 shell 命令，包括 python3 / python3.12 / pip 等。'
             'Python 代码推荐用 -c "code" 或 script.py 方式执行。'
             'background=true 时在后台运行命令，返回 pid 与日志路径（仅 AGSX 后端可用）。'

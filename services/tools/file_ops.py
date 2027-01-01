@@ -206,7 +206,7 @@ class FileOpsMixin(AgentToolsServiceBase):
 
     # ========== 文件工具 ==========
 
-    @tool(description="读取文件。path 用绝对路径（以 / 开头），如 /workspace/soul.md 或 /mnt/group/{group_id}/shared.md。读取图片（.png/.jpg/.jpeg/.webp/.gif/.bmp/.heic/.ico）会把图片内容加入上下文（多模态模型直接看图；非多模态模型返回文字描述）。⚠️ 必须使用用户消息中「图片路径:」标注的路径，禁止自己构造路径。", category="file")
+    @tool(description="读取文件。path 用绝对路径（以 / 开头），如 /workspace/agent/soul.md 或 /mnt/group/{group_id}/shared.md。读取图片（.png/.jpg/.jpeg/.webp/.gif/.bmp/.heic/.ico）会把图片内容加入上下文（多模态模型直接看图；非多模态模型返回文字描述）。⚠️ 必须使用用户消息中「图片路径:」标注的路径，禁止自己构造路径。", category="file")
     async def file_read(self, path: str) -> str:
         """从 COS 读取文件"""
         # 图片：不按文本解码（避免数百 KB 二进制污染上下文），改走权限/路径校验后

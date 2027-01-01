@@ -15,7 +15,7 @@
 
 ### 保存文件
 
-用 VFS `echo` 或 `cat` 命令将 JSXGraph 代码写入 `workspace/xxx.jsxgraph`。
+用 VFS `echo` 或 `cat` 命令将 JSXGraph 代码写入 `/workspace/xxx.jsxgraph`。
 **只写入 JSXGraph 的 JavaScript 代码，不含 HTML 标签和 script 标签。**
 
 ### 分享链接

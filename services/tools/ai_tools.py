@@ -538,7 +538,7 @@ class AIToolsMixin(AgentToolsServiceBase):
                     log_path = None
                     try:
                         today = datetime.now().strftime("%Y-%m-%d")
-                        log_dir = f"{TOOL_LOG_ROOT}/{today}/subagent"
+                        log_dir = f"/{TOOL_LOG_ROOT}/{today}/subagent"
                         log_path = f"{log_dir}/{call_id}.log"
 
                         log_content = f"""# Sub-agent 执行日志
@@ -657,7 +657,7 @@ class AIToolsMixin(AgentToolsServiceBase):
         此方法用于读取那些完整日志。
 
         Args:
-            log_path: VFS 日志路径，如 ".logs/tools/2026-07-19/subagent/call_id.log"
+            log_path: VFS 日志路径（绝对路径），如 "/.logs/tools/2026-07-19/subagent/call_id.log"
 
         Returns:
             完整的日志内容
@@ -672,7 +672,7 @@ class AIToolsMixin(AgentToolsServiceBase):
             and log_path.endswith(".md")
         )
         if not (is_current or is_legacy):
-            return "Error: 无效的日志路径，应为 .logs/tools/{date}/subagent/{call_id}.log 格式"
+            return "Error: 无效的日志路径，应为 /.logs/tools/{date}/subagent/{call_id}.log 格式"
 
         try:
             return await self.file_read(log_path)

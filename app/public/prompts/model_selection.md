@@ -41,7 +41,7 @@ spawn_subagent(
     model="doubao-seed-2-0-lite-260215",
     reasoning_effort="off",
     task="提取图片中的所有文字",
-    image_path="workspace/images/xxx.png"
+    image_path="/workspace/images/xxx.png"
 )
 ```
 
@@ -51,7 +51,7 @@ spawn_subagent(
     model="doubao-seed-2-0-pro-260215",
     reasoning_effort="high",
     task="解答图片中的数学题，给出详细步骤",
-    image_path="workspace/images/xxx.png"
+    image_path="/workspace/images/xxx.png"
 )
 ```
 

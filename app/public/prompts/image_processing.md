@@ -59,7 +59,7 @@ image_path="用户消息中「图片路径:」后面标注的路径，原样复�
 > 如果保存为 `.txt`，用户打开只能看到纯文本命令，无法看到图形。
 
 - **GGB命令文件扩展名**：`.2dggb`（2D）或 `.3dggb`（3D）
-- **保存路径**：`workspace/output/question_xxx.2dggb`（或 `.3dggb`）
+- **保存路径**：`/workspace/output/question_xxx.2dggb`（或 `.3dggb`）
 - **文件内容**：纯文本，每行一条GeoGebra命令
 
 ## 创建分享链接

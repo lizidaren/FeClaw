@@ -205,8 +205,8 @@ Segment(D, D1)
 
 | 命令类型 | 扩展名 | 示例路径 |
 |---------|--------|---------|
-| 仅 2D 命令 | `.2dggb` | `workspace/output/question_xxx.2dggb` |
-| 含 3D 命令 | `.3dggb` | `workspace/output/question_xxx.3dggb` |
+| 仅 2D 命令 | `.2dggb` | `/workspace/output/question_xxx.2dggb` |
+| 含 3D 命令 | `.3dggb` | `/workspace/output/question_xxx.3dggb` |
 
 执行：
 ```

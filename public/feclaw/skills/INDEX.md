@@ -15,6 +15,6 @@ Skills 是按需加载的能力引导文件。当你遇到以下场景时，查�
 ## 使用方式
 
 当用户表达的需求与上表触发关键词匹配时：
-1. 读取对应的 Skill 文件（使用完整 VFS 路径，如 `cat /public/feclaw/skills/mistake-notebook.md`）
+1. 用 `file_read` 工具读取对应的 Skill 文件（完整 VFS 路径，如 `file_read(path="/public/feclaw/skills/mistake-notebook.md")`）
 2. 按文件中的步骤执行
 3. 完成后告知用户
