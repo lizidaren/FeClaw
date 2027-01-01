@@ -712,6 +712,16 @@
 
         .message-image { margin-bottom: 8px; }
         .message-image img { max-width: 200px; max-height: 150px; border-radius: 12px; border: 2px solid var(--border); }
+        .message-file {
+            display: inline-flex; align-items: center; gap: 8px;
+            max-width: 100%; box-sizing: border-box;
+            padding: 8px 12px; margin-bottom: 8px;
+            border: 2px solid var(--border); border-radius: 10px;
+            background: var(--surface); color: var(--text);
+            font-size: 13px; line-height: 1.4; word-break: break-all;
+        }
+        .message-file::before { content: '📄'; flex: 0 0 auto; }
+        .message-file + .message-file { margin-top: -4px; }
 
         /* ── DSH 式有序时间线（暖墨阶，无彩色填充 / 无 emoji）── */
         .turn-process { margin: 0 0 12px; max-width: 100%; }
@@ -2862,7 +2872,12 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 }
             } else {
                 const mediaHtml = _historyMediaHtml(msg);
-                bodyHtml = mediaHtml + escapeHtml(content);
+                const _hFiles = (msg && Array.isArray(msg.files)) ? msg.files : [];
+                const _hFirstName = _hFiles.length
+                    ? String((_hFiles[0] && (_hFiles[0].name || _hFiles[0].path)) || '') : '';
+                const _hAutoFilePrompt = role === 'user' && _hFirstName
+                    && content === '请查看并处理这个文件：' + _hFirstName;
+                bodyHtml = mediaHtml + (_hAutoFilePrompt ? '' : escapeHtml(content));
             }
             const dataContent = role === 'user' ? ` data-content="${escapeAttr(content)}"` : '';
             // 历史老消息（无 blocks）：msg.tool_calls → 墨灰单行（无 emoji / 无彩色）
@@ -5021,8 +5036,12 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 messageContent += `<div class="message-file">${escapeHtml(fileName)}</div>`;
             }
 
-            // 添加文本内容
-            messageContent += (role === 'assistant' ? renderMarkdown(content) : escapeHtml(content));
+            // 添加文本内容（仅上传文件的自动提示语不再重复显示成一段话）
+            const _isAutoFilePrompt = role === 'user' && fileName
+                && String(content || '') === '请查看并处理这个文件：' + fileName;
+            if (!_isAutoFilePrompt) {
+                messageContent += (role === 'assistant' ? renderMarkdown(content) : escapeHtml(content));
+            }
 
             // 如果有光标，添加光标
             if (withCursor) {
