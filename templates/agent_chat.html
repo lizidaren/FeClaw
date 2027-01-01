@@ -2718,9 +2718,22 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             const _prevProcessEl = (bubble.querySelector ? bubble.querySelector('details.turn-process') : null);
             const _prevProcessOpen = !!(_prevProcessEl && _prevProcessEl.open);
             const _prevOpenRows = [];
+            const _prevRowScrolls = [];
+            const _TL_SCROLL_SEL = '.tl-detail, .tl-arg-pre, .tl-result-pre';
             if (bubble.querySelectorAll) {
                 const _prevRows = bubble.querySelectorAll('details.tl-row');
-                for (let _ri = 0; _ri < _prevRows.length; _ri++) _prevOpenRows.push(!!_prevRows[_ri].open);
+                for (let _ri = 0; _ri < _prevRows.length; _ri++) {
+                    const _row = _prevRows[_ri];
+                    _prevOpenRows.push(!!_row.open);
+                    const _rowScrolls = [];
+                    const _scrollEls = _row.querySelectorAll ? _row.querySelectorAll(_TL_SCROLL_SEL) : [];
+                    for (let _si = 0; _si < _scrollEls.length; _si++) {
+                        const _se = _scrollEls[_si];
+                        const _atBottom = (_se.scrollHeight - _se.scrollTop - _se.clientHeight) < 8;
+                        _rowScrolls.push({ top: _se.scrollTop, atBottom: _atBottom });
+                    }
+                    _prevRowScrolls.push(_rowScrolls);
+                }
             }
             bubble.innerHTML = html;
             if (_prevProcessOpen && bubble.querySelector) {
@@ -2740,6 +2753,27 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 const cursor = document.createElement('span');
                 cursor.className = 'typing-cursor';
                 if (bubble.appendChild) bubble.appendChild(cursor);
+            }
+            // 流式重绘：恢复行内可滚动元素的滚动位置（必须在 open 恢复之后，
+            // 折叠状态下 scrollHeight/clientHeight 为 0）。原本贴底则继续贴底。
+            if (bubble.querySelectorAll && _prevRowScrolls.length) {
+                const _nextRows2 = bubble.querySelectorAll('details.tl-row');
+                for (let _rk = 0; _rk < _nextRows2.length && _rk < _prevRowScrolls.length; _rk++) {
+                    const _saved = _prevRowScrolls[_rk];
+                    if (!_saved || !_saved.length) continue;
+                    const _nextEls = _nextRows2[_rk].querySelectorAll
+                        ? _nextRows2[_rk].querySelectorAll(_TL_SCROLL_SEL) : [];
+                    for (let _sm = 0; _sm < _nextEls.length && _sm < _saved.length; _sm++) {
+                        const _rec = _saved[_sm];
+                        const _ne = _nextEls[_sm];
+                        if (_rec.atBottom) {
+                            _ne.scrollTop = _ne.scrollHeight;
+                        } else {
+                            const _max = Math.max(0, _ne.scrollHeight - _ne.clientHeight);
+                            _ne.scrollTop = Math.min(_rec.top, _max);
+                        }
+                    }
+                }
             }
             _restoreDetachedScrollTop(_detachedScrollTop);
             scrollToBottom();
@@ -5503,6 +5537,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         }
 
         // 滚动到底部（仅在非流式且用户贴底时自动跟随；流式期间视图固定不自动滚动）
+        // 只滚外层消息容器，绝不触碰 bubble 内部 .tl-detail / .tl-arg-pre 等的滚动位置。
         function scrollToBottom() {
             if (isStreaming) return;
             if (!stickToBottom) return;
