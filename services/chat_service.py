@@ -1182,7 +1182,6 @@ class ChatService:
             "/public/feclaw/image_processing.md",
             "/public/feclaw/skills/INDEX.md",
             "/workspace/agent/skills/INDEX.md",
-            "/workspace/agent/BOOTSTRAP.md",
         ]
         files = await self._read_vfs_files_async(*all_paths)
 
@@ -1196,7 +1195,6 @@ class ChatService:
         image_processing = files.get("/public/feclaw/image_processing.md")
         skills_index = files.get("/public/feclaw/skills/INDEX.md")
         local_skills = files.get("/workspace/agent/skills/INDEX.md")
-        bootstrap_content = files.get("/workspace/agent/BOOTSTRAP.md")
 
         # 读取人格设定
         if soul_content:
@@ -1345,10 +1343,6 @@ class ChatService:
         # 在 VectorSearchService 提供不依赖 embedding 的“最近索引”能力之前直接移除，
         # 保证每轮系统提示构建不产生任何 embedding 调用。知识库工具
         # （knowledge_search / knowledge_get）仍负责按需检索。
-
-        # BOOTSTRAP.md 初始化引导（存在时注入，不存在则忽略）
-        if bootstrap_content:
-            parts.append(f"【初始化引导 — BOOTSTRAP.md】\n{bootstrap_content}")
 
         # 平台能力提示
         parts.append(

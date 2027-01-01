@@ -186,19 +186,19 @@ class TestRetryInitializeKeepsUserFiles:
 
     def test_missing_files_are_filled_on_retry(self):
         """只保留「已存在」的文件，缺失的照旧补齐（不是「全都不写」）。"""
-        from services.agent_init_service import DEFAULT_BOOTSTRAP
+        from services.agent_init_service import DEFAULT_IDENTITY
 
         storage = FakeStorage({_agent_hash_key("soul.md"): b"kept"})
 
         _initialize(storage)
 
         assert storage.objects[_agent_hash_key("soul.md")] == b"kept"
-        assert storage.objects[_agent_hash_key("BOOTSTRAP.md")].decode("utf-8") == DEFAULT_BOOTSTRAP
+        assert storage.objects[_agent_hash_key("identity.md")].decode("utf-8") == DEFAULT_IDENTITY
+        assert _agent_hash_key("BOOTSTRAP.md") not in storage.objects
 
     def test_new_agent_still_gets_default_persona_files(self):
         """正对照：新建 Agent（文件不存在）仍必须写入全部默认值。"""
         from services.agent_init_service import (
-            DEFAULT_BOOTSTRAP,
             DEFAULT_IDENTITY,
             DEFAULT_MEMORY_HEADER,
             DEFAULT_SOUL,
@@ -210,7 +210,6 @@ class TestRetryInitializeKeepsUserFiles:
         _initialize(storage)
 
         expected = {
-            "BOOTSTRAP.md": DEFAULT_BOOTSTRAP,
             "soul.md": DEFAULT_SOUL,
             "identity.md": DEFAULT_IDENTITY,
             "user.md": DEFAULT_USER,
@@ -220,6 +219,7 @@ class TestRetryInitializeKeepsUserFiles:
             key = _agent_hash_key(name)
             assert key in storage.objects, f"新建 Agent 缺少默认文件 {name}"
             assert storage.objects[key].decode("utf-8") == content
+        assert _agent_hash_key("BOOTSTRAP.md") not in storage.objects
 
 
 # ======================================================================
