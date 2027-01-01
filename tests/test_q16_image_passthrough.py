@@ -88,7 +88,7 @@ def test_build_messages_no_image_stays_text():
 
 # ─── WebChannelService 图片分支（mock 驱动） ───
 
-async def _drive_image_branch(monkeypatch, vision_ok: bool):
+async def _drive_image_branch(monkeypatch, vision_ok: bool, model=None):
     """驱动 WebChannelService.chat_stream 的图片分支，返回 (describe_called, image_data_url)。"""
     from services import web_channel_service as wcs
 
@@ -163,7 +163,7 @@ async def _drive_image_branch(monkeypatch, vision_ok: bool):
 
     events = []
     async for ev in svc.chat_stream(
-        user_input="看图", image_url="data:image/png;base64,AAAA", channel="web"
+        user_input="看图", image_url="data:image/png;base64,AAAA", channel="web", model=model
     ):
         events.append(ev)
 
@@ -183,4 +183,23 @@ def test_web_channel_nonvision_falls_back_to_pre_description(monkeypatch):
     import asyncio
     describe_called, image_data_url, _events = asyncio.run(_drive_image_branch(monkeypatch, False))
     assert describe_called is True, "非 vision 模型应回退到 describe_image*"
+    assert image_data_url is None
+
+
+def test_web_channel_uses_effective_model_for_vision(monkeypatch):
+    """请求级模型覆盖（滑块切到 deepseek-flash）时，即使 MAIN_TEXT_MODEL 不支持视觉，也应走图片直通。"""
+    import asyncio
+    describe_called, image_data_url, _events = asyncio.run(
+        _drive_image_branch(monkeypatch, False, model="deepseek-flash")
+    )
+    assert describe_called is False, "有效模型支持视觉时不应预识别"
+    assert image_data_url and image_data_url.startswith("data:image/png;base64,")
+
+
+def test_web_channel_nonvision_effective_model_still_pre_describes(monkeypatch):
+    import asyncio
+    describe_called, image_data_url, _events = asyncio.run(
+        _drive_image_branch(monkeypatch, True, model="qwen/qwen4-35b-a3b")
+    )
+    assert describe_called is True, "有效模型不支持视觉时应回退预识别"
     assert image_data_url is None

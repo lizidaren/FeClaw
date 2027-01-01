@@ -608,8 +608,10 @@ class WebChannelService:
                 # 不再预识别转文字；仅当模型不支持 vision 时才回退到旧的预描述。
                 _vision_ok = False
                 try:
-                    from services.model_registry import main_model_supports_vision
-                    _vision_ok = main_model_supports_vision()
+                    from services.model_registry import model_supports_vision, main_model_supports_vision
+                    # 按本轮「有效模型」判断（model 由 router 解析为 effective_model），
+                    # 不能用 MAIN_TEXT_MODEL 默认值：否则滑块切到多模态模型也会被误判走预识别。
+                    _vision_ok = model_supports_vision(model) if model else main_model_supports_vision()
                 except Exception as e:
                     logger.warning(f"[FeClaw] model vision check failed, fallback to pre-description: {e}")
 
