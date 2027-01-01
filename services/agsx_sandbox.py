@@ -564,7 +564,25 @@ class AgsxSandboxService:
         timeout = int(timeout) if timeout else 30
         # SDK timeout 只是流超时，不保证杀进程；套 GNU timeout 保证超时可控。
         wrapped = f"timeout -k 2 {timeout} /bin/bash -lc {shlex.quote(command)}"
-        res = sb.commands.run(wrapped, cwd=cwd, timeout=timeout + 5)
+        try:
+            res = sb.commands.run(wrapped, cwd=cwd, timeout=timeout + 5)
+        except Exception as exc:
+            # e2b SDK 对非零退出抛 CommandExitException（带 stdout/stderr/exit_code）。
+            # 这是「命令跑了但退出码非 0」，不是沙箱故障 —— 必须原样返回结果，
+            # 不能让它冒泡成 exec_failed 去回退本机重跑（会重复副作用）。
+            if hasattr(exc, "exit_code"):
+                exit_code = getattr(exc, "exit_code", None)
+                stdout = getattr(exc, "stdout", "") or ""
+                stderr = getattr(exc, "stderr", "") or ""
+                if exit_code is None:
+                    exit_code = 1
+                return AgsxResult(
+                    stdout=stdout,
+                    stderr=stderr,
+                    exit_code=int(exit_code),
+                    timed_out=int(exit_code) in (124, 137),
+                )
+            raise
         exit_code = getattr(res, "exit_code", 0)
         stdout = getattr(res, "stdout", "") or ""
         stderr = getattr(res, "stderr", "") or ""
