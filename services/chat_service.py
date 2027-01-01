@@ -1805,23 +1805,29 @@ class ChatService:
             return bool(picks) and str(picks[0]) == str(ans[0])
         return bool(isinstance(ui_state, dict) and ui_state.get("correct"))
 
-    def _apply_ui_to_content(self, content: str, ui: Dict[str, Any], ui_state: Any) -> str:
-        """把卡片 fallback 文本和【卡片状态】追加到历史 assistant content 末尾。"""
-        text = content or ""
-        fallback = ui.get("fallback") if isinstance(ui, dict) else None
+    def _ui_reminder_message(
+        self, ui: Dict[str, Any], ui_state: Any
+    ) -> Optional[Dict[str, Any]]:
+        """把卡片 fallback 文本与用户作答状态包装成独立的 system reminder 消息。
+
+        卡片不写进 assistant 历史正文：正文保持模型原样输出，卡片状态只作为
+        一条 system 消息注入，避免模型在后续回复里模仿输出卡片文本。
+        """
+        if not isinstance(ui, dict):
+            return None
+
+        fallback = ui.get("fallback")
         if not fallback:
             try:
                 from services.genui_service import fallback_text
                 fallback = fallback_text(ui)
             except Exception:
                 fallback = ""
-        if fallback and fallback not in text:
-            text = (text.rstrip("\n") + "\n\n" + fallback) if text.strip() else fallback
 
+        status_lines: List[str] = []
         if isinstance(ui_state, dict) and ui_state.get("submitted"):
             picked = ui_state.get("picked", ui_state.get("choice"))
             choices = self._ui_choice_blocks(ui)
-            lines: List[str] = []
             if isinstance(picked, dict) and choices:
                 for cb in choices:
                     bid = cb.get("id")
@@ -1829,13 +1835,13 @@ class ChatService:
                         continue
                     pv = picked[bid]
                     if cb.get("survey") is True:
-                        lines.append(
-                            f"[卡片状态] 用户选择：{self._ui_option_labels(cb, pv)}"
+                        status_lines.append(
+                            f"用户选择：{self._ui_option_labels(cb, pv)}"
                         )
                         continue
                     corr = self._ui_picked_is_correct(cb, pv, ui_state)
-                    lines.append(
-                        f"[卡片状态] 用户选择：{self._ui_fmt_picked(pv)}"
+                    status_lines.append(
+                        f"用户选择：{self._ui_fmt_picked(pv)}"
                         f"（{'回答正确' if corr else '回答错误'}）"
                     )
             else:
@@ -1849,20 +1855,28 @@ class ChatService:
                             cb = c
                             break
                 if isinstance(cb, dict) and cb.get("survey") is True:
-                    lines.append(
-                        f"[卡片状态] 用户选择：{self._ui_option_labels(cb, picked)}"
+                    status_lines.append(
+                        f"用户选择：{self._ui_option_labels(cb, picked)}"
                     )
                 else:
                     corr = self._ui_picked_is_correct(cb, picked, ui_state)
-                    lines.append(
-                        f"[卡片状态] 用户选择：{self._ui_fmt_picked(picked)}"
+                    status_lines.append(
+                        f"用户选择：{self._ui_fmt_picked(picked)}"
                         f"（{'回答正确' if corr else '回答错误'}）"
                     )
-            if lines:
-                text = text + "\n\n" + "\n".join(lines)
-        else:
-            text = text + "\n\n[卡片状态] 用户尚未作答"
-        return text
+        if not status_lines:
+            status_lines.append("用户尚未作答")
+
+        header = (
+            "（系统提醒：这张交互卡片已在界面上展示给用户，本条消息只是历史中的"
+            "卡片内容与作答状态记录。不要向用户输出【题目卡】/【卡片状态】这类"
+            "纯文本；卡片只能通过 render_ui 工具展示。）"
+        )
+        parts: List[str] = [header]
+        if fallback:
+            parts.append(str(fallback))
+        parts.extend(status_lines)
+        return {"role": "system", "content": "\n".join(parts)}
 
     def _convert_history_record(self, h: Dict[str, Any]):
         """把 ChatHistory 一行转换为 LLM 输入消息（可能返回 1 条或多条 LLM 消息，或 None 跳过）。
@@ -1899,8 +1913,6 @@ class ChatService:
             tool_name = h.get("tool_name")
             tool_args = h.get("tool_args")
             if tool_call_id or (tool_name and tool_args is not None):
-                if isinstance(_ui, dict):
-                    content = self._apply_ui_to_content(content, _ui, _ui_state)
                 if isinstance(tool_args, dict):
                     args_obj = tool_args
                 else:
@@ -1926,9 +1938,11 @@ class ChatService:
             if "[调用工具:" in content or "[结果:" in content:
                 return self._parse_legacy_assistant_content(content)
 
-            # 普通 assistant 文本
+            # 普通 assistant 文本：正文原样返回，卡片状态作为独立 system reminder
             if isinstance(_ui, dict):
-                content = self._apply_ui_to_content(content, _ui, _ui_state)
+                reminder = self._ui_reminder_message(_ui, _ui_state)
+                if reminder is not None:
+                    return [{"role": "assistant", "content": content}, reminder]
             return {"role": "assistant", "content": content}
 
         # 未知 role：跳过

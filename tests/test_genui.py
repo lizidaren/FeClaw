@@ -248,9 +248,13 @@ def test_convert_history_record_submitted_correct():
         "ui": spec,
         "ui_state": {"picked": "B", "submitted": True, "correct": True, "at": "2026-12-20T00:00:00"},
     })
-    assert out["role"] == "assistant"
-    assert "[卡片状态] 用户选择：B（回答正确）" in out["content"]
-    assert "下列关于中国高考的说法" in out["content"]
+    assert out[0]["role"] == "assistant"
+    assert out[0]["content"] == ""
+    reminder = out[1]
+    assert reminder["role"] == "system"
+    assert "用户选择：B（回答正确）" in reminder["content"]
+    assert "下列关于中国高考的说法" in reminder["content"]
+    assert "【题目卡】" not in out[0]["content"]
 
 
 def test_convert_history_record_submitted_wrong():
@@ -262,8 +266,9 @@ def test_convert_history_record_submitted_wrong():
         "ui": spec,
         "ui_state": {"picked": "A", "submitted": True, "correct": False, "at": "x"},
     })
-    assert "已出题" in out["content"]
-    assert "[卡片状态] 用户选择：A（回答错误）" in out["content"]
+    assert out[0]["content"] == "已出题"
+    assert out[1]["role"] == "system"
+    assert "用户选择：A（回答错误）" in out[1]["content"]
 
 
 def test_convert_history_record_unsubmitted_and_meta_nested():
@@ -274,15 +279,18 @@ def test_convert_history_record_unsubmitted_and_meta_nested():
         "content": "",
         "meta": {"ui": spec, "ui_state": None},
     })
-    assert "[卡片状态] 用户尚未作答" in out["content"]
-    # fallback 仅拼一次（不重复）
+    assert out[1]["role"] == "system"
+    assert "用户尚未作答" in out[1]["content"]
+    # 原消息不被改写：正文原样返回
     out2 = svc._convert_history_record({
         "role": "assistant",
         "content": spec["fallback"],
         "ui": spec,
         "ui_state": {"picked": "B", "submitted": True, "correct": True},
     })
-    assert out2["content"].count("【题目卡】") == 1
+    assert out2[0]["content"] == spec["fallback"]
+    assert out2[0]["content"].count("【题目卡】") == 1
+    assert "用户选择：B（回答正确）" in out2[1]["content"]
 
 
 def test_convert_history_record_no_ui_unchanged():
