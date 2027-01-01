@@ -40,12 +40,22 @@
             margin: 0 0 20px;
         }
         .option-card {
+            display: block;
+            width: 100%;
             padding: 16px;
             border-radius: 14px;
             background: rgba(255, 255, 255, 0.04);
             border: 1px solid rgba(255, 255, 255, 0.12);
+            color: inherit;
+            font-family: inherit;
+            text-align: left;
+            cursor: pointer;
+            transition: border-color 0.15s ease, background 0.15s ease;
         }
-        .option-card.learning { border-color: rgba(102, 126, 234, 0.45); background: rgba(102, 126, 234, 0.12); }
+        .option-card:hover { border-color: rgba(255, 255, 255, 0.28); background: rgba(255, 255, 255, 0.065); }
+        .option-card.selected { border-color: rgba(102, 126, 234, 0.75); background: rgba(102, 126, 234, 0.12); }
+        .option-card:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
+        .option-card:disabled { cursor: not-allowed; opacity: 0.7; }
         .option-title { font-size: 16px; font-weight: 600; color: #fff; margin: 0 0 6px; }
         .option-badge {
             display: inline-block;
@@ -59,6 +69,7 @@
         }
         .option-desc { font-size: 13px; color: #b0b0c0; line-height: 1.6; margin: 0; }
         .input-group { margin-bottom: 18px; text-align: left; }
+        .input-group[hidden] { display: none; }
         .input-group label { display: block; color: #aaa; font-size: 13px; margin-bottom: 6px; }
         .input-group input[type="text"] {
             width: 100%;
@@ -93,25 +104,24 @@
             <p class="onboarding-subtitle">要不要先创建一个智能体？</p>
         </header>
 
-        <div class="option-grid" aria-label="智能体类型">
-            <div class="option-card learning">
+        <div class="option-grid" id="modeOptions" role="group" aria-label="智能体类型">
+            <button type="button" class="option-card selected" id="modeLearning" data-mode="learning" aria-pressed="true">
                 <h2 class="option-title">学习向导<span class="option-badge">推荐</span></h2>
                 <p class="option-desc">帮你分析题目、整理知识，直接开始对话</p>
-            </div>
-            <div class="option-card">
+            </button>
+            <button type="button" class="option-card" id="modeCustom" data-mode="custom" aria-pressed="false">
                 <h2 class="option-title">自定义</h2>
                 <p class="option-desc">自己配置人格与指令</p>
-            </div>
+            </button>
         </div>
 
-        <div class="input-group">
+        <div class="input-group" id="agentNameGroup" hidden>
             <label for="agentNameInput">智能体名称（可留空）</label>
-            <input type="text" id="agentNameInput" placeholder="留空：学习向导默认“学习向导”，自定义默认“我的助手”" maxlength="50" autocomplete="off">
+            <input type="text" id="agentNameInput" placeholder="留空：默认“我的助手”" maxlength="50" autocomplete="off">
         </div>
 
         <div class="actions">
-            <button type="button" class="glass-button glass-button-primary glass-button-full" id="learningBtn">创建并开始对话</button>
-            <button type="button" class="glass-button glass-button-secondary glass-button-full" id="customBtn">创建并进入配置</button>
+            <button type="button" class="glass-button glass-button-primary glass-button-full" id="createSubmitBtn">创建并开始对话</button>
         </div>
 
         <div class="result-message" id="resultMessage" role="status"></div>
@@ -126,18 +136,31 @@
             'use strict';
 
             var nameInput = document.getElementById('agentNameInput');
-            var learningBtn = document.getElementById('learningBtn');
-            var customBtn = document.getElementById('customBtn');
+            var nameGroup = document.getElementById('agentNameGroup');
+            var modeButtons = document.querySelectorAll('#modeOptions .option-card');
+            var submitBtn = document.getElementById('createSubmitBtn');
             var resultEl = document.getElementById('resultMessage');
 
             var LEARNING_TEMPLATE_ID = 'internal::learning';
+            var _mode = 'learning';
             var _pendingAgent = null;
             var _pendingMode = null;
 
+            function selectMode(mode) {
+                _mode = mode === 'custom' ? 'custom' : 'learning';
+                modeButtons.forEach(function (btn) {
+                    var isSelected = btn.getAttribute('data-mode') === _mode;
+                    btn.classList.toggle('selected', isSelected);
+                    btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+                });
+                submitBtn.textContent = _mode === 'custom' ? '创建并进入配置' : '创建并开始对话';
+                nameGroup.hidden = _mode === 'learning';
+            }
+
             function setBusy(busy) {
                 nameInput.disabled = busy;
-                learningBtn.disabled = busy;
-                customBtn.disabled = busy;
+                modeButtons.forEach(function (btn) { btn.disabled = busy; });
+                submitBtn.disabled = busy;
             }
 
             function setResult(text) {
@@ -175,7 +198,7 @@
 
             async function run(mode) {
                 setResult('');
-                var rawName = nameInput.value.trim();
+                var rawName = mode === 'custom' ? nameInput.value.trim() : '';
                 var defaultName = mode === 'learning' ? '学习向导' : '我的助手';
                 var name = rawName || defaultName;
 
@@ -210,8 +233,10 @@
                 }
             }
 
-            learningBtn.addEventListener('click', function () { run('learning'); });
-            customBtn.addEventListener('click', function () { run('custom'); });
+            modeButtons.forEach(function (btn) {
+                btn.addEventListener('click', function () { selectMode(btn.getAttribute('data-mode')); });
+            });
+            submitBtn.addEventListener('click', function () { run(_mode); });
         })();
     </script>
 </body>

@@ -84,6 +84,17 @@
         return [String(picked)];
     }
 
+    function optionLabel(block, value) {
+        var opts = (block && block.options) || [];
+        for (var i = 0; i < opts.length; i++) {
+            var opt = opts[i];
+            if (opt && typeof opt === 'object' && String(opt.value) === String(value)) {
+                return String(opt.label !== undefined && opt.label !== null ? opt.label : opt.value);
+            }
+        }
+        return String(value);
+    }
+
     // ── text ────────────────────────────────────────────────
     function renderTextBlock(block) {
         var box = el('div', 'genui-text');
@@ -106,6 +117,7 @@
         var wrap = el('div', 'genui-choice');
         if (block.id) wrap.setAttribute('data-choice-id', String(block.id));
         var multiple = block.multiple === true;
+        var isSurvey = block.survey === true;
         var submitted = !!(state && state.submitted);
         var currentPicked = submitted ? pickedList(state.picked) : [];
         var locked = submitted;
@@ -137,6 +149,23 @@
 
         function applyLocked(picked, correct) {
             locked = true;
+            if (isSurvey) {
+                // survey：非判分单选 —— 锁定选中态，不显示对错/解析
+                buttonEls.forEach(function (btn) {
+                    var val = btn.getAttribute('data-value');
+                    var on = picked.indexOf(val) >= 0;
+                    btn.disabled = true;
+                    btn.setAttribute('aria-checked', on ? 'true' : 'false');
+                    btn.classList.toggle('selected', on);
+                    btn.classList.remove('correct', 'wrong', 'correct-answer');
+                });
+                submitBtn.disabled = true;
+                submitBtn.hidden = true;
+                verdictEl.hidden = true;
+                expEl.hidden = true;
+                ctx.markSubmitted();
+                return;
+            }
             var ans = answerList(block);
             buttonEls.forEach(function (btn) {
                 var val = btn.getAttribute('data-value');
@@ -169,10 +198,15 @@
             btn.setAttribute('data-value', value);
             btn.setAttribute('role', multiple ? 'checkbox' : 'radio');
             btn.setAttribute('aria-checked', 'false');
-            var valSpan = el('span', 'genui-option-value', value);
-            var labelSpan = el('span', 'genui-option-label', opt.label);
-            btn.appendChild(valSpan);
-            btn.appendChild(labelSpan);
+            var labelText = (opt.label === undefined || opt.label === null)
+                ? '' : String(opt.label);
+            // value 与 label 相同（survey 选项常见）时只显示一次，避免「高一 高一」
+            if (value && value !== labelText) {
+                btn.appendChild(el('span', 'genui-option-value', value));
+            }
+            if (labelText) {
+                btn.appendChild(el('span', 'genui-option-label', labelText));
+            }
             btn.addEventListener('click', function () {
                 if (locked) return;
                 if (multiple) {
@@ -191,8 +225,34 @@
         submitBtn.addEventListener('click', function () {
             if (locked || currentPicked.length === 0) return;
             var picked = multiple ? currentPicked.slice() : currentPicked[0];
-            var localCorrect = checkCorrect(block, picked);
             var localPicked = currentPicked.slice();
+            if (isSurvey) {
+                // survey：锁定并防双击；先走既有 onSubmit 落库，再自动把选项作为用户消息发出一次
+                applyLocked(localPicked, false);
+                var surveyRet;
+                try {
+                    surveyRet = (handlers && typeof handlers.onSubmit === 'function')
+                        ? handlers.onSubmit(picked, block.id) : null;
+                } catch (e) {
+                    surveyRet = null;
+                }
+                if (surveyRet && typeof surveyRet.then === 'function') {
+                    // 落库失败不阻塞发消息，也不产生未处理 rejection
+                    surveyRet.then(function () {}, function () {});
+                }
+                if (handlers && typeof handlers.onSend === 'function') {
+                    var sendText = multiple
+                        ? localPicked.map(function (v) { return optionLabel(block, v); }).join('、')
+                        : optionLabel(block, localPicked[0]);
+                    try {
+                        handlers.onSend(sendText);
+                    } catch (e2) {
+                        if (global.console && console.error) console.error('[GenUI] onSend failed:', e2);
+                    }
+                }
+                return;
+            }
+            var localCorrect = checkCorrect(block, picked);
             applyLocked(localPicked, localCorrect);
             if (handlers && typeof handlers.onSubmit === 'function') {
                 var ret;
@@ -220,7 +280,24 @@
         wrap.appendChild(expEl);
 
         if (submitted) {
-            applyLocked(currentPicked, !!state.correct);
+            applyLocked(currentPicked, isSurvey ? false : !!state.correct);
+            // 历史恢复：已提交但后面没有 assistant 回复时，允许重新发送这次选择
+            if (handlers && handlers.allowRetry && isSurvey && currentPicked.length > 0
+                    && typeof handlers.onSend === 'function') {
+                var retryBtn = el('button', 'genui-submit', '重新发送');
+                retryBtn.type = 'button';
+                retryBtn.addEventListener('click', function () {
+                    if (retryBtn.disabled) return;
+                    retryBtn.disabled = true;
+                    var retryPicked = multiple ? currentPicked.slice() : [currentPicked[0]];
+                    var retryText = multiple
+                        ? retryPicked.map(function (v) { return optionLabel(block, v); }).join('、')
+                        : optionLabel(block, retryPicked[0]);
+                    try { handlers.onSend(retryText); }
+                    catch (e) { if (global.console && console.error) console.error('[GenUI] retry send failed:', e); }
+                });
+                wrap.appendChild(retryBtn);
+            }
         } else {
             syncButtons();
         }

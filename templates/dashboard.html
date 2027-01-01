@@ -258,7 +258,6 @@
                 </a>
                 <div class="navbar-nav">
                     <a href="/dashboard" class="nav-link active">控制台</a>
-                    <a href="/dashboard/group" class="nav-link">群聊</a>
                     <a href="/settings" class="nav-link">设置</a>
                     {% if is_admin %}<a href="/admin/settings" class="nav-link" style="color: var(--accent, #8b9cf7);">⚙️ 管理后台</a>{% endif %}
                 </div>
@@ -355,7 +354,7 @@
             <div class="modal-body">
                 <!-- 创建表单 -->
                 <div id="createStep-form">
-                    <div class="form-group">
+                    <div class="form-group" id="agentNameGroup" hidden>
                         <label class="form-label" for="agentNameInput">Agent 名称（可留空）</label>
                         <input type="text" id="agentNameInput" class="glass-input" placeholder="留空：学习向导默认“学习向导”，自定义默认“我的助手”" maxlength="50">
                     </div>
@@ -422,6 +421,8 @@
             if (submitBtn && submitBtn.style.display !== 'none') {
                 submitBtn.textContent = createLabelForMode(_createMode);
             }
+            const nameGroup = document.getElementById('agentNameGroup');
+            if (nameGroup) nameGroup.hidden = (_createMode === 'learning');
         }
 
         function escapeHtml(str) {
@@ -495,7 +496,7 @@
             _selectedTemplateId = null;
             selectCreateMode('learning');
             createModalEl.style.display = 'flex';
-            document.getElementById('agentNameInput').focus();
+            if (_createMode === 'custom') document.getElementById('agentNameInput').focus();
         }
 
         // 创建方式卡片点击切换（学习向导 / 自定义）
@@ -526,8 +527,8 @@
         let _pendingCreateMode = null;
 
         async function submitCreateAgent() {
-            const rawName = document.getElementById('agentNameInput').value.trim();
             const mode = _createMode;
+            const rawName = mode === 'custom' ? document.getElementById('agentNameInput').value.trim() : '';
             const name = rawName || (mode === 'custom' ? '我的助手' : '学习向导');
             const submitBtn = document.getElementById('createSubmitBtn');
             const errorEl = document.getElementById('createError');

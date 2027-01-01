@@ -146,36 +146,46 @@ def _validate_choice(obj: Dict[str, Any], path: str, errors: List[str], seen_ids
     else:
         multiple = multiple_raw
 
-    answer = obj.get("answer")
-    norm_answer: Any = None
-    if answer is None:
-        errors.append(f"{path}.answer 必填")
-    elif isinstance(answer, str):
-        if values and answer not in values:
-            errors.append(f"{path}.answer 必须是 options 里的 value")
-        else:
-            norm_answer = [answer] if multiple else answer
-    elif isinstance(answer, list):
-        if not multiple:
-            errors.append(f"{path}.answer 非 multiple 时必须是单个 value")
-        elif not answer:
-            errors.append(f"{path}.answer 不能为空数组")
-        else:
-            bad = False
-            for a in answer:
-                if not isinstance(a, str) or (values and a not in values):
-                    errors.append(f"{path}.answer 必须是 options 里的 value")
-                    bad = True
-                    break
-            if not bad:
-                norm_answer = list(answer)
+    survey_raw = obj.get("survey", False)
+    survey = False
+    if not isinstance(survey_raw, bool):
+        errors.append(f"{path}.survey 必须是布尔值")
     else:
-        errors.append(f"{path}.answer 必须是选项 value 或 value 数组")
+        survey = survey_raw
+
+    norm_answer: Any = None
+    # survey 卡片是非判分单选：不要求/不输出 answer
+    if not survey:
+        answer = obj.get("answer")
+        if answer is None:
+            errors.append(f"{path}.answer 必填")
+        elif isinstance(answer, str):
+            if values and answer not in values:
+                errors.append(f"{path}.answer 必须是 options 里的 value")
+            else:
+                norm_answer = [answer] if multiple else answer
+        elif isinstance(answer, list):
+            if not multiple:
+                errors.append(f"{path}.answer 非 multiple 时必须是单个 value")
+            elif not answer:
+                errors.append(f"{path}.answer 不能为空数组")
+            else:
+                bad = False
+                for a in answer:
+                    if not isinstance(a, str) or (values and a not in values):
+                        errors.append(f"{path}.answer 必须是 options 里的 value")
+                        bad = True
+                        break
+                if not bad:
+                    norm_answer = list(answer)
+        else:
+            errors.append(f"{path}.answer 必须是选项 value 或 value 数组")
 
     explanation = _check_str(obj, "explanation", path, errors,
                              max_len=MAX_EXPLANATION, allow_empty=True)
+    default_submit_label = "确认" if survey else "提交答案"
     submit_label = _check_str(obj, "submitLabel", path, errors,
-                              default="提交答案", max_len=MAX_SHORT)
+                              default=default_submit_label, max_len=MAX_SHORT)
     verdicts: Optional[Dict[str, str]] = None
     if obj.get("verdicts") is not None:
         raw_v = obj.get("verdicts")
@@ -190,15 +200,20 @@ def _validate_choice(obj: Dict[str, Any], path: str, errors: List[str], seen_ids
                     if v is not None:
                         verdicts[k] = v
 
-    if cid is None or not norm_options or norm_answer is None:
+    if cid is None or not norm_options:
+        return None
+    if not survey and norm_answer is None:
         return None
     out: Dict[str, Any] = {
         "type": "choice",
         "id": cid,
         "options": norm_options,
-        "answer": norm_answer,
-        "submitLabel": submit_label or "提交答案",
     }
+    if survey:
+        out["survey"] = True
+    else:
+        out["answer"] = norm_answer
+    out["submitLabel"] = submit_label or default_submit_label
     if multiple:
         out["multiple"] = True
     if explanation is not None:
@@ -549,12 +564,19 @@ def _append_fallback_block(block: Dict[str, Any], lines: List[str]) -> None:
         if txt:
             lines.append(txt)
     elif btype == "choice":
+        is_survey = block.get("survey") is True
         for opt in block.get("options") or []:
             if not isinstance(opt, dict):
                 continue
             value = str(opt.get("value") or "")
             label = str(opt.get("label") or "")
-            if value and label:
+            if is_survey:
+                # survey：value 与 label 相同时不重复显示（避免「高一. 高一」）
+                if value and label and value != label:
+                    lines.append(f"{value}. {label}")
+                else:
+                    lines.append(value or label)
+            elif value and label:
                 lines.append(f"{value}. {label}")
             else:
                 lines.append(value or label)

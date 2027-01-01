@@ -21,13 +21,15 @@ _RENDER_UI_DESCRIPTION = (
     "需要可交互的题目卡、带选项和提交判分的答题卡、或结构化图表时使用；"
     "一次只出一个 card；卡片内容本身已经展示给用户，正文里不要再重复题目内容。"
     "JSON 结构：{\"v\":1,\"blocks\":[{\"type\":\"card\",\"title\":\"...\",\"children\":[...]}]}；"
-    "可用组件：text(必填 text)、choice(必填 id, options[{value,label}], answer；可选 multiple/explanation/submitLabel/verdicts)、"
+    "可用组件：text(必填 text)、choice(必填 id, options[{value,label}]；非 survey 时必填 answer；可选 multiple/explanation/submitLabel/verdicts/survey)、"
     "button(必填 id, label, action{kind:\"send\", text}；可选 when:\"always\"|\"afterSubmit\")、"
     "image(必填 url)、divider、table(必填 headers, rows)、chart(必填 kind:\"bar\"|\"line\"|\"pie\", labels, series[{name,values}])、"
     "list(必填 items[{title,...}])、timeline(必填 items[{time,title,...}])。"
     "答题卡规则：凡是含 choice 的卡片，必须在 children 里再放一个 button（when:\"afterSubmit\"，"
     "label 如「继续下一题」，action 为 {kind:\"send\", text:\"继续下一题\"}）；"
     "必须用 afterSubmit 按钮承接下一步，不要只用文字叫用户打字回答。"
+    "非判分选择（如年级/偏好调查）给 choice 加 survey:true，此时不需要 answer、提交不判分，"
+    "选择确认后会自动把选项作为用户消息发出；survey 默认单选，submitLabel 默认「确认」。"
 )
 
 
@@ -46,7 +48,7 @@ class UIToolsMixin(AgentToolsServiceBase):
           {"v": 1, "blocks": [{"type": "card", "title": "...", "children": [...]}]}
         组件与必填字段：
           - text: text
-          - choice: id, options[{value,label}], answer（可选 multiple/explanation/submitLabel/verdicts）
+          - choice: id, options[{value,label}], answer（可选 multiple/explanation/submitLabel/verdicts/survey；survey:true 时 answer 可省略）
           - button: id, label, action{kind:"send", text}（可选 when:"always"|"afterSubmit"）
           - image: url（仅 http(s):// 或站内 / 开头）
           - divider: 无
@@ -58,7 +60,8 @@ class UIToolsMixin(AgentToolsServiceBase):
         （when:"afterSubmit"，label 如「继续下一题」，action {kind:"send", text:"继续下一题"}），
         由按钮承接下一步；不要只用正文文字叫用户打字作答。
 
-        未知组件类型会导致整卡校验失败；answer 必须是 options 里的 value。
+        未知组件类型会导致整卡校验失败；非 survey 时 answer 必须是 options 里的 value。
+        survey:true 表示非判分选择（如年级调查）：不填 answer、不判分，确认后自动发送所选项。
 
         :param spec: 完整的卡片 spec JSON 对象（见上方结构）
         :return: 成功时返回卡片 id 提示；校验失败返回 Error 文本供模型修正重试

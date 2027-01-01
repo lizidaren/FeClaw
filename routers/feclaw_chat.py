@@ -2084,18 +2084,22 @@ async def submit_ui_choice(
     if not matched_block.get("multiple") and len(picked_values) > 1:
         raise HTTPException(status_code=400, detail="该题为单选，只能提交一个选项")
 
-    answer = matched_block.get("answer")
-    if matched_block.get("multiple"):
-        ans_set = {str(a) for a in (answer if isinstance(answer, list) else [answer])}
-        correct = set(picked_values) == ans_set
+    if matched_block.get("survey") is True:
+        # survey：非判分选择，不计算对错
+        correct = None
     else:
-        ans_val = answer[0] if isinstance(answer, list) and len(answer) == 1 else answer
-        correct = picked_values[0] == str(ans_val)
+        answer = matched_block.get("answer")
+        if matched_block.get("multiple"):
+            ans_set = {str(a) for a in (answer if isinstance(answer, list) else [answer])}
+            correct = set(picked_values) == ans_set
+        else:
+            ans_val = answer[0] if isinstance(answer, list) and len(answer) == 1 else answer
+            correct = picked_values[0] == str(ans_val)
 
     state = {
         "picked": choice,
         "submitted": True,
-        "correct": bool(correct),
+        "correct": None if correct is None else bool(correct),
         "at": datetime.utcnow().isoformat(),
     }
 

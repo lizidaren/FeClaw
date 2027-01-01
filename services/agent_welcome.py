@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import uuid
 from datetime import datetime
+from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
 
@@ -20,6 +22,29 @@ from services.template_manager import TemplateManager
 logger = logging.getLogger(__name__)
 
 DEFAULT_WELCOME = "你好，我是你的AI学习向导，有什么可以帮你？"
+
+LEARNING_TEMPLATE_ID = "internal::learning"
+
+# 学习向导欢迎消息上的年级选择卡（survey：非判分单选）
+WELCOME_GRADE_SURVEY_SPEC: Dict[str, Any] = {
+    "v": 1,
+    "blocks": [{
+        "type": "card",
+        "title": "你现在几年级？",
+        "children": [{
+            "type": "choice",
+            "id": "grade",
+            "survey": True,
+            "options": [
+                {"value": "高一", "label": "高一"},
+                {"value": "高二", "label": "高二"},
+                {"value": "高三", "label": "高三"},
+                {"value": "其他 / 等下再说", "label": "其他 / 等下再说"},
+            ],
+            "submitLabel": "确认",
+        }],
+    }],
+}
 
 
 def _resolve_welcome_text(db: Session, user, agent) -> str:
@@ -31,6 +56,22 @@ def _resolve_welcome_text(db: Session, user, agent) -> str:
         raw = DEFAULT_WELCOME
     username = getattr(user, "username", "") or ""
     return str(raw).replace("{username}", username)
+
+
+def _build_welcome_ui(agent) -> Optional[Dict[str, Any]]:
+    """仅 internal::learning 模板：生成合法的 GenUI 年级选择卡 spec。"""
+    if getattr(agent, "template_id", None) != LEARNING_TEMPLATE_ID:
+        return None
+    from services.genui_service import fallback_text, validate_spec
+
+    ok, errors, normalized = validate_spec(WELCOME_GRADE_SURVEY_SPEC)
+    if not ok or normalized is None:
+        logger.warning("[agent_welcome] 欢迎卡片 spec 不合法: %s", errors)
+        return None
+    ui_id = "u_" + secrets.token_hex(4)
+    normalized["id"] = ui_id
+    normalized["fallback"] = fallback_text(normalized)
+    return normalized
 
 
 def ensure_welcome_session(db: Session, *, user, agent) -> bool:
@@ -54,13 +95,18 @@ def ensure_welcome_session(db: Session, *, user, agent) -> bool:
     welcome_text = _resolve_welcome_text(db, user, agent)
     now = datetime.utcnow()
     session_id = f"sess_{uuid.uuid4().hex[:16]}"
-    messages = [
-        {
-            "role": "assistant",
-            "content": welcome_text,
-            "timestamp": now.isoformat(),
-        }
-    ]
+    welcome_ui = _build_welcome_ui(agent)
+    message_id: Optional[str] = None
+    welcome_msg: Dict[str, Any] = {
+        "role": "assistant",
+        "content": welcome_text,
+        "timestamp": now.isoformat(),
+    }
+    if welcome_ui is not None:
+        message_id = f"welcome_{session_id}"
+        welcome_msg["message_id"] = message_id
+        welcome_msg["ui"] = welcome_ui
+    messages = [welcome_msg]
 
     session = ConversationSession(
         session_id=session_id,
@@ -77,7 +123,7 @@ def ensure_welcome_session(db: Session, *, user, agent) -> bool:
     )
     db.add(session)
 
-    history = ChatHistory(
+    history_kwargs: Dict[str, Any] = dict(
         user_id=user.id,
         agent_hash=agent.hash,
         role="assistant",
@@ -86,6 +132,9 @@ def ensure_welcome_session(db: Session, *, user, agent) -> bool:
         session_id=session_id,
         created_at=now,
     )
+    if welcome_ui is not None:
+        history_kwargs["meta"] = {"message_id": message_id, "ui": welcome_ui}
+    history = ChatHistory(**history_kwargs)
     db.add(history)
 
     db.commit()

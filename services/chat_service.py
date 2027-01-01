@@ -1770,7 +1770,29 @@ class ChatService:
         return str(picked)
 
     @staticmethod
-    def _ui_picked_is_correct(block: Dict[str, Any], picked: Any, ui_state: Any) -> bool:
+    def _ui_option_labels(block: Dict[str, Any], picked: Any) -> str:
+        """把选项 value 映射为 label（survey 历史摘要用；找不到时退回 value）。"""
+        picks = picked if isinstance(picked, list) else [picked]
+        by_val: Dict[str, str] = {}
+        opts = block.get("options") if isinstance(block, dict) else None
+        if isinstance(opts, list):
+            for o in opts:
+                if isinstance(o, dict) and o.get("value") is not None:
+                    label = o.get("label")
+                    by_val[str(o.get("value"))] = str(
+                        label if label is not None and label != "" else o.get("value")
+                    )
+        out: List[str] = []
+        for p in picks:
+            if p is None:
+                continue
+            out.append(by_val.get(str(p), str(p)))
+        return ", ".join(out)
+
+    @staticmethod
+    def _ui_picked_is_correct(block: Dict[str, Any], picked: Any, ui_state: Any) -> Optional[bool]:
+        if isinstance(block, dict) and block.get("survey") is True:
+            return None
         answer = block.get("answer") if isinstance(block, dict) else None
         if answer is not None:
             picks = picked if isinstance(picked, list) else ([] if picked is None else [picked])
@@ -1803,6 +1825,11 @@ class ChatService:
                     if bid not in picked:
                         continue
                     pv = picked[bid]
+                    if cb.get("survey") is True:
+                        lines.append(
+                            f"[卡片状态] 用户选择：{self._ui_option_labels(cb, pv)}"
+                        )
+                        continue
                     corr = self._ui_picked_is_correct(cb, pv, ui_state)
                     lines.append(
                         f"[卡片状态] 用户选择：{self._ui_fmt_picked(pv)}"
@@ -1818,11 +1845,16 @@ class ChatService:
                         if all(str(v) in vals for v in pvals):
                             cb = c
                             break
-                corr = self._ui_picked_is_correct(cb, picked, ui_state)
-                lines.append(
-                    f"[卡片状态] 用户选择：{self._ui_fmt_picked(picked)}"
-                    f"（{'回答正确' if corr else '回答错误'}）"
-                )
+                if isinstance(cb, dict) and cb.get("survey") is True:
+                    lines.append(
+                        f"[卡片状态] 用户选择：{self._ui_option_labels(cb, picked)}"
+                    )
+                else:
+                    corr = self._ui_picked_is_correct(cb, picked, ui_state)
+                    lines.append(
+                        f"[卡片状态] 用户选择：{self._ui_fmt_picked(picked)}"
+                        f"（{'回答正确' if corr else '回答错误'}）"
+                    )
             if lines:
                 text = text + "\n\n" + "\n".join(lines)
         else:
