@@ -210,15 +210,13 @@ class TestSliderStopsAndCatalog:
         stops = slider_stops(True)
         assert [(s["model"], s["effort"]) for s in stops] == [
             ("qwen/qwen4-35b-a3b", "off"),
-            ("gpt-5.6-terra", "low"),
-            ("gpt-6-luna", "high"),
+            ("gpt-6-luna", "low"),
             ("deepseek-flash", "high"),
         ]
         assert stops[0]["model_label"] == "Qwen4-35b-a3b"
         assert stops[0]["effort_label"] == "无深度思考"
-        assert stops[1]["model_label"] == "GPT 5.6 Terra"
-        assert stops[2]["model_label"] == "GPT 6 Luna"
-        assert stops[3]["model_label"] == "DeepSeek V4.1 Flash"
+        assert stops[1]["model_label"] == "GPT 6 Luna"
+        assert stops[2]["model_label"] == "DeepSeek V4.1 Flash"
 
     @pytest.mark.parametrize("consent", [False, None, 0, "unset"])
     def test_slider_stops_without_consent(self, consent):
@@ -239,10 +237,10 @@ class TestSliderStopsAndCatalog:
         # WebChat 选择器只开放产品白名单模型
         assert list(models) == [
             "qwen/qwen4-35b-a3b",
-            "gpt-5.6-terra",
             "gpt-6-luna",
             "deepseek-flash",
         ]
+        assert "gpt-5.6-terra" not in models
 
         # 非聊天 / 别名模型不在目录中
         for hidden in (
@@ -253,15 +251,12 @@ class TestSliderStopsAndCatalog:
         ):
             assert hidden not in models
 
-        assert models["gpt-5.6-terra"]["overseas"] is True
-        assert models["gpt-5.6-terra"]["efforts"] == ["low", "high", "max"]
-        assert models["gpt-5.6-terra"]["default_effort"] == "low"
         assert models["gpt-6-luna"]["overseas"] is True
         assert models["gpt-6-luna"]["efforts"] == ["low", "high", "max"]
-        assert models["gpt-6-luna"]["default_effort"] == "high"
-        # 无 thinking 模型
+        assert models["gpt-6-luna"]["default_effort"] == "low"
+        # qwen4 支持 thinking，但默认关闭（滑块只给关闭档）
         assert models["qwen/qwen4-35b-a3b"]["overseas"] is True
-        assert models["qwen/qwen4-35b-a3b"]["efforts"] == ["off"]
+        assert models["qwen/qwen4-35b-a3b"]["efforts"] == ["off", "low", "high", "max"]
         assert models["qwen/qwen4-35b-a3b"]["default_effort"] == "off"
         # 国内支持 thinking 模型
         assert models["deepseek-flash"]["overseas"] is False
@@ -272,7 +267,7 @@ class TestSliderStopsAndCatalog:
 
         assert resolve("gpt-5.6-terra")["supports_thinking"] is True
         assert resolve("gpt-6-luna")["supports_thinking"] is True
-        assert resolve("qwen/qwen4-35b-a3b")["supports_thinking"] is False
+        assert resolve("qwen/qwen4-35b-a3b")["supports_thinking"] is True
 
     def test_default_effort_by_model(self):
         from services.web_model_settings import (
@@ -281,11 +276,10 @@ class TestSliderStopsAndCatalog:
         )
 
         assert DEFAULT_EFFORT_BY_MODEL == {
-            "gpt-5.6-terra": "low",
-            "gpt-6-luna": "high",
+            "qwen/qwen4-35b-a3b": "off",
+            "gpt-6-luna": "low",
         }
-        assert default_effort_for("gpt-5.6-terra") == "low"
-        assert default_effort_for("gpt-6-luna") == "high"
+        assert default_effort_for("gpt-6-luna") == "low"
         assert default_effort_for("deepseek-flash") == "high"
         assert default_effort_for("qwen/qwen4-35b-a3b") == "off"
 
@@ -296,7 +290,7 @@ class TestSliderStopsAndCatalog:
         _patch_sessions(monkeypatch, Session)
         monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", True)
         _set_consent(Session, True)
-        _seed_config_json(Session, {"llm_model": "gpt-5.6-terra"})
+        _seed_config_json(Session, {"llm_model": "gpt-6-luna"})
         db = Session()
         try:
             resolved = resolve_effective_settings(
@@ -305,7 +299,7 @@ class TestSliderStopsAndCatalog:
         finally:
             db.close()
             engine.dispose()
-        assert resolved == ("gpt-5.6-terra", "low")
+        assert resolved == ("gpt-6-luna", "low")
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -335,7 +329,7 @@ class TestWebSettingsApi:
         assert data["matched_stop"] == 1  # default effort -> high（thinking 模型默认）
         assert any(m["id"] == "deepseek-flash" for m in data["models"])
 
-    def test_get_consent_accepted_slider_has_four_stops(self, monkeypatch):
+    def test_get_consent_accepted_slider_has_three_stops(self, monkeypatch):
         engine, Session = _make_sessionmaker()
         _patch_sessions(monkeypatch, Session)
         monkeypatch.setattr(settings, "LEGAL_ONBOARDING_ENABLED", True)
@@ -350,9 +344,9 @@ class TestWebSettingsApi:
 
         assert data["cross_border_consent"] == "accepted"
         assert data["can_cross_border"] is True
-        assert len(data["stops"]) == 4
+        assert len(data["stops"]) == 3
         assert [s["model"] for s in data["stops"]] == [
-            "qwen/qwen4-35b-a3b", "gpt-5.6-terra", "gpt-6-luna", "deepseek-flash",
+            "qwen/qwen4-35b-a3b", "gpt-6-luna", "deepseek-flash",
         ]
 
     def test_legal_onboarding_disabled_treats_as_unset(self, monkeypatch):
@@ -737,13 +731,13 @@ class TestChatRequestAndRuntimePlumbing:
                 user_id=USER_ID,
                 agent_hash=AGENT_HASH,
                 channel="web",
-                model="gpt-5.6-terra",
-                reasoning_effort="high",
+                model="gpt-6-luna",
+                reasoning_effort="max",
             )
         finally:
             db.close()
             engine.dispose()
-        assert (model, effort) == ("gpt-5.6-terra", "high")
+        assert (model, effort) == ("gpt-6-luna", "max")
 
     def test_non_web_without_explicit_returns_none(self, monkeypatch):
         engine, Session = _make_sessionmaker()
@@ -1146,6 +1140,14 @@ class TestLlmReasoningPayload:
             reasoning_effort="off",
         )
         assert payload["reasoning"] == {"enabled": False}
+
+    def test_openrouter_qwen_thinking_enabled(self, monkeypatch):
+        payload = _capture_llm_payload(
+            monkeypatch, provider="openrouter", model="qwen/qwen4-35b-a3b",
+            reasoning_effort="high",
+        )
+        assert payload["reasoning"] == {"enabled": True}
+        assert payload["reasoning_effort"] == "high"
 
 
 # ────────────────────────────────────────────────────────────────────

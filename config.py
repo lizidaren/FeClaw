@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     # LLM 配置
     ZHIPU_API_KEY: str = ""
     DEEPSEEK_API_KEY: str = ""
+    MINIMAX_PLAN_API_KEY: str = ""
     CPA_API_KEY: str = ""  # CLIProxyAPI (本机 8317 → frp → 127.0.0.1:6002)
     OPENROUTER_API_KEY: str = ""  # OpenRouter (139 直连 https://openrouter.ai/api/v1)
     DOUBAO_API_KEY: str = ""

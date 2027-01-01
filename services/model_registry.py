@@ -53,6 +53,10 @@ PROVIDER_META = {
         "api_key_attr": "QWEN_API_KEY",
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
     },
+    "minimax_plan": {
+        "api_key_attr": "MINIMAX_PLAN_API_KEY",
+        "base_url": "https://api.minimaxi.com/v1"
+    },
     "mimo": {
         "api_key_attr": "MIMO_API_KEY",
         "base_url": "https://api.xiaomimimo.com/v1"
@@ -76,7 +80,7 @@ MODEL_REGISTRY = {
     },
     "qwen/qwen4-35b-a3b": {
         "provider": "openrouter",
-        "supports_thinking": False,
+        "supports_thinking": True,
         "supports_vision": False,
         "openrouter_provider": "PrimeIntellect",
     },

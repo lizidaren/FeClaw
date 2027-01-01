@@ -29,7 +29,6 @@ OVERSEAS_PROVIDERS = frozenset({"openrouter", "cpa"})
 # WebChat 模型选择器只开放产品选定的这几个模型（不等于 MODEL_REGISTRY 全量）
 WEB_CHAT_MODEL_IDS = (
     "qwen/qwen4-35b-a3b",
-    "gpt-5.6-terra",
     "gpt-6-luna",
     "deepseek-flash",
 )
@@ -44,7 +43,6 @@ EFFORT_LABELS = {
 
 MODEL_LABELS = {
     "qwen/qwen4-35b-a3b": "Qwen4-35b-a3b",
-    "gpt-5.6-terra": "GPT 5.6 Terra",
     "gpt-6-luna": "GPT 6 Luna",
     "deepseek-flash": "DeepSeek V4.1 Flash",
 }
@@ -134,6 +132,8 @@ def model_display_name(model_id: str) -> str:
 
 def model_efforts(model_id: str) -> List[str]:
     name = canonical_model(model_id) or model_id
+    if name in MODEL_EFFORTS_OVERRIDE:
+        return list(MODEL_EFFORTS_OVERRIDE[name])
     info = MODEL_REGISTRY.get(name) or {}
     if bool(info.get("supports_thinking")):
         return list(THINKING_EFFORTS)
@@ -141,8 +141,13 @@ def model_efforts(model_id: str) -> List[str]:
 
 
 DEFAULT_EFFORT_BY_MODEL = {
-    "gpt-5.6-terra": "low",
-    "gpt-6-luna": "high",
+    "qwen/qwen4-35b-a3b": "off",
+    "gpt-6-luna": "low",
+}
+
+# 个别模型需要比通用档位更多选择（qwen4 默认关，但允许高级设置开思考）
+MODEL_EFFORTS_OVERRIDE = {
+    "qwen/qwen4-35b-a3b": ("off", "low", "high", "max"),
 }
 
 
@@ -162,16 +167,29 @@ def list_chat_models() -> List[Dict[str, Any]]:
         if not _is_chat_model_entry(model_id, info):
             continue
         provider = info.get("provider", "")
-        supports = bool(info.get("supports_thinking"))
         out.append({
             "id": model_id,
             "label": MODEL_LABELS.get(model_id, model_id),
             "provider": provider,
             "overseas": provider in OVERSEAS_PROVIDERS,
-            "efforts": list(THINKING_EFFORTS) if supports else ["off"],
+            "efforts": model_efforts(model_id),
             "default_effort": default_effort_for(model_id),
         })
     return out
+
+
+def format_overseas_model_names() -> str:
+    """当前配置中需要出境的模型显示名（按 WEB_CHAT_MODEL_IDS 动态生成）。"""
+    labels = [
+        item["label"]
+        for item in list_chat_models()
+        if item.get("overseas")
+    ]
+    if not labels:
+        return ""
+    if len(labels) == 1:
+        return labels[0]
+    return "、".join(labels[:-1]) + " 和 " + labels[-1]
 
 
 def slider_stops(consent: bool) -> List[Dict[str, str]]:
@@ -179,8 +197,7 @@ def slider_stops(consent: bool) -> List[Dict[str, str]]:
     if consent is True:
         raw = [
             ("qwen/qwen4-35b-a3b", "off"),
-            ("gpt-5.6-terra", "low"),
-            ("gpt-6-luna", "high"),
+            ("gpt-6-luna", "low"),
             ("deepseek-flash", "high"),
         ]
     else:

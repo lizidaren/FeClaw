@@ -969,7 +969,11 @@ class OpenRouterProvider(LLMProvider):
             payload["max_tokens"] = max_tokens
         if response_format:
             payload["response_format"] = response_format
-        payload["reasoning"] = {"enabled": bool(reasoning_effort in ("high", "max") and not disable_thinking)}
+        if reasoning_effort in ("low", "high", "max") and not disable_thinking:
+            payload["reasoning"] = {"enabled": True}
+            payload["reasoning_effort"] = reasoning_effort
+        else:
+            payload["reasoning"] = {"enabled": False}
         _prov = resolve(payload["model"]).get("openrouter_provider")
         if _prov:
             payload["provider"] = {"only": [_prov], "allow_fallbacks": False}
@@ -1127,6 +1131,8 @@ class LLMService:
         self._client_lock_loop = None
         # S-1：应用层并发闸（容量 < httpcore MAX_CONCURRENT_STREAMS=100）
         self._gate = _LLMConcurrencyGate()
+        # DeepSeek-Flash：MiniMax M Plan 主 + 官方 API 兜底；按会话粘住首次成功 provider
+        self._deepseek_flash_sticky: Dict[str, str] = {}
 
         # 初始化提供商
         if settings.ZHIPU_API_KEY:
@@ -1754,6 +1760,30 @@ class LLMService:
             "usage": usage,
         }
     
+    def _deepseek_flash_provider_chain(self, provider: Optional[str], model: Optional[str], session_id: Optional[str]) -> Optional[List[str]]:
+        """DeepSeek-Flash 的会话粘性路由：M Plan 优先，官方 API 仅兜底。
+
+        没有 session_id 或未配置 M Plan key 时返回 None（保持原有行为）。
+        """
+        if not session_id:
+            return None
+        if provider not in (None, "deepseek"):
+            return None
+        model_name = model or getattr(settings, "MAIN_TEXT_MODEL", "")
+        if "flash" not in str(model_name).lower():
+            return None
+        info = resolve(model_name) or {}
+        if info.get("provider") != "deepseek":
+            return None
+        if not str(getattr(settings, "MINIMAX_PLAN_API_KEY", "") or "").strip():
+            return None
+        sticky = self._deepseek_flash_sticky.get(session_id)
+        if sticky == "deepseek":
+            # 本会话曾回退到官方：保持粘性，官方失败再尝试 M Plan
+            return ["deepseek", "minimax_plan"]
+        # 默认 M Plan（高权重主通道），失败再官方兜底
+        return ["minimax_plan", "deepseek"]
+
     async def chat_with_tools_stream(
         self,
         messages: List[Dict[str, str]],
@@ -1764,6 +1794,7 @@ class LLMService:
         reasoning_effort: Optional[str] = None,
         budget_ledger: Optional[RunBudgetLedger] = None,
         budget_reservation: Optional[Reservation] = None,
+        session_id: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """流式模型调用（T07：reserve-before-call / settle-after-call）。
 
@@ -1778,22 +1809,48 @@ class LLMService:
                 input_tokens=self.estimate_tokens(messages), label="llm_stream",
             )
         usage = None
+        chain = self._deepseek_flash_provider_chain(provider, model, session_id)
+        if chain is None:
+            chain = [provider]
+        last_exc = None
         try:
-            # S-1：并发槽位在**整条流**期间持有（一条 LLM 流就是一个 httpcore
-            # HTTP/2 stream）；生成器结束/报错/被 aclose 时释放。
-            async with self._gate.slot("chat_with_tools_stream"):
-                async for event in self._chat_with_tools_stream_impl(
-                    messages=messages,
-                    provider=provider,
-                    model=model,
-                    tools=tools,
-                    request_type=request_type,
-                    reasoning_effort=reasoning_effort,
-                    budget_reservation=reservation,
-                ):
-                    if event.get("type") == "done":
-                        usage = event.get("usage")
-                    yield event
+            for _idx, _provider in enumerate(chain):
+                _emitted = False
+                try:
+                    # S-1：并发槽位在**整条流**期间持有（一条 LLM 流就是一个 httpcore
+                    # HTTP/2 stream）；生成器结束/报错/被 aclose 时释放。
+                    async with self._gate.slot("chat_with_tools_stream"):
+                        async for event in self._chat_with_tools_stream_impl(
+                            messages=messages,
+                            provider=_provider,
+                            model=model,
+                            tools=tools,
+                            request_type=request_type,
+                            reasoning_effort=reasoning_effort,
+                            budget_reservation=reservation,
+                            allow_internal_fallback=(chain is None or len(chain) <= 1),
+                        ):
+                            if event.get("type") == "done":
+                                usage = event.get("usage")
+                            _emitted = True
+                            yield event
+                    if session_id and len(chain) > 1 and _provider:
+                        # 会话粘性：记住本会话实际使用的 provider
+                        self._deepseek_flash_sticky[session_id] = _provider
+                        if len(self._deepseek_flash_sticky) > 2048:
+                            self._deepseek_flash_sticky.pop(next(iter(self._deepseek_flash_sticky)))
+                    return
+                except Exception as exc:
+                    if _idx < len(chain) - 1 and not _emitted:
+                        last_exc = exc
+                        logger.warning(
+                            f"[LLM] provider={_provider} failed before stream (session={session_id}): "
+                            f"{type(exc).__name__}: {exc}; falling back to {chain[_idx + 1]}"
+                        )
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
         finally:
             if reservation is not None:
                 reservation.settle(usage)
@@ -1807,6 +1864,7 @@ class LLMService:
         request_type: str = "agent_tool_stream",
         reasoning_effort: Optional[str] = None,
         budget_reservation: Optional[Reservation] = None,
+        allow_internal_fallback: bool = True,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         流式调用LLM支持工具调用（使用共享 httpx 客户端，连接池复用）
@@ -1835,7 +1893,7 @@ class LLMService:
             payload["tools"] = tools
 
         # DeepSeek 深度思考控制（V4.1 Flash 支持 low/high/max 三档）
-        if provider_name == "deepseek":
+        if provider_name in ("deepseek", "minimax_plan"):
             if reasoning_effort in ("low", "high", "max"):
                 payload["thinking"] = {"type": "enabled"}
                 payload["reasoning_effort"] = reasoning_effort
@@ -1849,7 +1907,11 @@ class LLMService:
 
         # OpenRouter 推理控制（qwen 系默认可能开思考；off 时显式关掉，省 TTFT）
         if provider_name == "openrouter":
-            payload["reasoning"] = {"enabled": reasoning_effort in ("high", "max")}
+            if reasoning_effort in ("low", "high", "max"):
+                payload["reasoning"] = {"enabled": True}
+                payload["reasoning_effort"] = reasoning_effort
+            else:
+                payload["reasoning"] = {"enabled": False}
             _or_prov = resolve(actual_model).get("openrouter_provider")
             if _or_prov:
                 payload["provider"] = {"only": [_or_prov], "allow_fallbacks": False}
@@ -2099,7 +2161,10 @@ class LLMService:
                     client_ref[0],
                     reason=f"connect:{type(primary_err).__name__}",
                 )
-            fallback_prov = getattr(settings, "FALLBACK_LLM_PROVIDER", "")
+            fallback_prov = (
+                getattr(settings, "FALLBACK_LLM_PROVIDER", "")
+                if allow_internal_fallback else ""
+            )
             if not fallback_prov or fallback_prov == provider_name:
                 llm_diag.stream_finished(client_ref[0], error=True)
                 llm_diag.log_state(
@@ -2184,8 +2249,8 @@ class LLMService:
                             full_content += content_chunk
                             yield {"type": "token", "content": content_chunk}
 
-                    # 深度思考过程（deepseek 必须在下一轮传回 reasoning_content）
-                    reasoning_chunk = delta.get("reasoning_content", "")
+                    # 深度思考过程（deepseek 用 reasoning_content；OpenRouter 用 reasoning）
+                    reasoning_chunk = delta.get("reasoning_content", "") or delta.get("reasoning", "") or ""
                     if reasoning_chunk:
                         full_reasoning += reasoning_chunk
                         yield {"type": "reasoning", "content": reasoning_chunk}

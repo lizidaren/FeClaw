@@ -168,6 +168,7 @@
         if (data.revision) configRevision = data.revision;
         showError('');
         showToast('已保存', 'success');
+        setTimeout(goBack, 450);
       } else {
         if (data && data.revision) configRevision = data.revision;
         const msg = failureText(data);

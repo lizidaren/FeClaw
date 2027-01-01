@@ -89,6 +89,7 @@
         throw new Error(errors || (data && (data.detail || data.message)) || ('HTTP ' + res.status));
       }
       showToast('已保存', 'success');
+      setTimeout(goBack, 450);
     } catch (e) {
       const msg = '保存失败：' + (e && e.message ? e.message : '请稍后重试');
       showError(msg);
