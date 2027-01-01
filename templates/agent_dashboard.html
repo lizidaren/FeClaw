@@ -42,6 +42,15 @@
         }
         .logo-text h1 { font-size: 20px; color: #fff; }
         .logo-text span { font-size: 12px; color: #888; }
+        .header-actions { display: flex; align-items: center; gap: 10px; }
+        .back-total-btn {
+            display: inline-flex; align-items: center; gap: 6px;
+            padding: 8px 14px; border-radius: 10px;
+            border: 1px solid #2a2a4a; background: #1a1a2e;
+            color: #e0e0e0; text-decoration: none; font-size: 13px;
+            white-space: nowrap; transition: background 0.2s, border-color 0.2s;
+        }
+        .back-total-btn:hover { background: #2a2a4a; border-color: #667eea; }
         .container { max-width: 1200px; margin: 0 auto; padding: 30px; }
         .status-card {
             background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
@@ -80,6 +89,9 @@
                 <h1>FeClaw</h1>
                 <span id="agentHash">加载中...</span>
             </div>
+        </div>
+        <div class="header-actions">
+            <a href="/dashboard" class="back-total-btn" id="backDashboardBtn" aria-label="返回总控制台">← 返回总控制台</a>
         </div>
     </div>
     <div class="container">
@@ -183,6 +195,17 @@
             document.getElementById('agentHash').textContent = '未识别 Agent';
             document.getElementById('agentName').textContent = '无法从当前地址解析 Agent';
         }
+
+        // 子域名下的 /dashboard 是分控制台；总控制台在根域名 /dashboard
+        (function () {
+            var btn = document.getElementById('backDashboardBtn');
+            if (!btn) return;
+            var host = window.location.hostname;
+            var root = (window.ROOT_DOMAIN || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+            if (root && host !== root && host.endsWith('.' + root)) {
+                btn.href = window.location.protocol + '//' + root + '/dashboard';
+            }
+        })();
     </script>
 </body>
 </html>

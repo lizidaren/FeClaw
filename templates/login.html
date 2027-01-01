@@ -344,7 +344,7 @@
                 {% else %}
                 没有账号？<a href="/register{% if invite_code %}?invite={{ invite_code|urlencode }}{% endif %}" style="color:var(--accent-blue);">去注册</a>
                 {% endif %}
-                <br>忘记密码？暂不支持自助找回，请联系管理员协助重置。
+                <br>忘记密码？暂不支持自助找回，请联系{% if operator_contact_email %} <a href="mailto:{{ operator_contact_email }}" style="color:var(--accent-blue);">{{ operator_contact_email }}</a>{% else %}管理员{% endif %}协助重置。
             </p>
         </div>
 

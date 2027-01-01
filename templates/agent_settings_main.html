@@ -165,7 +165,8 @@
         }
         .wechat-dialog-box h3 { margin: 0 0 8px; color: #fff; font-size: 18px; }
         .wechat-dialog-box p { margin: 0 0 20px; color: #888; font-size: 13px; }
-        .wechat-qr { width: 200px; height: 200px; margin: 0 auto 16px; display: flex; align-items: center; justify-content: center; background: #0f0f1a; border-radius: 12px; }
+        .wechat-qr { width: 252px; height: 252px; padding: 36px; box-sizing: border-box; margin: 0 auto 16px; display: flex; align-items: center; justify-content: center; background: #ffffff; border-radius: 12px; }
+        .wechat-qr canvas, .wechat-qr img { width: 180px; height: 180px; display: block; }
 
         .empty-state { text-align: center; padding: 40px; color: #888; }
         .empty-state .icon { font-size: 40px; margin-bottom: 12px; }
@@ -191,7 +192,17 @@
         </div>
         <button onclick="logout()" style="background:#c0392b;color:white;border:none;">退出登录</button>
     </div>
-    <a href="/" class="back-link" style="padding:10px 30px;display:inline-block;">← 返回主页</a>
+    <a href="/dashboard" id="settingsBackLink" class="back-link" style="padding:10px 30px;display:inline-block;">← 返回控制台</a>
+    <script>
+        (function () {
+            var root = window.ROOT_DOMAIN || '';
+            var host = location.hostname;
+            if (root && host !== root && host.endsWith('.' + root)) {
+                var el = document.getElementById('settingsBackLink');
+                if (el) el.href = 'https://' + root + '/dashboard';
+            }
+        })();
+    </script>
 
     <!-- Mobile nav -->
     <div class="mobile-nav">

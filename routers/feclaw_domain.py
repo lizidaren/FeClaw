@@ -18,6 +18,7 @@ import logging
 from typing import Optional
 from datetime import datetime, timedelta, timezone
 from config import settings
+from services.web_model_settings import format_overseas_model_names
 from fastapi import APIRouter, Request, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -76,6 +77,22 @@ templates = Jinja2Templates(env=_env)
 # （Q12 单点判定），此处仅 re-export —— 其它模块（feclaw_chat / wechat /
 # static_site_public / apps_gateway）仍按旧路径 `from routers.feclaw_domain import ...`
 # 导入，保持向后兼容。
+
+
+def _subdomain_login_redirect(
+    request: Request, next_path: Optional[str] = None
+) -> RedirectResponse:
+    """页面未登录：子域名统一回根域名的用户密码登录页，避免落到子域名 TOTP 登录页。"""
+    root = getattr(settings, "FECLAW_PUBLIC_URL", "") or ""
+    host = _get_domain(request) or ""
+    if root and host and host != root and host.endswith("." + root) and next_path:
+        return RedirectResponse(
+            url=f"https://{root}/login?redirect_to={next_path}",
+            status_code=302,
+        )
+    if next_path:
+        return RedirectResponse(url=f"/login?redirect_to={next_path}", status_code=302)
+    return RedirectResponse(url="/login", status_code=302)
 
 
 def wants_html(request: Request) -> bool:
@@ -1391,11 +1408,11 @@ async def home(request: Request):
         # Agent 子域名：鉴权后返回 Agent 控制台
         user_id = await get_user_for_page(request)
         if not user_id:
-            return RedirectResponse(url=f"/login?redirect_to=/{agent_hash}", status_code=302)
+            return _subdomain_login_redirect(request, f"/agent/{agent_hash}")
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
             return _forbidden_page(request)
-        return templates.TemplateResponse(request, "agent_dashboard.html", {"request": request, "agent_hash": agent_hash})
+        return templates.TemplateResponse(request, "agent_dashboard.html", {"request": request, "agent_hash": agent_hash, "feclaw_domain": settings.FECLAW_PUBLIC_URL})
     else:
         # 检查是否为无效子域名（非 4–8 位 hex 的子域名）→ 302 回主域名
         feclaw_domain = settings.FECLAW_PUBLIC_URL
@@ -1534,7 +1551,7 @@ async def dashboard_page(request: Request, agent: Optional[int] = Query(None)):
             return _forbidden_page(request)
         return templates.TemplateResponse(
             request, "agent_dashboard.html",
-            {"request": request, "agent_hash": agent_hash, "is_admin": is_admin},
+            {"request": request, "agent_hash": agent_hash, "is_admin": is_admin, "feclaw_domain": settings.FECLAW_PUBLIC_URL},
         )
     return templates.TemplateResponse(
         request, "dashboard.html",
@@ -1553,7 +1570,7 @@ async def files_page(request: Request, path: str = ""):
     if agent_hash:
         user_id = await get_user_for_page(request)
         if not user_id:
-            return RedirectResponse(url="/login", status_code=302)
+            return _subdomain_login_redirect(request, f"/agent/{agent_hash}/files")
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
             return _forbidden_page(request)
@@ -1588,7 +1605,7 @@ async def chat_page(request: Request, agent: Optional[int] = Query(None)):
     if agent_hash:
         user_id = await get_user_for_page(request)
         if not user_id:
-            return RedirectResponse(url="/login", status_code=302)
+            return _subdomain_login_redirect(request, f"/agent/{agent_hash}/chat")
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
             return _forbidden_page(request)
@@ -1598,6 +1615,7 @@ async def chat_page(request: Request, agent: Optional[int] = Query(None)):
             "agent_hash": agent_hash,
             "agent_name": _agent_page_name(agent_hash),
             "show_tool_calls": is_web_show_tool_calls_enabled(agent_hash),
+            "feclaw_domain": settings.FECLAW_PUBLIC_URL,
         })
     return RedirectResponse(url="/dashboard", status_code=302)
 
@@ -1606,11 +1624,12 @@ async def chat_page(request: Request, agent: Optional[int] = Query(None)):
 @router.get("/settings/", response_class=HTMLResponse)
 async def settings_page(request: Request):
     """设置页面（新 UI，需登录）"""
-    user_id = await get_user_for_page(request)
-    if not user_id:
-        return RedirectResponse(url="/login", status_code=302)
     host = _get_domain(request)
     agent_hash = extract_hash_from_host(host)
+    user_id = await get_user_for_page(request)
+    if not user_id:
+        next_path = f"/agent/{agent_hash}/settings" if agent_hash else None
+        return _subdomain_login_redirect(request, next_path)
 
     # 解析 is_admin（用于在导航栏显示「管理后台」入口）
     # Q20/H2 附带修复：原 `get_current_user_id(request)` 漏 await（协程恒为真），
@@ -1619,6 +1638,10 @@ async def settings_page(request: Request):
     student_verification_enabled = bool(
         getattr(settings, "STUDENT_VERIFICATION_ENABLED", False)
     )
+    cross_border_enabled = bool(
+        getattr(settings, "LEGAL_ONBOARDING_ENABLED", False)
+    )
+    cross_border_consent_status = "unset"
     student_verified = False
     student_no = None
     student_verification_status = None
@@ -1628,6 +1651,11 @@ async def settings_page(request: Request):
         try:
             u = db.query(User).filter(User.id == int(user_id)).first()
             is_admin = bool(u and getattr(u, "is_admin", False))
+            if u is not None and cross_border_enabled:
+                cb = getattr(u, "cross_border_consent", None)
+                cross_border_consent_status = (
+                    "unset" if cb is None else ("accepted" if bool(cb) else "declined")
+                )
             if u is not None and student_verification_enabled:
                 student_verified = bool(getattr(u, "student_verified", False))
                 student_no = (
@@ -1650,7 +1678,7 @@ async def settings_page(request: Request):
         # Q20/H2：子域名页面只验登录不验归属 —— 必须校验该子域对应的 agent 属于当前用户
         if not _verify_agent_ownership(agent_hash, user_id):
             return _forbidden_page(request)
-        return templates.TemplateResponse(request, "agent_settings_main.html", {"request": request, "agent_hash": agent_hash, "is_admin": is_admin})
+        return templates.TemplateResponse(request, "agent_settings_main.html", {"request": request, "agent_hash": agent_hash, "is_admin": is_admin, "feclaw_domain": settings.FECLAW_PUBLIC_URL})
     return templates.TemplateResponse(
         request,
         "settings.html",
@@ -1661,6 +1689,9 @@ async def settings_page(request: Request):
             "student_verified": student_verified,
             "student_no": student_no,
             "student_verification_status": student_verification_status,
+            "cross_border_enabled": cross_border_enabled,
+            "cross_border_consent_status": cross_border_consent_status,
+            "overseas_models_text": format_overseas_model_names() if cross_border_enabled else "",
         },
     )
 
@@ -1787,7 +1818,7 @@ async def agent_dashboard(agent_hash: str, request: Request):
     sub = _redirect_to_subdomain(agent_hash)
     if sub:
         return sub
-    return templates.TemplateResponse(request, "agent_dashboard.html", {"request": request, "agent_hash": agent_hash})
+    return templates.TemplateResponse(request, "agent_dashboard.html", {"request": request, "agent_hash": agent_hash, "feclaw_domain": settings.FECLAW_PUBLIC_URL})
 
 
 @router.get("/agent/{agent_hash}/chat", response_class=HTMLResponse)
@@ -1809,6 +1840,7 @@ async def agent_chat(agent_hash: str, request: Request):
         "agent_hash": agent_hash,
         "agent_name": _agent_page_name(agent_hash),
         "show_tool_calls": is_web_show_tool_calls_enabled(agent_hash),
+        "feclaw_domain": settings.FECLAW_PUBLIC_URL,
     })
 
 
@@ -1839,7 +1871,7 @@ async def agent_settings(agent_hash: str, request: Request):
     """
     user_id = await get_user_for_page(request)
     if not user_id:
-        return RedirectResponse(url=f"/login?redirect_to=/agent/{agent_hash}/settings", status_code=302)
+        return _subdomain_login_redirect(request, f"/agent/{agent_hash}/settings")
     if not _verify_agent_ownership(agent_hash, user_id):
         return _forbidden_page(request)
     if not _check_agent_configured(agent_hash):
@@ -1850,7 +1882,7 @@ async def agent_settings(agent_hash: str, request: Request):
     return templates.TemplateResponse(
         request,
         "agent_settings_main.html",
-        {"request": request, "agent_hash": agent_hash},
+        {"request": request, "agent_hash": agent_hash, "feclaw_domain": settings.FECLAW_PUBLIC_URL},
     )
 
 
