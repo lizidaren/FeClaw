@@ -27,18 +27,17 @@ from utils.auth import create_jwt_token
 
 PAGE_PATH = "/onboarding/cross-border"
 
-PARAGRAPH_1 = (
-    "为了提供更快的 AI 响应，我们可能使用由海外服务商（例如 OpenRouter）提供的"
-    "大模型推理服务。使用该服务时，你发送的消息，以及被选为对话上下文的工作区信息，"
-    "会被传输到境外处理。"
+LEAD_TEXT = "部分模型算力服务位于境外（Qwen4-35b-a3b 和 GPT 6 Luna），如欲使用，你需要同意数据出境。"
+DETAIL_1 = (
+    "这些模型由海外服务商提供推理服务（例如 OpenRouter）。使用这些模型时，你发送的消息，"
+    "以及被选为对话上下文的工作区信息，会被传输到境外处理。"
 )
-PARAGRAPH_2 = (
+DETAIL_2 = (
     "我们不会发送你的账号、密码或学生认证信息（姓名、学号），除非你在对话中主动提及。"
 )
-PARAGRAPH_3 = (
+DETAIL_3 = (
     "你可以拒绝。拒绝不影响基础功能，只是不使用海外模型；之后也可以在设置里修改。"
 )
-
 
 @pytest.fixture(autouse=True)
 def _legal_onboarding_enabled(monkeypatch):
@@ -160,9 +159,10 @@ def test_logged_in_renders_consent_page(page):
     assert resp.status_code == 200, resp.text
     html = resp.text
     assert "关于数据出境" in html
-    assert PARAGRAPH_1 in html
-    assert PARAGRAPH_2 in html
-    assert PARAGRAPH_3 in html
+    assert LEAD_TEXT in html
+    assert DETAIL_1 in html
+    assert DETAIL_2 in html
+    assert DETAIL_3 in html
     assert "同意并继续" in html
     assert "暂不同意，继续" in html
     assert "/static/js/token-sync.js" in html

@@ -21,6 +21,7 @@ from markdown_it import MarkdownIt
 from models.database import User, AgentProfile, get_db
 from config import settings
 from utils.auth import get_current_user_optional
+from services.web_model_settings import format_overseas_model_names
 from sqlalchemy.orm import Session
 
 router = APIRouter(tags=["Onboarding"])
@@ -200,6 +201,7 @@ async def cross_border_page(
             "request": request,
             "consent_state": _consent_state(user),
             "next_url": next_url,
+            "overseas_models_text": format_overseas_model_names(),
         },
     )
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"

@@ -43,7 +43,6 @@
                 </a>
                 <div class="navbar-nav">
                     <a href="/dashboard" class="nav-link">控制台</a>
-                    <a href="/dashboard/group" class="nav-link">群聊</a>
                     <a href="/settings" class="nav-link active">设置</a>
                     {% if is_admin %}<a href="/admin/settings" class="nav-link" style="color: var(--accent, #8b9cf7);">⚙️ 管理后台</a>{% endif %}
                 </div>
@@ -100,6 +99,24 @@
                                 {% else %}
                                 <p class="text-secondary mb-md">未认证 · <a href="/verify-student">去认证</a></p>
                                 {% endif %}
+                            </div>
+                        </div>
+                        {% endif %}
+
+                        <!-- 数据出境 -->
+                        {% if cross_border_enabled %}
+                        <div class="glass-card" id="cross-border-card">
+                            <div class="card-header">
+                                <h4 class="card-title">数据出境</h4>
+                            </div>
+                            <div class="card-body">
+                                <p class="text-secondary mb-md" id="cross-border-status">当前：{% if cross_border_consent_status == 'accepted' %}已允许数据出境{% elif cross_border_consent_status == 'declined' %}已拒绝数据出境{% else %}尚未选择{% endif %}</p>
+                                <p class="text-secondary mb-md">部分模型算力服务位于境外{% if overseas_models_text %}（{{ overseas_models_text }}）{% endif %}。允许后可使用这些模型；拒绝不影响其他功能。</p>
+                                <div class="flex gap-sm" style="flex-wrap:wrap;">
+                                    <button type="button" class="glass-button glass-button-primary" id="cross-border-allow">允许数据出境</button>
+                                    <button type="button" class="glass-button glass-button-secondary" id="cross-border-deny">不允许数据出境</button>
+                                </div>
+                                <p id="cross-border-msg" class="text-secondary mt-sm" role="status" style="display:none;"></p>
                             </div>
                         </div>
                         {% endif %}
@@ -189,6 +206,65 @@
         // 该键自 T18a 起无写入方（会话只在 HttpOnly cookie 里，JS 读不到），
         // 所以 platform-hint 卡片恒不显示 —— 判据与其专属 UI 一并删除。
         // 按登录方式定制提示需要服务端下发 auth_method（见 §5.1 /api/ui/session）。
+
+        // 数据出境同意（设置页可随时修改）
+        (function() {
+            var allowBtn = document.getElementById('cross-border-allow');
+            var denyBtn = document.getElementById('cross-border-deny');
+            var statusEl = document.getElementById('cross-border-status');
+            var msgEl = document.getElementById('cross-border-msg');
+            if (!allowBtn || !denyBtn || !statusEl || !msgEl) return;
+            var currentStatus = {{ cross_border_consent_status | tojson }};
+
+            function renderStatus(status) {
+                currentStatus = status;
+                if (status === 'accepted') {
+                    statusEl.textContent = '当前：已允许数据出境';
+                } else if (status === 'declined') {
+                    statusEl.textContent = '当前：已拒绝数据出境';
+                } else {
+                    statusEl.textContent = '当前：尚未选择';
+                }
+                allowBtn.disabled = false;
+                denyBtn.disabled = false;
+            }
+
+            async function setConsent(accepted) {
+                allowBtn.disabled = true;
+                denyBtn.disabled = true;
+                msgEl.style.display = 'block';
+                msgEl.textContent = '保存中...';
+                try {
+                    var resp = await fetch('/api/user/cross-border-consent', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        credentials: 'same-origin',
+                        body: JSON.stringify({ accepted: accepted })
+                    });
+                    var data = await resp.json();
+                    if (resp.ok) {
+                        renderStatus(data && data.status ? data.status : (accepted ? 'accepted' : 'declined'));
+                        msgEl.textContent = accepted ? '已允许数据出境' : '已拒绝数据出境';
+                        msgEl.style.color = 'var(--success, #22c55e)';
+                    } else {
+                        var detail = data && data.detail;
+                        var message = '保存失败';
+                        if (typeof detail === 'string') message = detail;
+                        else if (detail && typeof detail.message === 'string') message = detail.message;
+                        msgEl.textContent = message;
+                        msgEl.style.color = 'var(--danger, #ef4444)';
+                        renderStatus(currentStatus);
+                    }
+                } catch (e) {
+                    msgEl.textContent = '网络错误，请稍后重试';
+                    msgEl.style.color = 'var(--danger, #ef4444)';
+                    renderStatus(currentStatus);
+                }
+            }
+
+            allowBtn.addEventListener('click', function() { setConsent(true); });
+            denyBtn.addEventListener('click', function() { setConsent(false); });
+        })();
 
         // 退出登录（统一走 Auth.clearAuth：服务端吊销 + 带 domain 清 cookie + 清 localStorage）
         document.getElementById('logout-btn').addEventListener('click', function() {

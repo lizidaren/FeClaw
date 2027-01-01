@@ -68,11 +68,20 @@
             font-size: var(--text-sm);
             margin: 0;
         }
-        .consent-text {
-            color: var(--text-secondary);
-            font-size: var(--text-base);
-            line-height: 1.85;
+        .consent-lead {
+            color: var(--text-primary);
+            font-size: var(--text-lg);
+            line-height: 1.8;
+            margin: 0 0 18px;
+        }
+        .consent-details {
             margin: 0 0 16px;
+        }
+        .consent-details .consent-text {
+            color: var(--text-muted);
+            font-size: var(--text-sm);
+            line-height: 1.75;
+            margin: 0 0 10px;
         }
         .current-choice {
             display: inline-block;
@@ -111,9 +120,12 @@
                 <h1 id="consentTitle">关于数据出境</h1>
             </header>
 
-            <p class="consent-text">为了提供更快的 AI 响应，我们可能使用由海外服务商（例如 OpenRouter）提供的大模型推理服务。使用该服务时，你发送的消息，以及被选为对话上下文的工作区信息，会被传输到境外处理。</p>
-            <p class="consent-text">我们不会发送你的账号、密码或学生认证信息（姓名、学号），除非你在对话中主动提及。</p>
-            <p class="consent-text">你可以拒绝。拒绝不影响基础功能，只是不使用海外模型；之后也可以在设置里修改。</p>
+            <p class="consent-lead">部分模型算力服务位于境外{% if overseas_models_text %}（{{ overseas_models_text }}）{% endif %}，如欲使用，你需要同意数据出境。</p>
+            <div class="consent-details">
+                <p class="consent-text">这些模型由海外服务商提供推理服务（例如 OpenRouter）。使用这些模型时，你发送的消息，以及被选为对话上下文的工作区信息，会被传输到境外处理。</p>
+                <p class="consent-text">我们不会发送你的账号、密码或学生认证信息（姓名、学号），除非你在对话中主动提及。</p>
+                <p class="consent-text">你可以拒绝。拒绝不影响基础功能，只是不使用海外模型；之后也可以在设置里修改。</p>
+            </div>
 
             {% if consent_state == 'accepted' %}
             <div class="current-choice" id="currentChoice">当前选择：已同意</div>
