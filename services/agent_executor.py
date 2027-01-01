@@ -29,6 +29,7 @@ from services.message_compactor import MessageCompactor
 # 必须在 blocked_tools 比较与 enabled/disabled 过滤之前调用，否则禁用标准名
 # 仍可借旧别名调用（或反过来说，旧配置启用旧名却拿不到 schema）。
 from services.tool_registry import normalize_tool_name
+from services.knowledge_vocab import build_knowledge_hint
 
 # T04：唯一执行授权入口。调用于 execute_tool 内、任何 special-case/方法查找之前。
 from services.execution_policy import (
@@ -893,23 +894,9 @@ class AgentExecutor:
 
         # 2. SmartRouter 阶段（仅在首次调用且 sr_enabled 时执行）
         decision = RouteDecision()
-        _vec_task = None
         last_text = messages[-1]["content"] if messages else ""
-
-        # 并行启动向量搜索（与 SR 同时进行，SR 关闭时也运行）
-        try:
-            from services.vector_search_service import VectorSearchService
-            _vs = VectorSearchService(agent_hash=self.agent_hash)
-            if getattr(self, '_skip_smart_router', False) or not getattr(self, 'agent_profile', None) or not self.agent_profile.sr_enabled:
-                # SR disabled: use quality search with high threshold
-                _vec_task = asyncio.create_task(_vs.search_public_with_quality(
-                    last_text, top_k=5, agent_hash=self.agent_hash, min_score=0.5))
-            else:
-                # SR enabled: use quality search (SR will evaluate relevance)
-                _vec_task = asyncio.create_task(_vs.search_public_with_quality(
-                    last_text, top_k=5, agent_hash=self.agent_hash, min_score=0.0))
-        except Exception as e:
-            logger.warning(f"[AgentExecutor] VectorSearch init failed: {e}")
+        # 知识预检：只用内存词表匹配，不发起向量检索，避免把「正在准备」拖慢 3 秒
+        knowledge_hint = build_knowledge_hint(last_text) if isinstance(last_text, str) else None
 
         # 每次 SR 检查前从 DB 刷新 profile，确保使用最新的 sr_enabled 设置
         self._refresh_agent_profile()
@@ -950,6 +937,12 @@ class AgentExecutor:
             except Exception as e:
                 logger.warning(f"[AgentExecutor] SmartRouter failed: {e}")
                 decision = RouteDecision()
+            # 知识预取已改为词表提示；不再让 SR 在预取阶段触发向量搜索
+            if decision.prefetch:
+                decision.prefetch = [
+                    c for c in decision.prefetch
+                    if c.get("tool") != "knowledge_search"
+                ]
             yield Step(step_type="pipeline", content="✅ SmartRouter 分析完成")
 
             # 展示 SmartRouter 决策结果
@@ -970,8 +963,6 @@ class AgentExecutor:
         # 2a. L0 直接回复（不走主模型）
         if decision.direct_reply:
             logger.warning(f"[AgentExecutor] SR direct_reply used: {decision.direct_reply[:100]}...")
-            if _vec_task:
-                _vec_task.cancel()
             yield Step(step_type="final", content=decision.direct_reply)
             return
 
@@ -1100,22 +1091,15 @@ class AgentExecutor:
                 "content": "[系统预取数据-仅供参考]\n⚠️ 以下为预取数据，仅供参考。如果与用户消息中的实际路径/内容不一致，以用户消息为准。\n" + "\n---\n".join(prefetch_results[:3]) + "\n[/系统预取数据]"
             })
 
-        # 2d2. 注入向量搜索结果（等并行向量搜索完成，超时 3s）
-        if _vec_task:
-            _vec_results = []
-            try:
-                _vec_results = await asyncio.wait_for(_vec_task, timeout=3.0)
-            except (asyncio.TimeoutError, Exception):
-                pass
-            if _vec_results:
-                _kb_text = self._build_knowledge_injection(_vec_results)
-                if _kb_text:
-                    for _i in range(len(working_messages) - 1, -1, -1):
-                        if working_messages[_i]["role"] == "user":
-                            _user_msg = working_messages[_i].copy()
-                            _user_msg["content"] = _user_msg["content"] + f"\n\n【相关知识库】\n{_kb_text}"
-                            working_messages[_i] = _user_msg
-                            break
+        # 2d2. 知识词表预检：只注入学科提示，不等待向量搜索
+        if knowledge_hint:
+            for _i in range(len(working_messages) - 1, -1, -1):
+                if working_messages[_i]["role"] == "user":
+                    _user_msg = working_messages[_i].copy()
+                    if isinstance(_user_msg.get("content"), str):
+                        _user_msg["content"] = _user_msg["content"] + f"\n\n{knowledge_hint}"
+                        working_messages[_i] = _user_msg
+                    break
 
         # 2e. 控制 thinking 强度
         if decision.thinking:
@@ -1240,6 +1224,7 @@ class AgentExecutor:
                         reasoning_effort=actual_reasoning,
                         budget_ledger=_ledger,
                         budget_reservation=_reservation,
+                        session_id=getattr(self._authorization_context(), "session_id", None),
                     ):
                         if event["type"] == "token":
                             # 流式输出文本片段
