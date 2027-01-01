@@ -167,6 +167,22 @@ class TestRegistrationModes:
         assert resp.status_code == 200, resp.text
         assert resp.json()["user_id"]
 
+    def test_registration_allows_chinese_and_symbols(self, real_db, client, monkeypatch):
+        monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")
+
+        resp = _register(client, username="小明-同学_1", password="pw123456",
+                         agreement_accepted=True)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["user_id"]
+        from models.database import User
+
+        db = real_db()
+        try:
+            assert db.query(User).filter(User.username == "小明-同学_1").first() is not None
+        finally:
+            db.close()
+
     def test_oauth_enabled_blocks_local_registration(self, real_db, client, monkeypatch):
         monkeypatch.setattr(settings, "OAUTH_ENABLED", True)
         monkeypatch.setattr(settings, "REGISTRATION_MODE", "open")

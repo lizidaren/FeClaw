@@ -28,6 +28,7 @@ import hmac
 import logging
 import re
 import time
+import unicodedata
 
 from config import settings
 from models.database import get_db, User, AgentProfile, ChatHistory, FilePermission
@@ -746,7 +747,7 @@ async def register_user(
     用户自助注册（T18a：门禁 + 限流 + 审计）
 
     参数：
-    - username: 用户名（3-32字符，字母数字下划线）
+    - username: 用户名（3-32字符，中文/字母/数字/下划线/连字符）
     - password: 密码（6-64字符）
     - email: 邮箱（可选）
     - invite_code: 邀请码（`REGISTRATION_MODE=invite` 时必填）
@@ -794,7 +795,7 @@ async def register_user(
         body = await request.json()
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail={"status": "error", "message": "请求体必须是 JSON 对象"})
-        username = str(body.get("username", "") or "").strip()
+        username = unicodedata.normalize("NFC", str(body.get("username", "") or "").strip())
         password = body.get("password", "")
         email = str(body.get("email", "") or "").strip() or None
         invite_code = str(body.get("invite_code", "") or "").strip()
@@ -856,8 +857,8 @@ async def register_user(
         if len(username) < 3 or len(username) > 32:
             raise HTTPException(status_code=400, detail={"status": "error", "message": "用户名长度需在3-32字符之间"})
 
-        if not re.match(r'^[a-zA-Z0-9_]+$', username):
-            raise HTTPException(status_code=400, detail={"status": "error", "message": "用户名只能包含字母、数字和下划线"})
+        if not re.match(r'^[A-Za-z0-9_\-\u3400-\u4dbf\u4e00-\u9fff]+$', username):
+            raise HTTPException(status_code=400, detail={"status": "error", "message": "用户名只能包含中文、字母、数字、下划线和连字符"})
 
         # 检查用户名是否已存在
         existing = db.query(User).filter(User.username == username).first()
@@ -1012,7 +1013,7 @@ async def login_user(
         body = await request.json()
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail={"status": "error", "message": "请求体必须是 JSON 对象"})
-        username = str(body.get("username", "") or "").strip()
+        username = unicodedata.normalize("NFC", str(body.get("username", "") or "").strip())
         password = body.get("password", "")
         requested_redirect = body.get("redirect_to")
 
