@@ -71,6 +71,9 @@ class ChatRequest(BaseModel):
     # WebChat 模型/思考强度滑块：本轮显式覆盖（不传则用 agent 级 Web 设置）
     model: Optional[str] = None
     reasoning_effort: Optional[str] = None  # off | low | high | max
+    # 「重新生成」：复用会话里最后一条 user 消息，删除其后旧的 assistant 消息，
+    # 用新 run 重新调用模型（仅 classic 私聊 + web/mobile）。缺省 False 保持旧行为。
+    regenerate: bool = False
 
     @field_validator("model")
     @classmethod
@@ -314,6 +317,7 @@ def request_fingerprint_payload(request: "ChatRequest") -> Dict[str, Any]:
         "file_name": request.file_name,
         "model": request.model,
         "reasoning_effort": request.reasoning_effort,
+        "regenerate": bool(getattr(request, "regenerate", False)),
     }
 
 
@@ -489,6 +493,7 @@ def _build_runner_factory(
     budget_ledger: Any = None,
     model: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
+    regenerate: bool = False,
 ):
     """构造 run task 的执行入口：**自己开会话**，绝不复用请求作用域 session。
 
@@ -522,6 +527,7 @@ def _build_runner_factory(
                     budget_ledger=budget_ledger,
                     model=model,
                     reasoning_effort=reasoning_effort,
+                    regenerate=regenerate,
                 ):
                     yield chunk
             finally:
@@ -690,6 +696,7 @@ def _runner_reconnect_response(
             budget_ledger=budget_ledger,
             model=model,
             reasoning_effort=reasoning_effort,
+            regenerate=bool(getattr(request, "regenerate", False)),
         )
         started = supervisor.start(
             run_id,
@@ -1049,6 +1056,51 @@ async def chat_stream(
         reasoning_effort=request.reasoning_effort,
     )
 
+    # ===== 重新生成（regenerate）前置校验：全部在返回 StreamingResponse 之前 =====
+    if request.regenerate:
+        if request.group_id:
+            raise HTTPException(
+                status_code=400,
+                detail="regenerate is not supported for group chat",
+            )
+        if getattr(target_agent, "agent_mode", "classic") == "im":
+            raise HTTPException(
+                status_code=400,
+                detail="regenerate is only supported for classic private chat",
+            )
+        if not request.session_id:
+            raise HTTPException(
+                status_code=400,
+                detail="regenerate requires session_id",
+            )
+        if getattr(chat_service, "_message_store_active", False):
+            raise HTTPException(
+                status_code=400,
+                detail="regenerate is not supported when message store is enabled",
+            )
+        try:
+            _regen_session = chat_service.get_or_create_session(
+                request.session_id, channel=request.channel,
+            )
+        except SessionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Session not found") from exc
+        _regen_messages = chat_service._parse_messages(_regen_session.messages)
+        _last_user_content = None
+        for _m in reversed(_regen_messages):
+            if isinstance(_m, dict) and _m.get("role") == "user":
+                _last_user_content = str(_m.get("content") or "")
+                break
+        if _last_user_content is None:
+            raise HTTPException(
+                status_code=400,
+                detail="regenerate requires an existing user message in the session",
+            )
+        if _last_user_content.strip() != str(request.content or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="regenerate content does not match the last user message",
+            )
+
     # ===== Gen 2 (IM Agent) 分支 =====
     if getattr(target_agent, "agent_mode", "classic") == "im":
         # Gen 2 不允许显式 session_id —— 服务端按 (agent_hash, channel) 自动组合
@@ -1194,6 +1246,7 @@ async def chat_stream(
             budget_ledger=budget_ledger,
             model=effective_model,
             reasoning_effort=effective_effort,
+            regenerate=request.regenerate,
         )
         started = supervisor.start(
             accepted_run["run_id"], factory=factory, expected_version=1,
@@ -1232,6 +1285,7 @@ async def chat_stream(
             accepted=accepted_run,
             model=effective_model,
             reasoning_effort=effective_effort,
+            regenerate=request.regenerate,
         ),
         media_type="text/event-stream",
         headers={

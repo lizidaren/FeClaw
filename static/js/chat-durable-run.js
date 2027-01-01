@@ -110,6 +110,9 @@
         if (opts.model) turn.model = String(opts.model);
         var effort = opts.reasoningEffort || opts.reasoning_effort;
         if (effort) turn.reasoning_effort = String(effort);
+        // 「重新生成」轮：新 client_request_id + regenerate=true（后端复用会话里
+        // 最后一条 user 消息，删除其后旧 assistant 并重新调用模型）。
+        if (opts.regenerate === true) turn.regenerate = true;
         return turn;
     }
 
@@ -134,6 +137,10 @@
         }
         if (typeof turn.reasoning_effort === 'string' && turn.reasoning_effort) {
             payload.reasoning_effort = turn.reasoning_effort;
+        }
+        // 对齐 ChatRequest.regenerate（仅重新生成轮附加；普通轮 payload 形状不变）
+        if (turn.regenerate === true) {
+            payload.regenerate = true;
         }
         return payload;
     }
@@ -204,10 +211,10 @@
         return turn;
     }
 
-    // ── 「重新生成」支持：复用原轮意图 ID ────────────────────────────────
-    // 后端 accept_chat_request 只按 client_request_id 幂等，**没有 regenerate
-    // 语义**；换新 ID 必然再写一条 user 消息（重复入库）。所以重新生成只能
-    // 复用原 ID + 原 payload，让服务端命中「已有 run」而不是新建。
+    // ── 「重新生成」支持 ──────────────────────────────────────────────
+    // 后端已有真正的 regenerate 语义：新 client_request_id + regenerate=true，
+    // 复用会话最后一条 user 消息、删除其后旧 assistant 并重新调用模型。
+    // 这里保留本机轮次索引（会话 + 正文指纹 → 原 ID）供 UI 恢复/展示用途。
     var TURN_INDEX_KEY = 'feclaw_turn_index_v1';
     var MAX_INDEXED_TURNS = 40;
 
@@ -241,7 +248,7 @@
 
     /**
      * 记下「本机发出过的一轮」：会话 + 正文指纹 → client_request_id。
-     * 只为刷新后仍能「重新生成」而存在；不存正文、不存附件。
+     * 不存正文、不存附件；仅用于本机轮次/意图回溯。
      */
     function rememberTurnId(agentHash, sessionId, content, clientRequestId, storage) {
         var id = String(clientRequestId || '');
@@ -262,7 +269,7 @@
             s.setItem(turnIndexKey(agentHash), JSON.stringify(kept));
             return true;
         } catch (e) {
-            return false;   // 配额/隐私模式：只是失去刷新后的重新生成，不影响发送
+            return false;   // 配额/隐私模式：只是失去本机轮次索引，不影响发送
         }
     }
 
@@ -281,8 +288,9 @@
     }
 
     /**
-     * 用**已有的** client_request_id 构造一轮（重新生成 / 幂等重放）。
-     * 绝不生成新 ID：同 ID + 同 payload 才会被服务端按幂等命中。
+     * 用**已有的** client_request_id 构造一轮（幂等重放）。
+     * 注意：当前「重新生成」不再走这里——后端已有 regenerate 语义，
+     * 重新生成必须用 begin({regenerate:true}) 生成新 ID。
      */
     function reuse(clientRequestId, opts, now) {
         opts = opts || {};

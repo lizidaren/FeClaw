@@ -427,6 +427,7 @@ class WebChannelService:
         budget_ledger: Any = None,
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        regenerate: bool = False,
     ) -> AsyncGenerator[str, None]:
         """流式聊天的 public 入口；同会话串行化后委派给 ``_chat_stream_turn``。
 
@@ -452,6 +453,7 @@ class WebChannelService:
             budget_ledger=budget_ledger,
             model=model,
             reasoning_effort=reasoning_effort,
+            regenerate=regenerate,
         )
 
         _lock_key = (session_id or "").strip()
@@ -478,6 +480,7 @@ class WebChannelService:
         budget_ledger: Any = None,
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        regenerate: bool = False,
     ) -> AsyncGenerator[str, None]:
         """流式聊天 - 调用统一的 ChatService（``chat_stream`` 的处理体）。
 
@@ -523,7 +526,79 @@ class WebChannelService:
         # 返回同一实例、不重读已加载的 messages 列 —— 不 refresh 就仍会用「等锁
         # 之前」的陈旧历史快照，串答依旧发生。
         self._refresh_session_snapshot(session)
-        
+
+        # ── 重新生成（regenerate）───────────────────────────────────────
+        # 语义：复用会话里最后一条 user 消息（不新增 user），删除其后所有旧的
+        # assistant / tool 消息（持久化），再把「最后一条 user 之前」的历史送给
+        # ChatService（当前 user 文本由 ChatInput 传入，避免重复）。只支持 classic
+        # 私聊 + web/mobile，且 message_store 新路径不兼容（拒绝而不是静默重复写）。
+        _regen_history_end: Optional[int] = None
+        if regenerate:
+            def _regen_error_sse(code: str, message: str):
+                err = {
+                    "code": code,
+                    "message": message,
+                    "error_code": code.lower(),
+                    "retryable": False,
+                }
+                done = {
+                    "session_id": session.session_id,
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                    "outcome": "failed",
+                    "error_code": code.lower(),
+                    "retryable": False,
+                    "history_persisted": False,
+                }
+                if _run_id:
+                    done["run_id"] = _run_id
+                return (
+                    f"event: error\ndata: {json.dumps(err, ensure_ascii=False)}\n\n"
+                    f"event: done\ndata: {json.dumps(done, ensure_ascii=False)}\n\n"
+                )
+
+            if getattr(self, "_message_store_active", False):
+                yield _regen_error_sse(
+                    "REGENERATE_UNSUPPORTED",
+                    "重新生成暂不支持 message store 新路径（请关闭 message store 重试）",
+                )
+                return
+            if self._is_im_agent():
+                yield _regen_error_sse(
+                    "REGENERATE_UNSUPPORTED",
+                    "重新生成仅支持 classic 私聊",
+                )
+                return
+            _regen_messages = self._parse_messages(session.messages)
+            _regen_last_user_idx = None
+            for _idx in range(len(_regen_messages) - 1, -1, -1):
+                _m = _regen_messages[_idx]
+                if isinstance(_m, dict) and _m.get("role") == "user":
+                    _regen_last_user_idx = _idx
+                    break
+            if _regen_last_user_idx is None:
+                yield _regen_error_sse(
+                    "REGENERATE_NO_USER_MESSAGE",
+                    "重新生成失败：会话里找不到可复用的用户消息",
+                )
+                return
+            _last_user_msg = _regen_messages[_regen_last_user_idx]
+            if (str(_last_user_msg.get("content") or "").strip()
+                    != str(user_input or "").strip()):
+                yield _regen_error_sse(
+                    "REGENERATE_CONTENT_MISMATCH",
+                    "重新生成失败：内容与会话最后一条用户消息不一致",
+                )
+                return
+            # 删除「最后一条 user 之后」的所有消息（旧的部分 assistant 回答等）
+            _trimmed = _regen_messages[: _regen_last_user_idx + 1]
+            if len(_trimmed) != len(_regen_messages):
+                session.messages = json.dumps(_trimmed, ensure_ascii=False)
+                session.message_count = len(_trimmed)
+                session.updated_at = datetime.utcnow()
+                self.db.commit()
+            # 送给 ChatService 的 history 只保留「最后一条 user 之前」的消息
+            _regen_history_end = _regen_last_user_idx
+
         # 图片处理（与微信端相同的逻辑）
         # 如果有图片，保存到 VFS，然后告诉 Agent 图片路径和快速描述
         actual_user_input = user_input
@@ -858,6 +933,9 @@ class WebChannelService:
         
         # 在持久化本轮用户消息之前截取历史，避免 ChatService 再次收到当前输入。
         session_messages = self._parse_messages(session.messages)
+        if _regen_history_end is not None:
+            # 重新生成：当前 user 文本由 ChatInput 传入，history 不含最后一条 user
+            session_messages = session_messages[:_regen_history_end]
         persisted_images = (
             [{"url": vfs_path or image_url}]
             if image_url
@@ -944,6 +1022,10 @@ class WebChannelService:
             chat_service._run_budget_ledger = budget_ledger
             chat_service.run_id = (accepted or {}).get("run_id")
 
+        # regenerate：user 消息已存在于会话，ChatHistory 投影不再写第二行 user。
+        if regenerate:
+            chat_service.skip_user_history_projection = True
+
         # 从 ConversationSession 加载“本轮之前”的历史消息并注入 ChatContext。
         if session_messages:
             _hist = []
@@ -964,39 +1046,43 @@ class WebChannelService:
 
         # 历史装载完成后才持久化当前用户消息，确保模型只接收一次本轮输入。
         # 新路径返回 AppendResult（权威 + 投影的真实结果），旧路径返回 None。
-        try:
-            user_result = self.add_message(
-                session,
-                "user",
-                user_input,
-                images=persisted_images,
-                files=persisted_files,
-                projection_attachments=(chat_attachments if _ms_active else None),
-            )
-        except MessageStoreConflictExhausted:
-            # 409 领域信号：用户消息没有写入（整笔回滚），**不进模型**，
-            # 但仍按 T05 契约给出「一个 error + 恰好一个终止 DONE」，
-            # 绝不静默继续到下载/OCR/模型。
-            _conflict_payload = {
-                "code": "REVISION_CONFLICT",
-                "message": "会话正在被并发写入，本次请求未保存，可重试。",
-                "error_code": "revision_conflict",
-                "retryable": True,
-            }
-            yield f"event: error\ndata: {json.dumps(_conflict_payload, ensure_ascii=False)}\n\n"
-            yield (
-                "event: done\ndata: "
-                + json.dumps({
-                    "session_id": session.session_id,
-                    "usage": {"input_tokens": 0, "output_tokens": 0},
-                    "outcome": "failed",
+        # regenerate：user 消息已在会话里（前面已校验并保留），不新增。
+        if regenerate:
+            user_result = None
+        else:
+            try:
+                user_result = self.add_message(
+                    session,
+                    "user",
+                    user_input,
+                    images=persisted_images,
+                    files=persisted_files,
+                    projection_attachments=(chat_attachments if _ms_active else None),
+                )
+            except MessageStoreConflictExhausted:
+                # 409 领域信号：用户消息没有写入（整笔回滚），**不进模型**，
+                # 但仍按 T05 契约给出「一个 error + 恰好一个终止 DONE」，
+                # 绝不静默继续到下载/OCR/模型。
+                _conflict_payload = {
+                    "code": "REVISION_CONFLICT",
+                    "message": "会话正在被并发写入，本次请求未保存，可重试。",
                     "error_code": "revision_conflict",
                     "retryable": True,
-                    "history_persisted": False,
-                }, ensure_ascii=False)
-                + "\n\n"
-            )
-            return
+                }
+                yield f"event: error\ndata: {json.dumps(_conflict_payload, ensure_ascii=False)}\n\n"
+                yield (
+                    "event: done\ndata: "
+                    + json.dumps({
+                        "session_id": session.session_id,
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "outcome": "failed",
+                        "error_code": "revision_conflict",
+                        "retryable": True,
+                        "history_persisted": False,
+                    }, ensure_ascii=False)
+                    + "\n\n"
+                )
+                return
 
         full_response = ""
         usage = {"input_tokens": 0, "output_tokens": 0}

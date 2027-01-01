@@ -668,6 +668,9 @@ class ChatService:
         self.vfs = VirtualFileSystem(agent_hash=agent_hash)
         self.context = ChatContext(user_id=self.user_id, channel=channel)
         self._history_loaded_from_session = False  # 由 WebChannelService 设置
+        # 「重新生成」轮：user 消息已存在于会话（不新增），ChatHistory 投影也不再
+        # 写第二行 user（只写本轮 assistant 结果）。普通发送路径保持 False。
+        self.skip_user_history_projection = False
 
         # Session Memory 提取状态追踪
         self._session_memory_lock = asyncio.Lock()
@@ -2346,7 +2349,8 @@ class ChatService:
                     attachments=_attachments_json,
                     wechat_msg_id=_wx_msg_id,
                 )
-                db.add(user_msg)
+                if not getattr(self, "skip_user_history_projection", False):
+                    db.add(user_msg)
 
                 if structured_events:
                     # 多行写入：每条结构化事件对应一行 ChatHistory

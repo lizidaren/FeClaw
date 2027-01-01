@@ -98,21 +98,23 @@ class TestU4PipelineResidue:
 
 
 # ======================================================================
-# N-5：重新生成复用原轮 ID，不重复写 user
+# 重新生成：新 client_request_id + regenerate=true（真实新一轮，不写新 user）
 # ======================================================================
 
 @needs_node
 class TestN5Regenerate:
-    def test_regenerate_reuses_original_client_request_id(self):
+    def test_regenerate_uses_new_client_request_id_with_regenerate_flag(self):
         out = _run_harness("regenerate")
         assert out["ok"] is True, out
         assert out["regenerateRequests"] == 1, out
         body = out["regenerateBody"]
         assert body is not None, out
-        # 同一个意图 ID + 同一 payload ⇒ 服务端幂等命中，不新建 run
-        assert body["client_request_id"] == out["firstId"], out
-        for field in ("content", "image_url", "file_path", "file_name", "channel", "agent_hash"):
+        # 新 ID 发起真实新一轮（不再复用旧 ID 重连旧 run）
+        assert body["client_request_id"] != out["firstId"], out
+        assert body["regenerate"] is True, out
+        for field in ("content", "channel", "agent_hash"):
             assert body.get(field) == out["firstBody"].get(field), (field, out)
+        assert body.get("session_id") == "sess-1", out
 
     def test_regenerate_does_not_add_a_second_user_bubble(self):
         out = _run_harness("regenerate")
@@ -120,10 +122,12 @@ class TestN5Regenerate:
         # 先红：修复前这里会变成 2（sendMessage 又追加了一个 user 气泡）
         assert out["userBubblesAfter"] == 1, out
 
-    def test_regenerate_still_shows_the_answer(self):
+    def test_regenerate_replaces_old_assistant_bubble(self):
         out = _run_harness("regenerate")
-        assert out["assistantBubblesAfter"] == out["assistantBubblesBefore"] + 1, out
-        assert "\u4f60\u597d" in out["lastAssistantHtml"], out
+        # 旧的 assistant 气泡被移除，只留新生成的一个
+        assert out["assistantBubblesAfter"] == out["assistantBubblesBefore"], out
+        assert "\u91cd\u65b0\u751f\u6210" in out["lastAssistantHtml"], out
+        assert "\u4f60\u597d" not in out["lastAssistantHtml"], out
         assert out["deliveryStatus"].startswith("\u2713 已保存"), out["deliveryStatus"]
         # 重新生成这一轮也不能留 pipeline 残留
         assert out["pipelineStepsAfter"] == 0, out
@@ -131,24 +135,33 @@ class TestN5Regenerate:
     def test_regenerate_is_not_a_new_send(self):
         text = _read(TEMPLATE)
         block = _function_block(text, "async function regenerateLast()")
-        # 绝不能再把正文塞回输入框重发（那会生成新 ID → 重复 user 行）
+        # 绝不能再把正文塞回输入框重发
         assert "sendMessage()" not in block
         assert "inputField').value = text" not in block
-        # 复用原轮 ID 的入口：user 气泡上挂着 client_request_id
-        lookup = _function_block(text, "function _turnForRegenerate(userEl)")
-        assert "clientRequestId" in lookup
-        assert "DURABLE_RUN.reuse(" in lookup
-        # 轮次只在发送处生成一次 ID；重新生成走「复用原 ID」的入口
+        # 新 ID + regenerate=true 入口；点击时移除旧 assistant 气泡
+        assert "DURABLE_RUN.begin({" in block
+        assert "regenerate: true" in block
+        assert "_removeTurnTailAfterUser(" in block
+        # 不再复用旧 ID
+        assert "DURABLE_RUN.reuse(" not in text
+        # 轮次只在发送处生成一次 ID（普通发送），重新生成用另一处 begin
         send = _function_block(text, "async function sendMessage()")
         assert send.count("DURABLE_RUN.begin({") == 1
-        assert "DURABLE_RUN.reuse(" in text
 
-    def test_regenerate_without_origin_id_refuses_instead_of_duplicating(self):
+    def test_regenerate_payload_builder_attaches_regenerate_flag(self):
+        module = _read(DURABLE_JS)
+        assert "if (opts.regenerate === true) turn.regenerate = true;" in module
+        assert "payload.regenerate = true;" in module
+
+    def test_regenerate_works_for_history_without_origin_id(self):
         out = _run_harness("regenerate-unknown")
         assert out["ok"] is True, out
-        # 找不到原始 ID 时不发请求（换新 ID 会把同一句 user 再写一遍）
-        assert out["regenerateRequests"] == 0, out
-        assert any("\u65e0\u6cd5\u91cd\u65b0\u751f\u6210" in t for t in out["errorTexts"]), out
+        # 新语义按会话最后一条 user 消息重跑，不再依赖原始请求 ID
+        assert out["regenerateRequests"] == 1, out
+        assert out["regenerateBody"]["regenerate"] is True, out
+        assert out["regenerateBody"]["content"] == "\u5386\u53f2\u6d88\u606f", out
+        assert out["assistantBubblesAfter"] == 1, out
+        assert out["userBubblesAfter"] == 1, out
 
 
 # ======================================================================
@@ -165,11 +178,18 @@ const storage = {
     removeItem(k) { delete store[k]; }
 };
 const id = 'web-ab12cd34-abc123-deadbeef';
-const turn = m.reuse(id, { agentHash: 'ab12cd34', sessionId: 'sess-1', content: '你好', transport: 'sse' });
-assert(turn.client_request_id === id, 'reuse must keep the given id');
-assert(turn.regenerate === true, 'reuse must mark regenerate');
-assert(m.buildRequestPayload(turn, 'ab12cd34').client_request_id === id, 'payload keeps id');
-try { m.reuse('bad id!', { agentHash: 'a', content: 'x' }); assert(false, 'bad id must throw'); }
+const turn = m.begin({ agentHash: 'ab12cd34', sessionId: 'sess-1', content: '你好', transport: 'sse', regenerate: true });
+assert(m.ID_RE.test(turn.client_request_id), 'begin must generate a valid id');
+assert(turn.client_request_id !== id, 'begin must not reuse the old id');
+assert(turn.regenerate === true, 'begin must record regenerate');
+const payload = m.buildRequestPayload(turn, 'ab12cd34');
+assert(payload.client_request_id === turn.client_request_id, 'payload keeps new id');
+assert(payload.regenerate === true, 'payload must carry regenerate flag');
+const plain = m.begin({ agentHash: 'ab12cd34', sessionId: 'sess-1', content: '你好', transport: 'sse' });
+const plainPayload = m.buildRequestPayload(plain, 'ab12cd34');
+assert(plainPayload.regenerate === undefined, 'plain turn payload shape unchanged');
+assert(plain.regenerate === undefined, 'plain turn must not be marked regenerate');
+try { m.buildRequestPayload({ client_request_id: 'bad id!' }, 'a'); assert(false, 'bad id must throw'); }
 catch (e) { assert(/client_request_id/.test(String(e.message)), 'throw message'); }
 assert(m.rememberTurnId('ab12cd34', 'sess-1', '你好', id, storage) === true, 'remember');
 assert(m.findTurnId('ab12cd34', 'sess-1', '你好', storage) === id, 'find by session+content');

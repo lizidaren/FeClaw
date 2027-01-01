@@ -210,27 +210,23 @@ function fakeFetch(url, init) {
                 { type: 'done', data: { session_id: 'sess-1', run_id: 'run-pipe1234', outcome: 'succeeded', history_persisted: true, usage: {} } }
             ]));
         }
-        // N-5：第 2 次请求是「重新生成」；真实服务端按 client_request_id 幂等，
-        // 只回 run_state（带消息快照）+ 终止 DONE，不重复执行、不新增 user 消息。
-        if (scenario === 'regenerate') {
-            if (streamRequests.length === 1) {
-                return Promise.resolve(sseResponse([
-                    { type: 'accepted', data: { run_id: 'run-abc12345', session_id: 'sess-1', state: 'running', client_request_id: body.client_request_id } },
-                    { type: 'token', data: { content: '你' } },
-                    { type: 'token', data: { content: '好' } },
-                    { type: 'done', data: { session_id: 'sess-1', run_id: 'run-abc12345', outcome: 'succeeded', history_persisted: true, usage: {} } }
-                ]));
-            }
+        // 真正的「重新生成」：带 regenerate=true 的新一轮请求由服务端重新调用
+        // 模型（新 run），流式返回新的回答（不再是旧 run 的终态快照）。
+        if (body.regenerate === true) {
             return Promise.resolve(sseResponse([
-                { type: 'run_state', data: {
-                    run_id: 'run-abc12345', session_id: 'sess-1', state: 'succeeded',
-                    client_request_id: body.client_request_id, deduplicated: true, resumed: true,
-                    snapshot: { messages: [
-                        { role: 'user', content: '你好' },
-                        { role: 'assistant', content: '你好，我是回答' }
-                    ] }
-                } },
-                { type: 'done', data: { run_id: 'run-abc12345', session_id: 'sess-1', outcome: 'succeeded', history_persisted: true, usage: {} } }
+                { type: 'accepted', data: { run_id: 'run-regen9876', session_id: 'sess-1', state: 'running', client_request_id: body.client_request_id } },
+                { type: 'token', data: { content: '重新' } },
+                { type: 'token', data: { content: '生成' } },
+                { type: 'done', data: { session_id: 'sess-1', run_id: 'run-regen9876', outcome: 'succeeded', history_persisted: true, usage: {} } }
+            ]));
+        }
+        // 首次发送（regenerate 场景的普通轮）
+        if (scenario === 'regenerate' && streamRequests.length === 1) {
+            return Promise.resolve(sseResponse([
+                { type: 'accepted', data: { run_id: 'run-abc12345', session_id: 'sess-1', state: 'running', client_request_id: body.client_request_id } },
+                { type: 'token', data: { content: '你' } },
+                { type: 'token', data: { content: '好' } },
+                { type: 'done', data: { session_id: 'sess-1', run_id: 'run-abc12345', outcome: 'succeeded', history_persisted: true, usage: {} } }
             ]));
         }
         return Promise.resolve(sseResponse([
@@ -271,6 +267,8 @@ const ctx = {
 ctx.window = ctx;
 ctx.globalThis = ctx;
 ctx.self = ctx;
+ctx.addEventListener = function () {};
+ctx.removeEventListener = function () {};
 ctx.window.ChatDurableRun = durable;
 ctx.ChatDurableRun = durable;
 vm.createContext(ctx);
@@ -366,8 +364,14 @@ function assert(cond, msg) {
         asstEl.className = 'message assistant';
         asstEl.textContent = '历史回答';
         container.appendChild(asstEl);
+        const requestsBefore = streamRequests.length;
         await ctx.regenerateLast();
-        result.regenerateRequests = streamRequests.length;
+        result.regenerateRequests = streamRequests.length - requestsBefore;
+        result.regenerateBody = streamRequests.length > requestsBefore
+            ? streamRequests[streamRequests.length - 1].body : null;
+        function messageEls() { return collectClass(container, 'message', []); }
+        result.userBubblesAfter = messageEls().filter(function (el) { return hasClass(el, 'user'); }).length;
+        result.assistantBubblesAfter = messageEls().filter(function (el) { return hasClass(el, 'assistant'); }).length;
         result.errorTexts = collectClass(container, 'error-message', []).map(function (el) {
             return String(el.textContent || '');
         });
