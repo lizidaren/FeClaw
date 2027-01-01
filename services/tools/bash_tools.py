@@ -149,51 +149,31 @@ class BashToolsMixin(AgentToolsServiceBase):
         """
         parts = [p.strip() for p in command.split("&&")]
         vfs_commands = []
-        python_cmd = None
+        python_cmds = []
 
         for part in parts:
             if not part:
                 continue
-            if (part.startswith("python3 ") or part.startswith("python ") or part.startswith("python3.12 ")) and ".py" in part:
-                python_cmd = part
+            # 只要这一段是 python/python3 命令就交给沙箱执行 —— 不能要求含 ".py"，
+            # 否则 `python3 -c "..."` / `python3 -m ...` 这类会落进 VFS 分支，
+            # 最后返回莫名其妙的 "(无 Python 命令)"。
+            if re.match(r'^python3(?:\.\d+)?\s', part) or re.match(r'^python\s', part):
+                python_cmds.append(part)
             else:
                 vfs_commands.append(part)
 
         for cmd in vfs_commands:
             await asyncio.to_thread(self._vfs.execute, cmd)
 
-        if not python_cmd:
+        if not python_cmds:
             return "(无 Python 命令)"
 
-        if not hasattr(self, "_sandbox"):
-            from services.sandbox_manager import SandboxManager
-            self._sandbox = SandboxManager(self._vfs, self.user_id)
-
-        m = re.match(r'^python3?\s+(.+\.py)\s*$', python_cmd.strip())
-        if m:
-            script_path = m.group(1).strip()
-            if not script_path.startswith('/'):
-                script_path = "/workspace/" + script_path
-            content = await self._vfs.async_cat(script_path)
-            if content.startswith("[Error") or not content:
-                return f"(文件不存在或读取失败: {script_path})\n{content}"
-            result = self._sandbox.exec_code(content, timeout=300, cwd="/workspace")
-        else:
-            result = self._sandbox.exec_command(python_cmd, cwd="/workspace")
-
-        output = ""
-        if result.stdout:
-            output += result.stdout
-        if result.stderr:
-            output += ("\n" if output else "") + f"[stderr] {result.stderr}"
-        if result.timed_out:
-            output += "\n[执行超时]"
-        if result.exit_code != 0:
-            output += f"\n[退出码: {result.exit_code}]"
-
-        if hasattr(self._sandbox, '_sync_local_to_vfs'):
-            self._sandbox._sync_local_to_vfs()
-        return output if output else "(无输出)"
+        outputs = []
+        for python_cmd in python_cmds:
+            out = await self._exec_python(python_cmd)
+            if out:
+                outputs.append(out)
+        return "\n".join(outputs) if outputs else "(无输出)"
 
     async def _exec_python(self, command: str) -> str:
         """执行 Python 命令（通过沙箱）
