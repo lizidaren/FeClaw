@@ -796,20 +796,28 @@ class ChatService:
                 meta={}
             )
 
-        # 图片直通（Q16）：从 attachments 提取主模型可直接消费的图片 URL。
+        # 图片直通（Q16）：从 attachments 提取主模型可直接消费的图片 URL（多图）。
         # 优先 image_data_url（data:image/...;base64,...，主模型 supports_vision 时由调用方注入），
         # 其次 url 本身是 data:/http(s) 时直接复用；VFS 路径模型取不到，不在此处下发。
-        _model_image_url = image_url  # 兼容旧签名 chat(user_input, image_url, ...)
+        _model_image_urls: List[str] = []
+        if image_url:  # 兼容旧签名 chat(user_input, image_url, ...)
+            _model_image_urls.append(image_url)
         for _att in (actual.attachments or []):
             if getattr(_att, "type", None) != "image":
                 continue
             _du = getattr(_att, "image_data_url", None)
             _u = getattr(_att, "url", None)
             if _du:
-                _model_image_url = _du
+                _model_image_urls.append(_du)
             elif _u and str(_u).startswith(("data:", "http://", "https://")):
-                _model_image_url = str(_u)
-            break
+                _model_image_urls.append(str(_u))
+        _deduped_image_urls: List[str] = []
+        _seen_image_urls = set()
+        for _url in _model_image_urls:
+            if _url not in _seen_image_urls:
+                _seen_image_urls.add(_url)
+                _deduped_image_urls.append(_url)
+        _model_image_urls = _deduped_image_urls
 
         # GenUI：每轮清空卡片上下文；预生成 assistant message_id 供 SSE 与落库对齐
         self._turn_ui_cards = []
@@ -912,7 +920,9 @@ class ChatService:
                 actual.text = _resolved
 
             # ⑦ 构建消息列表
-            messages = self._build_messages(system_prompt, actual.text, _model_image_url)
+            messages = self._build_messages(
+                system_prompt, actual.text, image_urls=_model_image_urls,
+            )
 
             # ⑧ 调用 AI 进行对话
             _t_ai = time.time()
@@ -1597,15 +1607,41 @@ class ChatService:
             if msgs[i].get("role") == "user":
                 ct = corr.get("topic", "").lower()
                 ui = msgs[i].get("content", "")
+                is_multimodal = isinstance(ui, list)
                 if isinstance(ui, str):
                     ui_lower = ui.lower()
+                elif is_multimodal:
+                    # 多模态 content：[{type:text,text:...}, {type:image_url,...}, ...]
+                    # 只基于 text block 匹配与追加，不把图片块当字符串，也不越过往期
+                    # user 消息注入（原实现 else: continue 会改到更早的历史消息）。
+                    text_blocks = [
+                        b for b in ui
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    ]
+                    ui_lower = " ".join(
+                        str(b.get("text", "")) for b in text_blocks
+                    ).lower()
                 else:
+                    continue
+                # 空文本守卫：纯图片（无 text block）不能被 `ui_lower in ct` 恒真命中
+                if not ui_lower:
                     continue
                 # 短 topic 守卫：topic 太短不匹配，避免 "力" 匹配 "努力了"
                 if len(ct) <= 2:
                     break
                 if ct in ui_lower or ui_lower in ct:
-                    msgs[i]["content"] = ui + f"\n\n[内部提醒] {corr['short_desc']}"
+                    reminder = f"\n\n[内部提醒] {corr['short_desc']}"
+                    if isinstance(ui, str):
+                        msgs[i]["content"] = ui + reminder
+                    else:
+                        new_blocks = [dict(b) if isinstance(b, dict) else b for b in ui]
+                        for b in new_blocks:
+                            if isinstance(b, dict) and b.get("type") == "text":
+                                b["text"] = str(b.get("text", "")) + reminder
+                                break
+                        else:
+                            new_blocks.insert(0, {"type": "text", "text": reminder.lstrip("\n")})
+                        msgs[i]["content"] = new_blocks
                     corr["consumed"] = True
                     logger.info(
                         "[ChatService] Injected pending_correction: topic=%s",
@@ -1668,7 +1704,8 @@ class ChatService:
         self,
         system_prompt: str,
         user_input: str,
-        image_url: Optional[str] = None
+        image_url: Optional[str] = None,
+        image_urls: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """构建消息列表
 
@@ -1715,14 +1752,24 @@ class ChatService:
             pass
         messages.append({"role": "user", "content": _time_text})
 
-        # 添加当前用户消息
+        # 添加当前用户消息（多图：每张图一个 image_url block，顺序与请求一致）
+        _all_image_urls: List[str] = []
         if image_url:
+            _all_image_urls.append(image_url)
+        if image_urls:
+            _all_image_urls.extend([u for u in image_urls if u])
+        if _all_image_urls:
+            content_blocks: List[Dict[str, Any]] = [
+                {"type": "text", "text": user_input}
+            ]
+            for _url in _all_image_urls:
+                content_blocks.append({
+                    "type": "image_url",
+                    "image_url": {"url": _url},
+                })
             messages.append({
                 "role": "user",
-                "content": [
-                    {"type": "text", "text": user_input},
-                    {"type": "image_url", "image_url": {"url": image_url}}
-                ]
+                "content": content_blocks,
             })
         else:
             messages.append({"role": "user", "content": user_input})

@@ -428,6 +428,8 @@ class WebChannelService:
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         regenerate: bool = False,
+        images: Optional[List[str]] = None,
+        files: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
         """流式聊天的 public 入口；同会话串行化后委派给 ``_chat_stream_turn``。
 
@@ -454,6 +456,8 @@ class WebChannelService:
             model=model,
             reasoning_effort=reasoning_effort,
             regenerate=regenerate,
+            images=images,
+            files=files,
         )
 
         _lock_key = (session_id or "").strip()
@@ -481,6 +485,8 @@ class WebChannelService:
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         regenerate: bool = False,
+        images: Optional[List[str]] = None,
+        files: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
         """流式聊天 - 调用统一的 ChatService（``chat_stream`` 的处理体）。
 
@@ -489,9 +495,11 @@ class WebChannelService:
         Args:
             user_input: 用户输入
             session_id: 会话 ID（可选）
-            image_url: 图片 URL（可选，支持 base64 data URL）
-            file_path: 文件 VFS 路径（可选，前端上传后）
-            file_name: 原始文件名（可选）
+            image_url: 图片 URL（可选，支持 base64 data URL；旧单槽兼容）
+            file_path: 文件 VFS 路径（可选，前端上传后；旧单槽兼容）
+            file_name: 原始文件名（可选；旧单槽兼容）
+            images: 多图片列表（可选；与 image_url 统一合并去重）
+            files: 多文件列表（可选；每项 {"path", "name"}，与 file_path 统一合并去重）
             channel: 请求渠道（web / mobile）；必须与已有会话的 topic 前缀一致
 
         Yields:
@@ -526,6 +534,39 @@ class WebChannelService:
         # 返回同一实例、不重读已加载的 messages 列 —— 不 refresh 就仍会用「等锁
         # 之前」的陈旧历史快照，串答依旧发生。
         self._refresh_session_snapshot(session)
+
+        # 附件归一化：旧单槽字段与新多附件列表统一合并 / 去重 / 校验。
+        # 直接调用本方法（非 router 入口）时超限/非法路径不能半路抛 500：
+        # 转成 error + 恰好一个 failed DONE。
+        from services.attachment_limits import AttachmentLimitError, normalize_attachments
+        try:
+            _norm_images, _norm_files = normalize_attachments(
+                image_url=image_url,
+                images=images,
+                file_path=file_path,
+                file_name=file_name,
+                files=files,
+            )
+        except AttachmentLimitError as exc:
+            _att_err = {
+                "code": "ATTACHMENT_INVALID",
+                "message": str(exc),
+                "error_code": "attachment_invalid",
+                "retryable": False,
+            }
+            _att_done = {
+                "session_id": session.session_id,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+                "outcome": "failed",
+                "error_code": "attachment_invalid",
+                "retryable": False,
+                "history_persisted": False,
+            }
+            if _run_id:
+                _att_done["run_id"] = _run_id
+            yield f"event: error\ndata: {json.dumps(_att_err, ensure_ascii=False)}\n\n"
+            yield f"event: done\ndata: {json.dumps(_att_done, ensure_ascii=False)}\n\n"
+            return
 
         # ── 重新生成（regenerate）───────────────────────────────────────
         # 语义：复用会话里最后一条 user 消息（不新增 user），删除其后所有旧的
@@ -596,25 +637,59 @@ class WebChannelService:
             _regen_history_end = _regen_last_user_idx
 
         # 图片处理（与微信端相同的逻辑）
-        # 如果有图片，保存到 VFS，然后告诉 Agent 图片路径和快速描述
+        # 多图：逐张落 VFS + vision 直通/预描述，提示词前缀每张各自一块
         actual_user_input = user_input
-        vfs_path = None
-        _image_data_url = None  # 图片直通：主模型 supports_vision 时携带的 data URL
-        if image_url:
-            # 下载图片并保存到用户VFS工作区
-            vfs_path, image_bytes = await _download_and_save_image_to_vfs(image_url, self.user_id, agent_hash=self.agent_hash)
-            if vfs_path:
+        _image_results: List[Dict[str, Any]] = []  # {source, vfs_path, data_url}
+        if _norm_images:
+            # 按本轮「有效模型」判断（model 由 router 解析为 effective_model），
+            # 不能用 MAIN_TEXT_MODEL 默认值：否则滑块切到多模态模型也会被误判走预识别。
+            _vision_ok = False
+            try:
+                from services.model_registry import model_supports_vision, main_model_supports_vision
+                _vision_ok = model_supports_vision(model) if model else main_model_supports_vision()
+            except Exception as e:
+                logger.warning(f"[FeClaw] model vision check failed, fallback to pre-description: {e}")
+
+            _image_prefixes: List[str] = []
+            for _img_source in _norm_images:
+                # 下载图片并保存到用户VFS工作区
+                vfs_path, image_bytes = await _download_and_save_image_to_vfs(
+                    _img_source, self.user_id, agent_hash=self.agent_hash,
+                )
+                if not vfs_path:
+                    # P0-2：图片是本轮请求的**核心输入**。落盘最终失败时绝不能带着
+                    # 「【图片上传失败】」文本去调模型、再把终止 DONE 报成 succeeded。
+                    # 这里直接以 error + 恰好一个 failed DONE 终止：不写用户消息、
+                    # 不进模型，history_persisted=false（没有把半截内容说成已保存）。
+                    logger.warning("[FeClaw] Failed to save image to VFS (hard failure)")
+                    _img_err = {
+                        "code": "IMAGE_UPLOAD_FAILED",
+                        "message": "图片保存失败，本次请求未发送给模型，可重试。",
+                        "error_code": "image_upload_failed",
+                        "retryable": True,
+                    }
+                    yield (
+                        "event: error\ndata: "
+                        + json.dumps(_img_err, ensure_ascii=False)
+                        + "\n\n"
+                    )
+                    yield (
+                        "event: done\ndata: "
+                        + json.dumps({
+                            "session_id": session.session_id,
+                            "usage": {"input_tokens": 0, "output_tokens": 0},
+                            "outcome": "failed",
+                            "error_code": "image_upload_failed",
+                            "retryable": True,
+                            "history_persisted": False,
+                        }, ensure_ascii=False)
+                        + "\n\n"
+                    )
+                    return
+
                 # 图片直通（Q16）：主模型 supports_vision ⇒ 图片作为 image block 直接发主模型，
                 # 不再预识别转文字；仅当模型不支持 vision 时才回退到旧的预描述。
-                _vision_ok = False
-                try:
-                    from services.model_registry import model_supports_vision, main_model_supports_vision
-                    # 按本轮「有效模型」判断（model 由 router 解析为 effective_model），
-                    # 不能用 MAIN_TEXT_MODEL 默认值：否则滑块切到多模态模型也会被误判走预识别。
-                    _vision_ok = model_supports_vision(model) if model else main_model_supports_vision()
-                except Exception as e:
-                    logger.warning(f"[FeClaw] model vision check failed, fallback to pre-description: {e}")
-
+                _image_data_url = None
                 image_desc = None
                 if _vision_ok and image_bytes:
                     # 直接把图片字节转 data URL，作为 image block 发主模型
@@ -669,280 +744,263 @@ class WebChannelService:
                     }, ensure_ascii=False)
                     yield f"event: pipeline\ndata: {_pipeline_data}\n\n"
 
-                prefix = "\n".join(prefix_parts)
-
-                if user_input:
-                    actual_user_input = prefix + "\n\n" + user_input
-                else:
-                    actual_user_input = prefix
+                _image_prefixes.append("\n".join(prefix_parts))
+                _image_results.append({
+                    "source": _img_source,
+                    "vfs_path": vfs_path,
+                    "data_url": _image_data_url,
+                })
                 logger.info(f"[FeClaw] Image saved to VFS: {vfs_path}" + (f", described ({len(image_desc)} chars)" if image_desc else ""))
-            else:
-                # P0-2：图片是本轮请求的**核心输入**。落盘最终失败时绝不能带着
-                # 「【图片上传失败】」文本去调模型、再把终止 DONE 报成 succeeded。
-                # 这里直接以 error + 恰好一个 failed DONE 终止：不写用户消息、
-                # 不进模型，history_persisted=false（没有把半截内容说成已保存）。
-                logger.warning("[FeClaw] Failed to save image to VFS (hard failure)")
-                _img_err = {
-                    "code": "IMAGE_UPLOAD_FAILED",
-                    "message": "图片保存失败，本次请求未发送给模型，可重试。",
-                    "error_code": "image_upload_failed",
-                    "retryable": True,
-                }
-                yield (
-                    "event: error\ndata: "
-                    + json.dumps(_img_err, ensure_ascii=False)
-                    + "\n\n"
-                )
-                yield (
-                    "event: done\ndata: "
-                    + json.dumps({
-                        "session_id": session.session_id,
-                        "usage": {"input_tokens": 0, "output_tokens": 0},
-                        "outcome": "failed",
-                        "error_code": "image_upload_failed",
-                        "retryable": True,
-                        "history_persisted": False,
-                    }, ensure_ascii=False)
-                    + "\n\n"
-                )
-                return
+
+            if _image_prefixes:
+                _joined_prefix = "\n".join(_image_prefixes)
+                if actual_user_input:
+                    actual_user_input = _joined_prefix + "\n\n" + actual_user_input
+                else:
+                    actual_user_input = _joined_prefix
         
         # 文件/压缩包处理：前端已上传到 VFS，注入路径信息
-        if file_path:
-            import os as _os
-            if file_path.lower().endswith('.zip'):
-                # ── Zip 解包 ──
-                zip_prefix = f"\n【用户上传压缩包{('（' + file_name + '）') if file_name else ''}】\n"
-                try:
-                    import zipfile, tempfile, os as zip_os
-                    from services.storage_service import StorageService
-                    
-                    # 从 VFS 下载 zip
-                    agent_hash = self.agent_hash
-                    abs_key = f"feclaw/agents/{agent_hash}/{file_path.lstrip('/')}"
-                    storage = StorageService()
-                    zip_bytes = storage.get_file_content(abs_key)
-                    
-                    if zip_bytes:
-                        # 解压到临时目录
-                        zip_tmp = tempfile.mktemp(suffix='.zip')
-                        with open(zip_tmp, 'wb') as f:
-                            f.write(zip_bytes)
-                        
-                        extract_dir = tempfile.mkdtemp()
-                        zip_name_no_ext = _os.path.splitext(_os.path.basename(file_path))[0]
-                        extracted_files = []
-                        
-                        with zipfile.ZipFile(zip_tmp, 'r') as zf:
-                            for info in zf.infolist():
-                                # 安全校验：防 zip bomb / 路径穿越
-                                if info.file_size > 50 * 1024 * 1024:
-                                    continue  # 单文件 > 50MB 跳过
-                                if info.is_dir():
-                                    continue
-                                # 防止路径穿越
-                                safe_path = _os.path.normpath(info.filename)
-                                if safe_path.startswith('..') or _os.path.isabs(safe_path):
-                                    continue
-                                
-                                # 读取到临时文件
-                                data = zf.read(info.filename)
-                                # 上传到 VFS: workspace/uploads/{zipname}/{original_path}（必须在 /workspace 下，AGSX 沙箱只挂载 /workspace）
-                                vfs_target = f"workspace/uploads/{zip_name_no_ext}/{safe_path}"
-                                vfs_key = f"feclaw/agents/{agent_hash}/{vfs_target}"
-                                storage.upload_file(data, vfs_key)
-                                extracted_files.append({
-                                    "name": safe_path,
-                                    "size": info.file_size,
-                                    "vfs_path": vfs_target
-                                })
-                        
-                        # 清理临时文件
-                        zip_os.unlink(zip_tmp)
-                        zip_os.rmdir(extract_dir)
-                        
-                        # 构建文件列表上下文
-                        file_lines = [f"解压到目录: /workspace/uploads/{zip_name_no_ext}/", "包含以下文件:"]
-                        for ef in sorted(extracted_files, key=lambda x: x['name']):
-                            sz = ef['size']
-                            sz_str = f"{sz/1024:.0f} KB" if sz < 1024*1024 else f"{sz/1024/1024:.1f} MB"
-                            file_lines.append(f"  📄 /{ef['vfs_path']}  ({sz_str})")
-                        file_lines.append("提示：Agent 可使用 VFS 或 parse_file 工具处理各文件。")
-                        
-                        zip_prefix = "\n".join([zip_prefix] + file_lines) + "\n"
-                        
-                        if actual_user_input:
-                            actual_user_input = zip_prefix + "\n" + actual_user_input
-                        else:
-                            actual_user_input = zip_prefix
-                        logger.info(f"[FeClaw] Zip extracted: {file_name or file_path} -> {len(extracted_files)} files")
-                    else:
-                        # 下载失败
-                        fallback = f"\n【注意】压缩包{file_name or file_path}下载失败，请尝试重新上传。\n"
-                        actual_user_input = (fallback + "\n" + actual_user_input) if actual_user_input else fallback
-                except Exception as e:
-                    logger.warning(f"[FeClaw] Zip extraction failed: {e}")
-                    err_msg = f"\n【注意】压缩包{file_name or file_path}解压失败，可直接使用原始文件路径。\n"
-                    actual_user_input = (err_msg + "\n" + actual_user_input) if actual_user_input else err_msg
-            else:
-                # 非 zip 文件：自动提取文档内容（类似图片预识别）
-                file_suffix = f"（{file_name}）" if file_name else ""
-                _abs_file_path = file_path if str(file_path).startswith('/') else '/' + str(file_path).lstrip('/')
-                file_prefix_parts = [
-                    f"\n【用户上传文件{file_suffix}】",
-                    f"文件路径: {_abs_file_path}",
-                ]
-                
-                # 自动提取文档内容
-                parsed_content = None
-                # 注意：这里必须是**后缀**（".md"），不是整条路径 —— 旧实现把
-                # 整个 file_path 当 suffix 传给 tempfile.mktemp()，会拼出
-                # <tmp>/workspace/uploads/note.md 这种不存在的目录（P0-4 实测）。
-                _ext = os.path.splitext(file_path or "")[1].lower()
-                _doc_exts = {".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".md", ".json", ".csv", ".yaml", ".xml"}
-                abs_key = None
-                _storage = None
-                if any(_ext.endswith(e) for e in _doc_exts):
+        # 多文件：每个文件各自一块前缀（互不覆盖），每个文件都记一条日志。
+        _index_tasks: List[Any] = []  # 持有后台索引任务引用（防 GC 提前回收）
+        if _norm_files:
+            file_prefix_blocks: List[str] = []
+            for _file_item in _norm_files:
+                _fpath = _file_item["path"]
+                _fname = _file_item.get("name") or _fpath.replace("\\", "/").rsplit("/", 1)[-1]
+                logger.info(f"[FeClaw] Processing attachment file: {_fpath} ({_fname})")
+                import os as _os
+                if _fpath.lower().endswith('.zip'):
+                    # ── Zip 解包 ──
+                    zip_prefix = f"\n【用户上传压缩包{('（' + _fname + '）') if _fname else ''}】\n"
                     try:
-                        import tempfile
-                        from services.tools.universal_parser import _extract_text
+                        import zipfile, tempfile, os as zip_os
+                        from services.storage_service import StorageService
+
+                        # 从 VFS 下载 zip
                         agent_hash = self.agent_hash
-                        abs_key = f"feclaw/agents/{agent_hash}/{file_path.lstrip('/')}"
-                        # P0-4：按 STORAGE_MODE 选后端（本地部署直接读本地文本），
-                        # 不再硬用 COS-only 的 StorageService()。
-                        _storage = _create_attachment_storage()
-                        _data = _storage.get_file_content(abs_key)
-                        if _data:
-                            _tmp = tempfile.mktemp(suffix=_ext)
-                            with open(_tmp, "wb") as f:
-                                f.write(_data)
-                            parsed_content = _extract_text(_tmp, max_chars=5000)
-                            import os as _os2
-                            _os2.unlink(_tmp)
-                            # 乱码太多 → 快速提取不可用
-                            if parsed_content and parsed_content.count("\ufffd") > max(len(parsed_content) * 0.10, 50):
-                                parsed_content = None
+                        abs_key = f"feclaw/agents/{agent_hash}/{_fpath.lstrip('/')}"
+                        storage = StorageService()
+                        zip_bytes = storage.get_file_content(abs_key)
+
+                        if zip_bytes:
+                            # 解压到临时目录
+                            zip_tmp = tempfile.mktemp(suffix='.zip')
+                            with open(zip_tmp, 'wb') as f:
+                                f.write(zip_bytes)
+
+                            extract_dir = tempfile.mkdtemp()
+                            zip_name_no_ext = _os.path.splitext(_os.path.basename(_fpath))[0]
+                            extracted_files = []
+
+                            with zipfile.ZipFile(zip_tmp, 'r') as zf:
+                                for info in zf.infolist():
+                                    # 安全校验：防 zip bomb / 路径穿越
+                                    if info.file_size > 50 * 1024 * 1024:
+                                        continue  # 单文件 > 50MB 跳过
+                                    if info.is_dir():
+                                        continue
+                                    # 防止路径穿越
+                                    safe_path = _os.path.normpath(info.filename)
+                                    if safe_path.startswith('..') or _os.path.isabs(safe_path):
+                                        continue
+
+                                    # 读取到临时文件
+                                    data = zf.read(info.filename)
+                                    # 上传到 VFS: workspace/uploads/{zipname}/{original_path}（必须在 /workspace 下，AGSX 沙箱只挂载 /workspace）
+                                    vfs_target = f"workspace/uploads/{zip_name_no_ext}/{safe_path}"
+                                    vfs_key = f"feclaw/agents/{agent_hash}/{vfs_target}"
+                                    storage.upload_file(data, vfs_key)
+                                    extracted_files.append({
+                                        "name": safe_path,
+                                        "size": info.file_size,
+                                        "vfs_path": vfs_target
+                                    })
+
+                            # 清理临时文件
+                            zip_os.unlink(zip_tmp)
+                            zip_os.rmdir(extract_dir)
+
+                            # 构建文件列表上下文
+                            file_lines = [f"解压到目录: /workspace/uploads/{zip_name_no_ext}/", "包含以下文件:"]
+                            for ef in sorted(extracted_files, key=lambda x: x['name']):
+                                sz = ef['size']
+                                sz_str = f"{sz/1024:.0f} KB" if sz < 1024*1024 else f"{sz/1024/1024:.1f} MB"
+                                file_lines.append(f"  📄 /{ef['vfs_path']}  ({sz_str})")
+                            file_lines.append("提示：Agent 可使用 VFS 或 parse_file 工具处理各文件。")
+
+                            zip_prefix = "\n".join([zip_prefix] + file_lines) + "\n"
+
+                            file_prefix_blocks.append(zip_prefix)
+                            logger.info(f"[FeClaw] Zip extracted: {_fname or _fpath} -> {len(extracted_files)} files")
+                        else:
+                            # 下载失败
+                            fallback = f"\n【注意】压缩包{_fname or _fpath}下载失败，请尝试重新上传。\n"
+                            file_prefix_blocks.append(fallback)
                     except Exception as e:
-                        logger.warning(f"[FeClaw] Auto-parse failed for {file_path}: {e}")
-                
-                if parsed_content:
-                    file_prefix_parts.append(f"文档内容:\n{parsed_content[:4000]}")
-                    file_prefix_parts.append("（以上为自动提取的文档内容，Agent 无需再尝试读取文件，可直接基于以上内容回答。如需完整内容或进一步分析，可使用 parse_file 工具。）")
-                    _pipe_data_0 = json.dumps({
-                        "content": "📄 文档自动解析完成",
-                        "result_preview": parsed_content[:2000],
-                        "done": True,
-                        "tool": "document_extractor",
-                        "query": "文档分析"
-                    }, ensure_ascii=False)
-                    yield f"event: pipeline\ndata: {_pipe_data_0}\n\n"
-                    
-                    # 后台异步：VFS 向量索引（fire-and-forget）
-                    try:
-                        from services.vfs_indexer import VfsIndexer
-                        asyncio.create_task(
-                            VfsIndexer(
-                                agent_hash=self.agent_hash,
-                                file_path=file_path,
-                            ).run()
-                        )
-                    except Exception as _idx_e:
-                        logger.warning(f"[FeClaw] 后台索引失败: {_idx_e}")
+                        logger.warning(f"[FeClaw] Zip extraction failed: {e}")
+                        err_msg = f"\n【注意】压缩包{_fname or _fpath}解压失败，可直接使用原始文件路径。\n"
+                        file_prefix_blocks.append(err_msg)
                 else:
-                    # 乱码/扫描 PDF → 自动 VLM OCR（后台处理）
-                    file_prefix_parts.append("（正在对文档进行 OCR 识别...）")
-                    _pipe_data_1 = json.dumps({
-                        "content": "🔍 正在 OCR 识别文档...",
-                        "done": False,
-                        "tool": "document_extractor",
-                    }, ensure_ascii=False)
-                    yield f"event: pipeline\ndata: {_pipe_data_1}\n\n"
-                    
-                    try:
-                        from services.tools.universal_parser import _vlm_chat
-                        import fitz as _fitz
-                        if _storage is None:
+                    # 非 zip 文件：自动提取文档内容（类似图片预识别）
+                    file_suffix = f"（{_fname}）" if _fname else ""
+                    _abs_file_path = _fpath if str(_fpath).startswith('/') else '/' + str(_fpath).lstrip('/')
+                    file_prefix_parts = [
+                        f"\n【用户上传文件{file_suffix}】",
+                        f"文件路径: {_abs_file_path}",
+                    ]
+
+                    # 自动提取文档内容
+                    parsed_content = None
+                    # 注意：这里必须是**后缀**（".md"），不是整条路径 —— 旧实现把
+                    # 整个 _fpath 当 suffix 传给 tempfile.mktemp()，会拼出
+                    # <tmp>/workspace/uploads/note.md 这种不存在的目录（P0-4 实测）。
+                    _ext = os.path.splitext(_fpath or "")[1].lower()
+                    _doc_exts = {".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".md", ".json", ".csv", ".yaml", ".xml"}
+                    abs_key = None
+                    _storage = None
+                    if any(_ext.endswith(e) for e in _doc_exts):
+                        try:
+                            import tempfile
+                            from services.tools.universal_parser import _extract_text
+                            agent_hash = self.agent_hash
+                            abs_key = f"feclaw/agents/{agent_hash}/{_fpath.lstrip('/')}"
+                            # P0-4：按 STORAGE_MODE 选后端（本地部署直接读本地文本），
+                            # 不再硬用 COS-only 的 StorageService()。
                             _storage = _create_attachment_storage()
-                        _data = _storage.get_file_content(abs_key) if abs_key else None
-                        if _data:
-                            import tempfile as _tf
-                            _tmp = _tf.mktemp(suffix=_ext)
-                            with open(_tmp, "wb") as _fp:
-                                _fp.write(_data)
-                            _imgs = []
-                            with _fitz.open(_tmp) as _doc:
-                                for _i in range(min(len(_doc), 15)):
-                                    _pix = _doc[_i].get_pixmap(dpi=200)
-                                    _p = _tf.mktemp(suffix=".png")
-                                    _pix.save(_p)
-                                    _imgs.append(_p)
-                            if _imgs:
-                                _vlm_text = await _vlm_chat(
-                                    _imgs,
-                                    "识别全部内容，保留题号、题干、数学公式($...$)、表格数据。",
-                                    settings.QWEN_API_KEY
-                                )
-                                import os as _os4
-                                for _p in _imgs:
-                                    try: _os4.unlink(_p)
-                                    except: pass
-                                try: _os4.unlink(_tmp)
-                                except: pass
-                                
-                                if _vlm_text and len(_vlm_text) > 100:
-                                    file_prefix_parts = [
-                                        f"\n【用户上传文件{file_suffix}】",
-                                        f"文件路径: {_abs_file_path}",
-                                        f"【文档 OCR 识别结果】\n{_vlm_text[:6000]}",
-                                        "（以上为自动识别结果）",
-                                    ]
-                                    _pipe_data_2 = json.dumps({
-                                        "content": "📄 文档 OCR 识别完成",
-                                        "result_preview": _vlm_text[:2000],
-                                        "done": True,
-                                    }, ensure_ascii=False)
-                                    yield f"event: pipeline\ndata: {_pipe_data_2}\n\n"
-                                else:
-                                    _pipe_data_3 = json.dumps({
-                                        "content": "❌ OCR 识别失败",
-                                        "done": True,
-                                    }, ensure_ascii=False)
-                                    yield f"event: pipeline\ndata: {_pipe_data_3}\n\n"
-                    except Exception as e:
-                        logger.warning(f"[FeClaw] VLM OCR failed: {e}")
-                        _pipe_data_4 = json.dumps({
-                            "content": "❌ OCR 处理异常",
+                            _data = _storage.get_file_content(abs_key)
+                            if _data:
+                                _tmp = tempfile.mktemp(suffix=_ext)
+                                with open(_tmp, "wb") as f:
+                                    f.write(_data)
+                                parsed_content = _extract_text(_tmp, max_chars=5000)
+                                import os as _os2
+                                _os2.unlink(_tmp)
+                                # 乱码太多 → 快速提取不可用
+                                if parsed_content and parsed_content.count("\ufffd") > max(len(parsed_content) * 0.10, 50):
+                                    parsed_content = None
+                        except Exception as e:
+                            logger.warning(f"[FeClaw] Auto-parse failed for {_fpath}: {e}")
+
+                    if parsed_content:
+                        file_prefix_parts.append(f"文档内容:\n{parsed_content[:4000]}")
+                        file_prefix_parts.append("（以上为自动提取的文档内容，Agent 无需再尝试读取文件，可直接基于以上内容回答。如需完整内容或进一步分析，可使用 parse_file 工具。）")
+                        _pipe_data_0 = json.dumps({
+                            "content": "📄 文档自动解析完成",
+                            "result_preview": parsed_content[:2000],
                             "done": True,
+                            "tool": "document_extractor",
+                            "query": "文档分析"
                         }, ensure_ascii=False)
-                        yield f"event: pipeline\ndata: {_pipe_data_4}\n\n"
-                    _pipe_data_5 = json.dumps({
-                        "content": "📄 文档需专用工具解析",
-                        "done": True,
-                        "tool": "document_extractor",
-                        "query": "文档分析"
-                    }, ensure_ascii=False)
-                    yield f"event: pipeline\ndata: {_pipe_data_5}\n\n"
-                
-                file_prefix = "\n".join(file_prefix_parts) + "\n"
+                        yield f"event: pipeline\ndata: {_pipe_data_0}\n\n"
+
+                        # 后台异步：VFS 向量索引（fire-and-forget）
+                        try:
+                            from services.vfs_indexer import VfsIndexer
+                            _index_tasks.append(asyncio.create_task(
+                                VfsIndexer(
+                                    agent_hash=self.agent_hash,
+                                    file_path=_fpath,
+                                ).run()
+                            ))
+                        except Exception as _idx_e:
+                            logger.warning(f"[FeClaw] 后台索引失败: {_idx_e}")
+                    else:
+                        # 乱码/扫描 PDF → 自动 VLM OCR（后台处理）
+                        file_prefix_parts.append("（正在对文档进行 OCR 识别...）")
+                        _pipe_data_1 = json.dumps({
+                            "content": "🔍 正在 OCR 识别文档...",
+                            "done": False,
+                            "tool": "document_extractor",
+                        }, ensure_ascii=False)
+                        yield f"event: pipeline\ndata: {_pipe_data_1}\n\n"
+
+                        try:
+                            from services.tools.universal_parser import _vlm_chat
+                            import fitz as _fitz
+                            if _storage is None:
+                                _storage = _create_attachment_storage()
+                            _data = _storage.get_file_content(abs_key) if abs_key else None
+                            if _data:
+                                import tempfile as _tf
+                                _tmp = _tf.mktemp(suffix=_ext)
+                                with open(_tmp, "wb") as _fp:
+                                    _fp.write(_data)
+                                _imgs = []
+                                with _fitz.open(_tmp) as _doc:
+                                    for _i in range(min(len(_doc), 15)):
+                                        _pix = _doc[_i].get_pixmap(dpi=200)
+                                        _p = _tf.mktemp(suffix=".png")
+                                        _pix.save(_p)
+                                        _imgs.append(_p)
+                                if _imgs:
+                                    _vlm_text = await _vlm_chat(
+                                        _imgs,
+                                        "识别全部内容，保留题号、题干、数学公式($...$)、表格数据。",
+                                        settings.QWEN_API_KEY
+                                    )
+                                    import os as _os4
+                                    for _p in _imgs:
+                                        try: _os4.unlink(_p)
+                                        except: pass
+                                    try: _os4.unlink(_tmp)
+                                    except: pass
+
+                                    if _vlm_text and len(_vlm_text) > 100:
+                                        file_prefix_parts = [
+                                            f"\n【用户上传文件{file_suffix}】",
+                                            f"文件路径: {_abs_file_path}",
+                                            f"【文档 OCR 识别结果】\n{_vlm_text[:6000]}",
+                                            "（以上为自动识别结果）",
+                                        ]
+                                        _pipe_data_2 = json.dumps({
+                                            "content": "📄 文档 OCR 识别完成",
+                                            "result_preview": _vlm_text[:2000],
+                                            "done": True,
+                                        }, ensure_ascii=False)
+                                        yield f"event: pipeline\ndata: {_pipe_data_2}\n\n"
+                                    else:
+                                        _pipe_data_3 = json.dumps({
+                                            "content": "❌ OCR 识别失败",
+                                            "done": True,
+                                        }, ensure_ascii=False)
+                                        yield f"event: pipeline\ndata: {_pipe_data_3}\n\n"
+                        except Exception as e:
+                            logger.warning(f"[FeClaw] VLM OCR failed: {e}")
+                            _pipe_data_4 = json.dumps({
+                                "content": "❌ OCR 处理异常",
+                                "done": True,
+                            }, ensure_ascii=False)
+                            yield f"event: pipeline\ndata: {_pipe_data_4}\n\n"
+                        _pipe_data_5 = json.dumps({
+                            "content": "📄 文档需专用工具解析",
+                            "done": True,
+                            "tool": "document_extractor",
+                            "query": "文档分析"
+                        }, ensure_ascii=False)
+                        yield f"event: pipeline\ndata: {_pipe_data_5}\n\n"
+
+                    file_prefix = "\n".join(file_prefix_parts) + "\n"
+                    file_prefix_blocks.append(file_prefix)
+                    logger.info(f"[FeClaw] File attached: {_fpath}" + (f" (parsed {len(parsed_content)} chars)" if parsed_content else ""))
+            if file_prefix_blocks:
+                _joined_files_prefix = "\n".join(file_prefix_blocks)
                 if actual_user_input:
-                    actual_user_input = file_prefix + "\n" + actual_user_input
+                    actual_user_input = _joined_files_prefix + "\n" + actual_user_input
                 else:
-                    actual_user_input = file_prefix
-                logger.info(f"[FeClaw] File attached: {file_path}" + (f" (parsed {len(parsed_content)} chars)" if parsed_content else ""))
-        
+                    actual_user_input = _joined_files_prefix
         # 在持久化本轮用户消息之前截取历史，避免 ChatService 再次收到当前输入。
         session_messages = self._parse_messages(session.messages)
         if _regen_history_end is not None:
             # 重新生成：当前 user 文本由 ChatInput 传入，history 不含最后一条 user
             session_messages = session_messages[:_regen_history_end]
         persisted_images = (
-            [{"url": vfs_path or image_url}]
-            if image_url
+            [{"url": (_r.get("vfs_path") or _r.get("source"))} for _r in _image_results]
+            if _image_results
             else None
         )
         persisted_files = (
-            [{"path": file_path, "name": file_name or file_path.rsplit("/", 1)[-1]}]
-            if file_path
+            [{"path": _f["path"], "name": _f.get("name")} for _f in _norm_files]
+            if _norm_files
             else None
         )
 
@@ -959,6 +1017,9 @@ class WebChannelService:
                     user_input=user_input,
                     image_url=image_url,
                     file_path=file_path,
+                    file_name=file_name,
+                    images=_norm_images,
+                    files=_norm_files,
                 )
             except ImAcceptConflict:
                 yield self._im_conflict_sse(session)
@@ -990,9 +1051,15 @@ class WebChannelService:
 
         # R5b：附件在**写用户消息之前**构建（新路径要把它作为用户消息的必要投影字段，
         # 与 ChatService 旧路径稍后写入的 ``ChatHistory.attachments`` 逐字段一致）。
+        # 多图：每张图片各一个 Attachment（各自带自己的 image_data_url）。
         chat_attachments = []
-        if image_url and vfs_path:
-            chat_attachments.append(Attachment(type="image", url=vfs_path, image_data_url=_image_data_url))
+        for _r in _image_results:
+            if _r.get("vfs_path"):
+                chat_attachments.append(Attachment(
+                    type="image",
+                    url=_r["vfs_path"],
+                    image_data_url=_r.get("data_url"),
+                ))
 
         # R5b：同一请求只走一条路（flag 二选一）—— 开启时把**请求 session** 注入
         # ChatService，由它用同一个 MessageStore 写 assistant 批的权威 + 投影，
@@ -1644,7 +1711,11 @@ class WebChannelService:
     def _im_durable_accept(self, *, channel: str, session_id: Optional[str],
                            client_request_id: Optional[str], user_input: str,
                            image_url: Optional[str] = None,
-                           file_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                           file_path: Optional[str] = None,
+                           file_name: Optional[str] = None,
+                           images: Optional[List[str]] = None,
+                           files: Optional[List[Dict[str, str]]] = None
+                           ) -> Optional[Dict[str, Any]]:
         """IM 分支的 durable 接受（先落 run，再 add_message / dispatch）。
 
         返回 ``{"run_id", "created", "state", "client_request_id"}``；未启用
@@ -1658,6 +1729,13 @@ class WebChannelService:
         request_id = str(client_request_id).strip()
         if not request_id:
             return None
+        from services.attachment_limits import normalize_attachments
+        _ni, _nf = normalize_attachments(
+            image_url=image_url, images=images,
+            file_path=file_path, file_name=file_name, files=files,
+        )
+        # 全部附件纳入摘要：同 client_request_id 只有附件集合也相同才算幂等命中
+        # （原图 data URL 只存 sha256，不落原串；文件存 path/name）。
         request_payload = {
             "channel": channel,
             "content": user_input,
@@ -1667,6 +1745,22 @@ class WebChannelService:
                 if image_url else None
             ),
         }
+        # 仅在存在附件时追加指纹字段：无附件的旧 durable 请求 payload 形状不变，
+        # 部署前已 accepted 的同 ID 重试仍幂等命中的是同一指纹（不误判 409）。
+        if _ni or _nf:
+            _images_digest = [
+                hashlib.sha256(str(item).encode("utf-8")).hexdigest()
+                for item in _ni
+            ]
+            _files_sig = [
+                {"path": item["path"], "name": item.get("name")} for item in _nf
+            ]
+            request_payload["attachments_digest"] = hashlib.sha256(
+                json.dumps(
+                    {"images": _images_digest, "files": _files_sig},
+                    ensure_ascii=False, sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
         from services.execution_store import ExecutionStore, RequestConflict
 
         try:
@@ -1789,6 +1883,8 @@ class WebChannelService:
         file_path: Optional[str] = None,
         file_name: Optional[str] = None,
         client_request_id: Optional[str] = None,
+        images: Optional[List[str]] = None,
+        files: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Gen 2 (IM Agent) Channel-Driven 流式聊天
@@ -1813,6 +1909,30 @@ class WebChannelService:
         # 2. R8b：durable 接受（先落 run 再下载/写消息/投递）。缺省（flag 关闭或
         #    没有 client_request_id）返回 None ⇒ 旧路径逐字不变。
         #    启用前必须由 R9 提供 run 的 claim/finish；否则 run 会停在 queued。
+        from services.attachment_limits import AttachmentLimitError, normalize_attachments
+        try:
+            _norm_images, _norm_files = normalize_attachments(
+                image_url=image_url, images=images,
+                file_path=file_path, file_name=file_name, files=files,
+            )
+        except AttachmentLimitError as exc:
+            _im_att_err = {
+                "code": "ATTACHMENT_INVALID",
+                "message": str(exc),
+                "error_code": "attachment_invalid",
+                "retryable": False,
+            }
+            _im_att_done = {
+                "session_id": session.session_id,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+                "outcome": "failed",
+                "error_code": "attachment_invalid",
+                "retryable": False,
+                "history_persisted": False,
+            }
+            yield f"event: error\ndata: {json.dumps(_im_att_err, ensure_ascii=False)}\n\n"
+            yield f"event: done\ndata: {json.dumps(_im_att_done, ensure_ascii=False)}\n\n"
+            return
         try:
             im_run = self._im_durable_accept(
                 channel=channel,
@@ -1821,6 +1941,9 @@ class WebChannelService:
                 user_input=user_input,
                 image_url=image_url,
                 file_path=file_path,
+                file_name=file_name,
+                images=_norm_images,
+                files=_norm_files,
             )
         except ImAcceptConflict:
             yield self._im_conflict_sse(session)
@@ -1850,34 +1973,35 @@ class WebChannelService:
         # 3. 图片/文件预处理（与经典路径同源，未来可下沉复用）。
         #    放在 durable 接受之后：接受失败/冲突时不做下载与 VFS 写入。
         actual_user_input = user_input
-        vfs_path = None
-        if image_url:
+        _im_prefixes: List[str] = []
+        _im_image_slots: List[Dict[str, Any]] = []
+        for _img_source in _norm_images:
             vfs_path, _ = await _download_and_save_image_to_vfs(
-                image_url, self.user_id, agent_hash=self.agent_hash
+                _img_source, self.user_id, agent_hash=self.agent_hash
             )
+            _im_image_slots.append({"url": vfs_path or _img_source})
             if vfs_path:
                 prefix = (
                     "\n【用户上传图片】\n"
                     f"图片路径: {vfs_path}\n"
                     "⚠️ 后续工具调用引用此图片必须使用以上路径值。"
                 )
-                actual_user_input = (
-                    f"{prefix}\n\n{user_input}" if user_input else prefix
-                )
+                _im_prefixes.append(prefix)
             else:
-                actual_user_input = (
-                    f"【图片上传失败】\n\n{user_input}" if user_input else "【图片上传失败】"
-                )
+                _im_prefixes.append("【图片上传失败】")
+        if _im_prefixes:
+            _joined = "\n".join(_im_prefixes)
+            actual_user_input = f"{_joined}\n\n{user_input}" if user_input else _joined
 
         # 4. 记录用户消息到会话，保留附件结构化元数据。
         self.add_message(
             session,
             "user",
             user_input,
-            images=([{"url": vfs_path or image_url}] if image_url else None),
+            images=(_im_image_slots or None),
             files=(
-                [{"path": file_path, "name": file_name or file_path.rsplit("/", 1)[-1]}]
-                if file_path
+                [{"path": _f["path"], "name": _f.get("name")} for _f in _norm_files]
+                if _norm_files
                 else None
             ),
         )

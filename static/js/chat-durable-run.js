@@ -86,19 +86,67 @@
         return STORAGE_KEY + ':' + String(agentHash || '');
     }
 
+    function _basename(path) {
+        var s = String(path || '');
+        var i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        return i >= 0 ? s.slice(i + 1) : s;
+    }
+
+    /** 归一化多附件字段（同时兼容旧 turn 里的单槽 image_url/file_path）。 */
+    function _normalizeTurnImages(turn) {
+        var out = [];
+        if (turn && Array.isArray(turn.images)) {
+            turn.images.forEach(function (u) {
+                if (typeof u === 'string' && u) out.push(u);
+            });
+        } else if (turn && turn.image_url) {
+            out.push(String(turn.image_url));
+        }
+        return out;
+    }
+
+    function _normalizeTurnFiles(turn) {
+        var out = [];
+        if (turn && Array.isArray(turn.files)) {
+            turn.files.forEach(function (f) {
+                if (typeof f === 'string' && f) {
+                    out.push({ path: f, name: _basename(f) });
+                } else if (f && typeof f === 'object' && f.path) {
+                    out.push({
+                        path: String(f.path),
+                        name: f.name ? String(f.name) : _basename(f.path)
+                    });
+                }
+            });
+        } else if (turn && turn.file_path) {
+            out.push({
+                path: String(turn.file_path),
+                name: turn.file_name ? String(turn.file_name) : _basename(turn.file_path)
+            });
+        }
+        return out;
+    }
+
     /** 开一轮新的「意图」：ID 只在这里生成一次。 */
     function begin(opts, now) {
         opts = opts || {};
         var at = _now(now);
+        var images = Array.isArray(opts.images)
+            ? opts.images.filter(function (u) { return typeof u === 'string' && u; })
+            : (opts.imageUrl ? [opts.imageUrl] : []);
+        var files = _normalizeTurnFiles({
+            files: opts.files,
+            file_path: !Array.isArray(opts.files) ? opts.filePath : null,
+            file_name: opts.fileName || null
+        });
         var turn = {
             v: 1,
             client_request_id: newClientRequestId(opts.agentHash, at),
             agent_hash: String(opts.agentHash || ''),
             session_id: opts.sessionId || null,
             content: String(opts.content || ''),
-            image_url: opts.imageUrl || null,
-            file_path: opts.filePath || null,
-            file_name: opts.fileName || null,
+            images: images,
+            files: files,
             // 'sse' 才有持久 run；'ws' 的 run 由后端决定（当前 WS 端点未接 accept）
             transport: opts.transport || 'sse',
             run_id: null,
@@ -124,13 +172,21 @@
         var payload = {
             content: turn.content || '',
             session_id: turn.session_id || null,
-            image_url: turn.image_url || null,
-            file_path: turn.file_path || null,
-            file_name: turn.file_name || null,
             channel: 'web',
             agent_hash: agentHash || turn.agent_hash || '',
             client_request_id: turn.client_request_id
         };
+        // 旧形状 turn（部署前留在 storage 里的 pending turn，没有 images/files 属性）
+        // 继续按旧单槽字段发，保证重放时后端指纹一致（幂等重连而不是 409）。
+        var hasMultiShape = ('images' in turn) || ('files' in turn);
+        if (hasMultiShape) {
+            payload.images = _normalizeTurnImages(turn);
+            payload.files = _normalizeTurnFiles(turn);
+        } else {
+            payload.image_url = turn.image_url || null;
+            payload.file_path = turn.file_path || null;
+            payload.file_name = turn.file_name || null;
+        }
         // 仅在显式设置过时附加（旧客户端/旧 turn 的请求体形状不变）
         if (typeof turn.model === 'string' && turn.model) {
             payload.model = turn.model;

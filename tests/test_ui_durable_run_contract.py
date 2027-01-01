@@ -267,8 +267,8 @@ def test_send_message_request_body_via_fake_dom(scenario):
             "outcome": "succeeded",
             "historyPersisted": "true",
         }
-        # ChatRequest extra="forbid"：请求体只能有这 8 个字段
+        # ChatRequest extra="forbid"：请求体只能是这些字段（多附件走 images/files 新字段）
         assert out["bodyKeys"] == [
             "agent_hash", "channel", "client_request_id", "content",
-            "file_name", "file_path", "image_url", "session_id",
+            "files", "images", "session_id",
         ]

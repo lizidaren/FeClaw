@@ -53,6 +53,15 @@ ALLOWED_STREAM_CHANNELS = {"web", "mobile"}
 _CLIENT_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
+class FileAttachment(BaseModel):
+    """多附件请求里的单个文件（VFS 路径 + 原始文件名）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    name: Optional[str] = None
+
+
 class ChatRequest(BaseModel):
     """聊天请求"""
 
@@ -63,6 +72,9 @@ class ChatRequest(BaseModel):
     image_url: Optional[str] = None  # 图片 URL（支持 base64 data URL）
     file_path: Optional[str] = None  # 文件 VFS 路径（前端上传后）
     file_name: Optional[str] = None  # 原始文件名
+    # 多附件（新前端使用；旧单槽字段保留兼容）。每项与 image_url 支持形式一致。
+    images: Optional[List[str]] = None
+    files: Optional[List[FileAttachment]] = None
     group_id: Optional[str] = None  # 群聊 ID（P0-2 fix：非空时走群聊逻辑）
     channel: str = Field(..., min_length=1)  # 白名单 {web, mobile}
     agent_hash: str = Field(..., min_length=1)  # body 优先于同名 query 参数
@@ -105,6 +117,25 @@ class WebSettingsUpdateRequest(BaseModel):
     agent_hash: str = Field(..., min_length=1)
     model: str = Field(..., min_length=1)
     reasoning_effort: str = Field(..., min_length=1)
+
+
+def normalize_chat_request_attachments(request: "ChatRequest"):
+    """把 ChatRequest 的旧单槽 / 新列表附件归一化为 ``(images, files)``。
+
+    超限转成 400（JSON detail 为中文可读文案）。所有入口共用同一函数。
+    """
+    from services.attachment_limits import AttachmentLimitError, normalize_attachments
+
+    try:
+        return normalize_attachments(
+            image_url=request.image_url,
+            images=request.images,
+            file_path=request.file_path,
+            file_name=request.file_name,
+            files=request.files,
+        )
+    except AttachmentLimitError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class SessionResponse(BaseModel):
@@ -306,7 +337,7 @@ def request_fingerprint_payload(request: "ChatRequest") -> Dict[str, Any]:
             return None
         return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
 
-    return {
+    payload = {
         "v": 1,
         "agent_hash": request.agent_hash,
         "channel": request.channel,
@@ -319,6 +350,18 @@ def request_fingerprint_payload(request: "ChatRequest") -> Dict[str, Any]:
         "reasoning_effort": request.reasoning_effort,
         "regenerate": bool(getattr(request, "regenerate", False)),
     }
+    # 多附件幂等摘要：旧客户端（只用单槽字段）的 payload 形状逐字不变；
+    # 新列表字段参与指纹（图片同样只存 sha256，不落 data URL 原串）。
+    if request.images:
+        payload["images_sha256"] = [
+            _digest(str(item)) for item in request.images if item
+        ]
+    if request.files:
+        payload["files"] = [
+            {"path": item.path, "name": item.name}
+            for item in request.files if getattr(item, "path", None)
+        ]
+    return payload
 
 
 def _sse(event: str, payload: Dict[str, Any]) -> str:
@@ -485,15 +528,18 @@ def _build_runner_factory(
     channel: str,
     content: str,
     session_id: Optional[str],
-    image_url: Optional[str],
-    file_path: Optional[str],
-    file_name: Optional[str],
+    images: Optional[List[str]] = None,
+    files: Optional[List[Dict[str, str]]] = None,
     message_store_flag: Optional[str],
     accepted: Dict[str, Any],
     budget_ledger: Any = None,
     model: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
     regenerate: bool = False,
+    # 兼容旧调用方的单槽 kwargs（新调用用 images/files）
+    image_url: Optional[str] = None,
+    file_path: Optional[str] = None,
+    file_name: Optional[str] = None,
 ):
     """构造 run task 的执行入口：**自己开会话**，绝不复用请求作用域 session。
 
@@ -501,6 +547,13 @@ def _build_runner_factory(
     会话并驱动既有 ``WebChannelService.chat_stream``（不复制第二个执行循环）。
     下载/OCR/附件 staging 因此都归属 run，而不是藏在 HTTP 响应生成器里。
     """
+    if image_url or file_path:
+        from services.attachment_limits import normalize_attachments
+
+        images, files = normalize_attachments(
+            image_url=image_url, images=images,
+            file_path=file_path, file_name=file_name, files=files,
+        )
 
     def _factory():
         async def _gen():
@@ -519,9 +572,8 @@ def _build_runner_factory(
                 async for chunk in service.chat_stream(
                     content,
                     session_id=session_id,
-                    image_url=image_url,
-                    file_path=file_path,
-                    file_name=file_name,
+                    images=images,
+                    files=files,
                     channel=channel,
                     accepted=accepted,
                     budget_ledger=budget_ledger,
@@ -668,6 +720,8 @@ def _runner_reconnect_response(
     message_store_flag: Optional[str],
     model: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
+    images: Optional[List[str]] = None,
+    files: Optional[List[Dict[str, str]]] = None,
 ):
     """幂等命中（同 ID 重试/重连）的 runner 分支：不新增路由、不重复执行。"""
     run_id = accepted_run["run_id"]
@@ -688,9 +742,8 @@ def _runner_reconnect_response(
             channel=request.channel,
             content=request.content,
             session_id=accepted_run.get("session_id"),
-            image_url=request.image_url,
-            file_path=request.file_path,
-            file_name=request.file_name,
+            images=images,
+            files=files,
             message_store_flag=message_store_flag,
             accepted=accepted_run,
             budget_ledger=budget_ledger,
@@ -1000,6 +1053,9 @@ async def chat_stream(
             ),
         )
 
+    # 所有入口统一走同一归一化（旧单槽 + 新列表合并、去重、上限校验 → 超限 400）。
+    norm_images, norm_files = normalize_chat_request_attachments(request)
+
     # 学生认证（Part 1）：在返回 StreamingResponse 之前做一次只读配额预检，
     # 超额直接返回 429（不进入 SSE，也不改变 SSE 内部错误语义）。
     try:
@@ -1119,6 +1175,8 @@ async def chat_stream(
                 image_url=request.image_url,
                 file_path=request.file_path,
                 file_name=request.file_name,
+                images=norm_images,
+                files=norm_files,
             ),
             media_type="text/event-stream",
             headers={
@@ -1136,6 +1194,8 @@ async def chat_stream(
             db=db,
             agent_hash=target_hash,
             logger=logger,
+            images=norm_images,
+            files=norm_files,
         )
 
     logger.info(f"[chat_stream] user_id={user_id}, content={request.content[:50]}..., image_url={request.image_url[:50] if request.image_url else None}...")
@@ -1187,6 +1247,8 @@ async def chat_stream(
                         message_store_flag=req.headers.get("x-feclaw-message-store"),
                         model=effective_model,
                         reasoning_effort=effective_effort,
+                        images=norm_images,
+                        files=norm_files,
                     )
             # 幂等命中：不建会话、不下载、不调模型，只报告已有 run 状态。
             return StreamingResponse(
@@ -1238,9 +1300,8 @@ async def chat_stream(
             channel=request.channel,
             content=request.content,
             session_id=effective_session_id,
-            image_url=request.image_url,
-            file_path=request.file_path,
-            file_name=request.file_name,
+            images=norm_images,
+            files=norm_files,
             message_store_flag=req.headers.get("x-feclaw-message-store"),
             accepted=accepted_run,
             budget_ledger=budget_ledger,
@@ -1281,6 +1342,8 @@ async def chat_stream(
             image_url=request.image_url,
             file_path=request.file_path,
             file_name=request.file_name,
+            images=norm_images,
+            files=norm_files,
             channel=request.channel,
             accepted=accepted_run,
             model=effective_model,
@@ -1302,6 +1365,8 @@ async def _chat_stream_group(
     db: Session,
     agent_hash: Optional[str],
     logger: logging.Logger,
+    images: Optional[List[str]] = None,
+    files: Optional[List[Dict[str, str]]] = None,
 ):
     """
     P0-2: 群聊流式聊天
@@ -1406,8 +1471,14 @@ async def _chat_stream_group(
         nonlocal full_response
         try:
             async for sse_str in chat_service.chat_stream(
-                request.content, request.session_id, request.image_url,
-                request.file_path, request.file_name, channel=request.channel,
+                request.content,
+                session_id=request.session_id,
+                image_url=request.image_url,
+                file_path=request.file_path,
+                file_name=request.file_name,
+                images=images,
+                files=files,
+                channel=request.channel,
             ):
                 # 抓 token 内容用于持久化（不动 SSE 原文）
                 _evt, _data = _parse_sse(sse_str)
@@ -1700,11 +1771,20 @@ async def chat_websocket(websocket: WebSocket):
 
             content = data.get("content", "")
             session_id = data.get("session_id")
-            image_url = data.get("image_url")
+            # [WS] 浏览器已不用 WS 聊天（Web 走 SSE 持久 run）；保持单附件旧行为，
+            # 多附件字段只取第一张图片 / 第一个文件，不崩即可。
+            _ws_images = data.get("images") if isinstance(data.get("images"), list) else None
+            _ws_files = data.get("files") if isinstance(data.get("files"), list) else None
+            image_url = data.get("image_url") or (_ws_images[0] if _ws_images else None)
             file_path = data.get("file_path")
             file_name = data.get("file_name")
             req_model = data.get("model")
             req_effort = data.get("reasoning_effort")
+            if not file_path and _ws_files:
+                _first_file = _ws_files[0]
+                if isinstance(_first_file, dict):
+                    file_path = _first_file.get("path")
+                    file_name = file_name or _first_file.get("name")
 
             if not content and not image_url and not file_path:
                 await websocket.send_json({"type": "error", "code": "EMPTY_INPUT", "message": "消息内容为空"})

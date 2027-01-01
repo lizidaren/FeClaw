@@ -558,19 +558,44 @@
         .image-btn:hover { background: var(--surface-2); color: var(--text); }
 
         .image-preview-area { padding: 8px 0; }
-        .image-preview-wrapper {
-            display: inline-flex;
+        .attachment-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            max-height: 170px;
+            overflow-y: auto;
+        }
+        .attachment-item {
             position: relative;
-            border-radius: 12px;
-            overflow: hidden;
-            max-width: 200px;
+            display: inline-flex;
+            align-items: center;
+            border-radius: 10px;
         }
-        .image-preview-wrapper img {
-            max-width: 200px;
-            max-height: 150px;
-            border-radius: 12px;
+        .attachment-item img {
+            max-width: 96px;
+            max-height: 96px;
+            border-radius: 10px;
             border: 2px solid var(--border);
+            display: block;
         }
+        .attachment-file {
+            max-width: 180px;
+            padding: 8px 26px 8px 10px;
+            border-radius: 10px;
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+            font-size: 13px;
+            color: var(--text);
+            word-break: break-all;
+        }
+        .attachment-item.has-error .attachment-file,
+        .attachment-item.has-error img { border-color: #ff6b6b; }
+        .attachment-status {
+            display: block;
+            font-size: 11px;
+            color: var(--text-3);
+        }
+        .attachment-item.has-error .attachment-status { color: #ff6b6b; }
         .remove-image-btn {
             position: absolute;
             top: 5px; right: 5px;
@@ -580,10 +605,11 @@
             color: #FFFDF9;
             border: none;
             cursor: pointer;
-            font-size: 14px;
+            font-size: 12px;
             display: flex;
             align-items: center;
             justify-content: center;
+            padding: 0;
         }
         .remove-image-btn:hover { background: var(--danger); }
 
@@ -1347,11 +1373,7 @@
 
             <div class="input-container" id="inputContainer" aria-busy="false">
                 <div class="image-preview-area" id="imagePreviewArea" style="display: none;">
-                    <div class="image-preview-wrapper">
-                        <img id="imagePreview" src="" alt="预览图片">
-                        <div id="filePreviewName" style="padding: 10px; font-size: 14px; display: none;"></div>
-                        <button class="remove-image-btn" onclick="clearSelectedImage()" aria-label="移除图片">✕</button>
-                    </div>
+                    <div class="attachment-list" id="attachmentList"></div>
                 </div>
 
                 <div class="model-bar" id="modelBar" hidden>
@@ -1390,7 +1412,7 @@
                     <button class="send-btn" id="sendBtn" onclick="handleSendClick()" title="发送" aria-label="发送">➤</button>
                 </div>
 
-                <input type="file" id="imageInput" aria-label="选择文件" style="display: none;" onchange="handleImageSelect(event)">
+                <input type="file" id="imageInput" aria-label="选择文件" multiple style="display: none;" onchange="handleImageSelect(event)">
             </div>
         </main>
     </div>
@@ -1477,12 +1499,13 @@
         let lastDateKey = '';
         let isStreaming = false;
         let _composerHintTimer = null;    // U-7：空输入提示的自动隐藏定时器
-        let selectedImageBase64 = null;  // 选中的图片 base64 数据（本地预览 / 回退）
-        let selectedImagePath = null;    // 图片直传 VFS 后的路径（优先随请求发送）
-        let imageUploadPromise = null;   // 图片直传中的 Promise（发送前必须 await）
-        let imageUploadSeq = 0;          // 直传代次：清除/重选后作废旧上传结果
-let selectedFileName = null;     // 选中的文件名（非图片文件）
-let selectedFilePath = null;     // 上传后的 VFS 路径
+        // 待发送附件数组（一条消息可带多张图片 + 多个文件，合计 ≤ 8）
+        // 每项：{ id, kind:'image'|'file', name, size, localPreview, path, uploading, error }
+        const MAX_ATTACHMENTS = 8;
+        const MAX_IMAGES = 4;
+        const MAX_FILES = 6;
+        let pendingAttachments = [];
+        let _attachmentSeq = 0;
 
         // ======== WebSocket 连接管理器（持久连接 + 自动重连） ========
         const ConnectionManager = {
@@ -1776,15 +1799,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             document.getElementById('inputField').focus();
         });
 
-        // 图片选择处理
+        // 文件选择处理（支持多选）
         function handleImageSelect(event) {
-            const file = event.target.files[0];
-            if (!file) return;
-            attachFile(file);
+            const files = event.target.files || [];
+            for (let i = 0; i < files.length; i++) attachFile(files[i]);
             event.target.value = '';
         }
 
-        // 粘贴：把剪贴板里的图片 / 文件接进同一个附件流程（纯文本粘贴不受影响）
+        // 粘贴：把剪贴板里的图片 / 文件全部接进同一个附件流程（纯文本粘贴不受影响）
         function handlePaste(event) {
             const cd = event.clipboardData || window.clipboardData;
             if (!cd) return;
@@ -1802,30 +1824,66 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
             if (!files.length) return;  // 没带文件 → 走正常文本粘贴
             event.preventDefault();
-            if (files.length > 1) showComposerHint('一次只能附带一个文件，已取第一个');
-            attachFile(files[0]);
+            files.forEach(function (f) { attachFile(f); });
         }
 
-        // 统一附件入口（选文件 / 粘贴共用）
+        // 统一附件入口（选文件 / 粘贴共用）：加入 pendingAttachments 并异步上传
         function attachFile(file) {
-            // 清理旧状态
-            clearSelectedImage();
+            if (!file) return;
+            const kind = String(file.type || '').startsWith('image/') ? 'image' : 'file';
+            if (kind === 'image' && file.size > 5 * 1024 * 1024) {
+                alert('图片大小不能超过 5MB');
+                return;
+            }
+            if (kind === 'file' && file.size > 50 * 1024 * 1024) {
+                alert('文件大小不能超过 50MB');
+                return;
+            }
+            if (pendingAttachments.length >= MAX_ATTACHMENTS) {
+                alert('一条消息最多附带 ' + MAX_ATTACHMENTS + ' 个附件（图片 + 文件）');
+                return;
+            }
+            const imageCount = pendingAttachments.filter(function (it) { return it.kind === 'image'; }).length;
+            const fileCount = pendingAttachments.filter(function (it) { return it.kind === 'file'; }).length;
+            if (kind === 'image' && imageCount >= MAX_IMAGES) {
+                alert('图片最多附带 ' + MAX_IMAGES + ' 张');
+                return;
+            }
+            if (kind === 'file' && fileCount >= MAX_FILES) {
+                alert('文件最多附带 ' + MAX_FILES + ' 个');
+                return;
+            }
 
-            if (file.type.startsWith('image/')) {
-                // 图片：本地 base64 预览 + 同时预签名 PUT 直传 VFS
-                if (file.size > 5 * 1024 * 1024) {
-                    alert('图片大小不能超过 5MB');
-                    return;
+            const item = {
+                id: ++_attachmentSeq,
+                kind: kind,
+                name: file.name || (kind === 'image' ? '图片.png' : '文件'),
+                size: file.size || 0,
+                localPreview: null,
+                path: null,
+                uploading: true,
+                error: null,
+                _uploadPromise: null,
+                _previewPromise: null
+            };
+            pendingAttachments.push(item);
+            renderAttachmentList();
+            updateSendButtonState();
+
+            if (kind === 'image') {
+                // 图片：本地 base64 预览 + 同时预签名 PUT 直传 VFS（失败回退 base64）
+                if (typeof FileReader !== 'undefined') {
+                    item._previewPromise = new Promise(function (resolve) {
+                        const reader = new FileReader();
+                        reader.onload = function (e) {
+                            item.localPreview = e.target.result;
+                            renderAttachmentList();
+                            resolve();
+                        };
+                        reader.onerror = function () { resolve(); };
+                        reader.readAsDataURL(file);
+                    });
                 }
-                const reader = new FileReader();
-                reader.onload = function(e) {
-                    selectedImageBase64 = e.target.result;
-                    document.getElementById('imagePreview').src = selectedImageBase64;
-                    document.getElementById('imagePreviewArea').style.display = 'block';
-                    updateSendButtonState();
-                };
-                reader.readAsDataURL(file);
-                // 直传路径：workspace/images/web_<ts>_<4位随机>.<ext>
                 const mimeToExt = {
                     'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg',
                     'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp'
@@ -1833,26 +1891,53 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 const ext = mimeToExt[String(file.type || '').toLowerCase()] || 'png';
                 const rand = String(Math.floor(Math.random() * 10000)).padStart(4, '0');
                 const imagePath = 'workspace/images/web_' + Date.now() + '_' + rand + '.' + ext;
-                const seq = imageUploadSeq;
-                imageUploadPromise = uploadImageToVFS(file, imagePath, seq);
+                item._uploadPromise = uploadImageToVFS(file, imagePath).then(function (path) {
+                    item.path = path || null;
+                    item.uploading = false;
+                    renderAttachmentList();
+                    updateSendButtonState();
+                    return path;
+                });
             } else {
-                // 非图片文件：上传到 VFS
+                // 非图片文件：唯一路径（同名不覆盖）直传 + finalize（失败回退 multipart）
                 if (file.size > 50 * 1024 * 1024) {
                     alert('文件大小不能超过 50MB');
+                    pendingAttachments = pendingAttachments.filter(function (it) { return it.id !== item.id; });
+                    renderAttachmentList();
+                    updateSendButtonState();
                     return;
                 }
-                // 先给出「上传中」的可见反馈（上传完成前不显示任何东西，用户会以为没反应）
-                document.getElementById('imagePreview').style.display = 'none';
-                const fn = document.getElementById('filePreviewName');
-                fn.textContent = file.name + '（上传中…）';
-                fn.style.display = 'block';
-                document.getElementById('imagePreviewArea').style.display = 'block';
-                uploadFileToVFS(file);
+                const path = _uniqueUploadPath(file.name || 'file');
+                item._uploadPromise = uploadFileToVFS(file, path).then(function (ok) {
+                    item.path = ok ? path : null;
+                    item.error = ok ? null : '上传失败';
+                    item.uploading = false;
+                    renderAttachmentList();
+                    updateSendButtonState();
+                    return ok;
+                });
             }
         }
 
+        // 非图片文件上传路径唯一化：保留原名用于展示，路径加 _<4位随机> 后缀（保留扩展名）
+        // 路径根必须是 workspace/uploads/（AGSX 沙箱只挂载 /workspace）。
+        function _uniqueUploadPath(originalName) {
+            const safeName = String(originalName || 'file').replace(/[\\/]/g, '_');
+            const dot = safeName.lastIndexOf('.');
+            const base = dot > 0 ? safeName.slice(0, dot) : safeName;
+            const ext = dot > 0 ? safeName.slice(dot) : '';
+            let candidate = '';
+            for (let i = 0; i < 8; i++) {
+                const rand = String(Math.floor(Math.random() * 10000)).padStart(4, '0');
+                candidate = 'workspace/uploads/' + base + '_' + rand + ext;
+                const hit = pendingAttachments.some(function (it) { return it.path === candidate; });
+                if (!hit) break;
+            }
+            return candidate;
+        }
+
         // 图片预签名 PUT 直传 VFS（失败返回 null ⇒ 发送时回退 base64）
-        async function uploadImageToVFS(file, path, seq) {
+        async function uploadImageToVFS(file, path) {
             try {
                 const signedResp = await fetch('/api/file/signed-url?agent_hash=' + encodeURIComponent(AGENT_HASH), {
                     method: 'POST',
@@ -1868,35 +1953,21 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     body: file
                 });
                 if (!putResp.ok) throw new Error('PUT HTTP ' + putResp.status);
-                if (seq === imageUploadSeq) selectedImagePath = path;
                 return path;
             } catch (e) {
-                if (seq === imageUploadSeq) selectedImagePath = null;
                 return null;
             }
         }
 
-        // 上传文件到 Agent VFS：优先预签名直传 COS，失败回退旧 multipart 流程
-        function _applySelectedFile(file, path) {
-            selectedFileName = file.name;
-            selectedFilePath = path;
-            // 显示文件名称在预览区（filePreviewName 初始是 display:none，必须显式打开）
-            document.getElementById('imagePreview').style.display = 'none';
-            const fn = document.getElementById('filePreviewName');
-            fn.textContent = file.name;
-            fn.style.display = 'block';
-            document.getElementById('imagePreviewArea').style.display = 'block';
-            updateSendButtonState();
-        }
-
-        async function uploadFileToVFS(file) {
-            const path = 'workspace/uploads/' + file.name;
+        // 上传文件到 Agent VFS：优先预签名直传 COS，失败回退旧 multipart 流程；成功返回 true
+        async function uploadFileToVFS(file, path) {
+            const targetPath = path || ('workspace/uploads/' + file.name);
             try {
                 // 1) 获取预签名 PUT URL
                 const signedResp = await fetch('/api/file/signed-url?agent_hash=' + encodeURIComponent(AGENT_HASH), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ path: path, operation: 'upload' })
+                    body: JSON.stringify({ path: targetPath, operation: 'upload' })
                 });
                 if (!signedResp.ok) throw new Error('signed-url HTTP ' + signedResp.status);
                 const data = await signedResp.json();
@@ -1912,52 +1983,131 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 const finResp = await fetch('/api/file/finalize-upload?agent_hash=' + encodeURIComponent(AGENT_HASH), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ path: path })
+                    body: JSON.stringify({ path: targetPath })
                 });
                 if (!finResp.ok) throw new Error('finalize HTTP ' + finResp.status);
-                _applySelectedFile(file, path);
+                return true;
             } catch (e) {
                 // 4) 任一步失败 → 回退旧的经后端 multipart 上传（本地/兼容），只回退一次
-                await uploadFileToVFSMultipart(file, path);
+                return await uploadFileToVFSMultipart(file, targetPath);
             }
         }
 
-        // 旧上传流程（本地存储 / 直传不可用时回退）
+        // 旧上传流程（本地存储 / 直传不可用时回退）；成功返回 true，失败返回 false
         async function uploadFileToVFSMultipart(file, path) {
+            const targetPath = path || ('workspace/uploads/' + file.name);
             const formData = new FormData();
             formData.append('file', file);
             try {
-                const resp = await fetch('/api/file/upload?path=' + encodeURIComponent(path), {
+                const resp = await fetch('/api/file/upload?path=' + encodeURIComponent(targetPath), {
                     method: 'POST',
                     body: formData
                 });
-                if (!resp.ok) {
-                    const err = await resp.text();
-                    alert('上传失败: ' + err);
-                    clearSelectedImage();
-                    return;
-                }
-                _applySelectedFile(file, path);
+                return !!resp.ok;
             } catch (e) {
-                alert('上传失败: ' + e.message);
-                clearSelectedImage();
+                return false;
             }
         }
 
-        // 清除选中的图片/文件
-        function clearSelectedImage() {
-            selectedImageBase64 = null;
-            selectedImagePath = null;
-            imageUploadPromise = null;
-            imageUploadSeq++;
-            selectedFileName = null;
-            selectedFilePath = null;
-            document.getElementById('imagePreviewArea').style.display = 'none';
-            document.getElementById('imagePreview').src = '';
-            document.getElementById('imagePreview').style.display = 'block';
-            document.getElementById('filePreviewName').textContent = '';
-            document.getElementById('filePreviewName').style.display = 'none';
+        // 渲染待发送附件列表（缩略图 + 文件名 + ✕ 移除）
+        function renderAttachmentList() {
+            const area = document.getElementById('imagePreviewArea');
+            const list = document.getElementById('attachmentList');
+            if (!area || !list) return;
+            list.innerHTML = '';
+            if (!pendingAttachments.length) {
+                area.style.display = 'none';
+                return;
+            }
+            area.style.display = 'block';
+            pendingAttachments.forEach(function (item) {
+                const wrap = document.createElement('div');
+                wrap.className = 'attachment-item' + (item.error ? ' has-error' : '');
+                if (item.kind === 'image') {
+                    const img = document.createElement('img');
+                    img.alt = item.name || '预览图片';
+                    if (item.localPreview) img.src = item.localPreview;
+                    wrap.appendChild(img);
+                } else {
+                    const nameEl = document.createElement('div');
+                    nameEl.className = 'attachment-file';
+                    nameEl.textContent = item.name;
+                    wrap.appendChild(nameEl);
+                }
+                if (item.uploading || item.error) {
+                    const statusEl = document.createElement('span');
+                    statusEl.className = 'attachment-status';
+                    statusEl.textContent = item.error ? item.error : '上传中…';
+                    wrap.appendChild(statusEl);
+                }
+                const removeBtn = document.createElement('button');
+                removeBtn.type = 'button';
+                removeBtn.className = 'remove-image-btn';
+                removeBtn.setAttribute('aria-label', '移除附件');
+                removeBtn.textContent = '✕';
+                removeBtn.addEventListener('click', function () { removeAttachment(item.id); });
+                wrap.appendChild(removeBtn);
+                list.appendChild(wrap);
+            });
+        }
+
+        function removeAttachment(id) {
+            pendingAttachments = pendingAttachments.filter(function (it) { return it.id !== id; });
+            renderAttachmentList();
             updateSendButtonState();
+        }
+
+        // 清空待发送附件（发送成功后）
+        function clearPendingAttachments() {
+            pendingAttachments = [];
+            renderAttachmentList();
+            updateSendButtonState();
+        }
+
+        // 等待所有附件上传结束（发送前调用；失败项由调用方检查 item.error）
+        async function waitForPendingUploads() {
+            const tasks = [];
+            pendingAttachments.forEach(function (it) {
+                if (it._uploadPromise && typeof it._uploadPromise.then === 'function') tasks.push(it._uploadPromise);
+                if (it._previewPromise && typeof it._previewPromise.then === 'function') tasks.push(it._previewPromise);
+            });
+            for (let i = 0; i < tasks.length; i++) {
+                try { await tasks[i]; } catch (e) { /* 单张失败不阻断其它附件 */ }
+            }
+        }
+
+        // 共用 payload 构造：从 pendingAttachments 生成 images / files（新前端只用新字段）
+        function buildChatPayload(content) {
+            const images = [];
+            const files = [];
+            const previewImages = [];
+            const previewFiles = [];
+            pendingAttachments.forEach(function (item) {
+                if (item.kind === 'image') {
+                    const ref = item.path || item.localPreview || '';
+                    if (ref) images.push(ref);
+                    const preview = item.localPreview || item.path || '';
+                    if (preview) previewImages.push(preview);
+                } else if (item.path) {
+                    files.push({ path: item.path, name: item.name });
+                    previewFiles.push(item.name);
+                }
+            });
+            return {
+                content: content || '',
+                images: images,
+                files: files,
+                previewImages: previewImages,
+                previewFiles: previewFiles
+            };
+        }
+
+        function _hasFailedAttachments() {
+            return pendingAttachments.some(function (it) { return !!it.error; });
+        }
+
+        function _hasUploadingAttachments() {
+            return pendingAttachments.some(function (it) { return !!it.uploading; });
         }
 
         // U-13：会话深链接 `?session=<id>`。
@@ -2873,10 +3023,12 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             } else {
                 const mediaHtml = _historyMediaHtml(msg);
                 const _hFiles = (msg && Array.isArray(msg.files)) ? msg.files : [];
-                const _hFirstName = _hFiles.length
-                    ? String((_hFiles[0] && (_hFiles[0].name || _hFiles[0].path)) || '') : '';
-                const _hAutoFilePrompt = role === 'user' && _hFirstName
-                    && content === '请查看并处理这个文件：' + _hFirstName;
+                const _hFileNames = _hFiles.map(function (f) {
+                    if (typeof f === 'string') return f;
+                    return String((f && (f.name || f.path)) || '');
+                }).filter(Boolean);
+                const _hAutoFilePrompt = role === 'user'
+                    && _isAutoFilePromptContent(content, _hFileNames);
                 bodyHtml = mediaHtml + (_hAutoFilePrompt ? '' : escapeHtml(content));
             }
             const dataContent = role === 'user' ? ` data-content="${escapeAttr(content)}"` : '';
@@ -3194,32 +3346,63 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
+        // 无文字时用文件名兜底生成一段提示（共用；多文件用「这些文件」文案）
+        function _autoFilePromptText(fileNames) {
+            const names = (fileNames || []).map(function (n) { return String(n || ''); })
+                .filter(Boolean);
+            if (!names.length) return '';
+            if (names.length === 1) return '请查看并处理这个文件：' + names[0];
+            return '请查看并处理这些文件：' + names.join('、');
+        }
+
+        // 判断一条 user 消息正文是否就是自动提示语（基于 files 列表精确匹配，
+        // 单/多文件均能命中；隐藏逻辑不再依赖单槽 fileName）
+        function _isAutoFilePromptContent(content, fileNames) {
+            const names = (fileNames || []).map(function (n) { return String(n || ''); })
+                .filter(Boolean);
+            if (!names.length) return false;
+            const text = String(content || '');
+            const auto = _autoFilePromptText(names);
+            if (auto && text === auto) return true;
+            if (names.length === 1 && text === '请查看并处理这个文件：' + names[0]) return true;
+            return false;
+        }
+
+        function _composerMessageContent(content) {
+            const typed = String(content || '').trim();
+            if (typed) return typed;
+            const fileNames = pendingAttachments
+                .filter(function (it) { return it.kind === 'file' && it.name; })
+                .map(function (it) { return it.name; });
+            return _autoFilePromptText(fileNames);
+        }
+
         // WebSocket 发送消息（使用持久连接）
         async function sendMessageWS() {
-            // 图片直传还在进行：等它结束，避免发出空路径
-            if (imageUploadPromise) {
-                try { await imageUploadPromise; } catch (e) {}
-            }
+            // 附件直传还在进行：等全部结束，避免发出空路径
+            await waitForPendingUploads();
             const input = document.getElementById('inputField');
             const content = input.value.trim();
 
-            if ((!content && !selectedImageBase64 && !selectedImagePath && !selectedFilePath) || isStreaming) return;
+            if ((!content && !pendingAttachments.length) || isStreaming) return;
+            if (_hasFailedAttachments()) {
+                showComposerHint('有附件上传失败，请移除后重试');
+                return;
+            }
 
             // 如果有文件但没有文字，自动添加提示
-            const msgContent = (!content && selectedFilePath) ? '请查看并处理这个文件：' + selectedFileName : content;
+            const msgContent = _composerMessageContent(content);
+            const chatPayload = buildChatPayload(msgContent);
 
             // 清空输入
             input.value = '';
             input.style.height = 'auto';
             stickToBottom = true;
 
-            // 显示用户消息（气泡预览用本地 base64）
-            appendMessage('user', msgContent, false, selectedImageBase64, selectedFileName);
-
-            const imageData = selectedImagePath || selectedImageBase64;
-            const fileDataPath = selectedFilePath;
-            const fileDataName = selectedFileName;
-            clearSelectedImage();
+            // 显示用户消息（气泡：多图缩略图 + 多文件名）
+            appendMessage('user', msgContent, false, null, null,
+                chatPayload.previewImages, chatPayload.previewFiles);
+            clearPendingAttachments();
 
             // 显示 AI 消息占位
             const aiMessageEl = appendMessage('assistant', '', true);
@@ -3232,9 +3415,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 agentHash: AGENT_HASH,
                 sessionId: currentSessionId,
                 content: msgContent,
-                imageUrl: imageData,
-                filePath: fileDataPath,
-                fileName: fileDataName,
+                images: chatPayload.images,
+                files: chatPayload.files,
                 transport: 'ws',
                 ..._modelTurnFields()
             }) : null;
@@ -3519,9 +3701,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             const sent = ConnectionManager.send({
                 content: msgContent,
                 session_id: currentSessionId,
-                image_url: imageData,
-                file_path: fileDataPath,
-                file_name: fileDataName,
+                images: chatPayload.images,
+                files: chatPayload.files,
                 // 稳定意图 ID（后端 WS 端点目前忽略；保留给后续接线，重试仍复用）
                 client_request_id: wsTurn ? wsTurn.client_request_id : undefined
             });
@@ -4570,7 +4751,14 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             const container = document.getElementById('messagesContainer');
             container.innerHTML = '';
             lastDateKey = '';
-            appendMessage('user', pending.content || '', false, pending.image_url || null, pending.file_name || null);
+            const _recImages = Array.isArray(pending.images)
+                ? pending.images : (pending.image_url ? [pending.image_url] : []);
+            const _recFiles = Array.isArray(pending.files)
+                ? pending.files.map(function (f) {
+                    return f && (f.name || f.path) ? String(f.name || f.path) : '';
+                }).filter(Boolean)
+                : (pending.file_path ? [pending.file_name || pending.file_path] : []);
+            appendMessage('user', pending.content || '', false, null, null, _recImages, _recFiles);
             const aiMessageEl = appendMessage('assistant', pending.partial || '', true);
             setStreaming(true);
             try {
@@ -4701,11 +4889,16 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
         // 入队（同一内容不重复入队：输入框被保留时连点发送不会变成两条）
         function queueOfflineTurn(turn, aiEl) {
+            const turnPayload = {
+                images: Array.isArray(turn.images) ? turn.images : (turn.image_url ? [turn.image_url] : []),
+                files: Array.isArray(turn.files)
+                    ? turn.files
+                    : (turn.file_path ? [{ path: turn.file_path, name: turn.file_name || turn.file_path }] : [])
+            };
             const dup = offlineOutbox.some(function (it) {
                 return !it.failed
                     && it.turn.content === turn.content
-                    && (it.turn.image_url || null) === (turn.image_url || null)
-                    && (it.turn.file_path || null) === (turn.file_path || null);
+                    && _sameTurnAttachments(it.turn, turnPayload);
             });
             if (dup) {
                 renderOutboxNotice();
@@ -4765,8 +4958,9 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     }
                     if (!item.firstAttemptAt) item.firstAttemptAt = Date.now();
                     if (!item.aiEl) {
-                        appendMessage('user', item.turn.content || '', false,
-                            item.turn.image_url || null, item.turn.file_name || null);
+                        const _turnBubble = _turnBubbleMedia(item.turn);
+                        appendMessage('user', item.turn.content || '', false, null, null,
+                            _turnBubble.images, _turnBubble.files);
                         item.aiEl = appendMessage('assistant', '', true);
                     }
                     let result = null;
@@ -4867,17 +5061,50 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         });
 
         // 断网入队的一轮：素材（文字/图片/文件）取自当前输入区，ID 只生成一次
-        function beginOfflineTurn(content) {
+        function beginOfflineTurn(content, chatPayload) {
+            const payload = chatPayload || buildChatPayload(content);
             return DURABLE_RUN.begin({
                 agentHash: AGENT_HASH,
                 sessionId: currentSessionId,
                 content: content || '',
-                imageUrl: selectedImagePath || selectedImageBase64,
-                filePath: selectedFilePath,
-                fileName: selectedFileName,
+                images: payload.images,
+                files: payload.files,
                 transport: 'sse',
                 ..._modelTurnFields()
             });
+        }
+
+        // 从 turn 推导气泡展示用的附件（兼容旧持久化 turn 的单槽字段）
+        function _turnBubbleMedia(turn) {
+            const images = [];
+            if (turn && Array.isArray(turn.images)) {
+                turn.images.forEach(function (u) { if (u) images.push(String(u)); });
+            } else if (turn && turn.image_url) {
+                images.push(String(turn.image_url));
+            }
+            const files = [];
+            if (turn && Array.isArray(turn.files)) {
+                turn.files.forEach(function (f) {
+                    const name = f && typeof f === 'object' ? (f.name || f.path) : f;
+                    if (name) files.push(String(name));
+                });
+            } else if (turn && turn.file_path) {
+                files.push(String(turn.file_name || turn.file_path));
+            }
+            return { images: images, files: files };
+        }
+
+        // 判断离线队列里同内容的 turn 是否附件集合一致（避免重复入库）
+        function _sameTurnAttachments(turn, chatPayload) {
+            const prev = _turnBubbleMedia(turn);
+            const prevFiles = Array.isArray(turn && turn.files)
+                ? turn.files.map(function (f) {
+                    return f && typeof f === 'object' ? String(f.path || '') : String(f || '');
+                }).filter(Boolean)
+                : (turn && turn.file_path ? [String(turn.file_path)] : []);
+            const nextFiles = (chatPayload.files || []).map(function (f) { return String(f.path || ''); });
+            return JSON.stringify(prev.images) === JSON.stringify(chatPayload.images || [])
+                && JSON.stringify(prevFiles) === JSON.stringify(nextFiles);
         }
 
         // 发送消息
@@ -4886,25 +5113,29 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 return sendMessageWS();
             }
 
-            // 图片直传还在进行：等它结束，再决定传 VFS 路径还是回退 base64
-            if (imageUploadPromise) {
-                try { await imageUploadPromise; } catch (e) {}
-            }
+            // 附件直传还在进行：等全部结束，再决定传 VFS 路径还是回退 base64
+            await waitForPendingUploads();
 
             const input = document.getElementById('inputField');
             const content = input.value.trim();
 
-            console.log('[sendMessage] content:', content, 'image:', (selectedImagePath || selectedImageBase64) ? 'yes' : 'no', 'file:', selectedFileName, 'isStreaming:', isStreaming);
+            console.log('[sendMessage] content:', content, 'attachments:', pendingAttachments.length, 'isStreaming:', isStreaming);
 
             // U-7：空输入不能「点了没反应」。按钮已置灰；键盘回车 / 程序化调用
             // 走到这里时给一条明确提示，绝不静默返回。
-            if ((!content && !selectedImageBase64 && !selectedImagePath && !selectedFilePath) || isStreaming) {
+            if ((!content && !pendingAttachments.length) || isStreaming) {
                 if (!isStreaming) showComposerHint('请输入内容');
+                return;
+            }
+            if (_hasFailedAttachments()) {
+                showComposerHint('有附件上传失败，请移除后重试');
                 return;
             }
 
             // 如果有文件但没有文字，自动添加提示
-            const msgContent = (!content && selectedFilePath) ? '请查看并处理这个文件：' + selectedFileName : content;
+            const msgContent = _composerMessageContent(content);
+            // 共用 payload 构造（与 WS / 离线 outbox 同源，绝不各写一份）
+            const sendPayload = buildChatPayload(msgContent);
 
             // N-1：断网时绝不再「静默排队」——
             // 旧实现把待发消息塞进内存单槽 `_pendingSend`（后来者覆盖前者，刷新即丢），
@@ -4914,21 +5145,19 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     showError('页面组件未加载完整，请刷新后重试');
                     return;
                 }
-                const offlineTurn = beginOfflineTurn(msgContent);
+                const offlineTurn = beginOfflineTurn(msgContent, sendPayload);
                 queueOfflineTurn(offlineTurn);
-                // 不清空输入框 / 不清空已选图片：用户能看见「这条还没发出去」，
+                // 不清空输入框 / 不清空待发附件：用户能看见「这条还没发出去」，
                 // 也能在恢复后确认内容（队列本身已持久化，刷新不丢）。
                 return;
             }
 
             // N-1：同一条内容还在补发队列里时，先触发补发而不是再发一遍；
             // 否则即时发送 + 队列补发会让同一条消息入库两次。
-            const _effectiveImageUrl = selectedImagePath || selectedImageBase64 || null;
             const duplicateQueued = offlineOutbox.some(function (it) {
                 return !it.failed
                     && String((it.turn && it.turn.content) || '').trim() === msgContent.trim()
-                    && (it.turn.image_url || null) === _effectiveImageUrl
-                    && (it.turn.file_path || null) === (selectedFilePath || null);
+                    && _sameTurnAttachments(it.turn, sendPayload);
             });
             if (duplicateQueued) {
                 showComposerHint('该消息正在补发，请稍候');
@@ -4941,17 +5170,13 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             input.style.height = 'auto';
             updateSendButtonState();
 
-            // 显示用户消息（如果有图片，显示图片预览）；发送时回到底部，此后流式期间视图固定
+            // 显示用户消息（多图缩略图 + 多文件名）；发送时回到底部，此后流式期间视图固定
             stickToBottom = true;
-            const userMessageEl = appendMessage('user', msgContent, false, selectedImageBase64, selectedFileName);
+            const userMessageEl = appendMessage('user', msgContent, false, null, null,
+                sendPayload.previewImages, sendPayload.previewFiles);
 
-            // 保存数据用于发送（优先 VFS 路径，离线队列也因此更小）
-            const imageData = selectedImagePath || selectedImageBase64;
-            const fileDataPath = selectedFilePath;
-            const fileDataName = selectedFileName;
-
-            // 清除选中的图片/文件
-            clearSelectedImage();
+            // 清除待发送附件
+            clearPendingAttachments();
 
             // 显示 AI 消息占位
             const aiMessageEl = appendMessage('assistant', '', true);
@@ -4972,9 +5197,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 agentHash: AGENT_HASH,
                 sessionId: currentSessionId,
                 content: msgContent || '',
-                imageUrl: imageData,
-                filePath: fileDataPath,
-                fileName: fileDataName,
+                images: sendPayload.images,
+                files: sendPayload.files,
                 transport: 'sse',
                 ..._modelTurnFields()
             });
@@ -5006,8 +5230,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
-        // 追加消息
-        function appendMessage(role, content, withCursor = false, imageUrl = null, fileName = null) {
+        // 追加消息（支持多图 + 多文件名；旧单槽参数保留兼容）
+        function appendMessage(role, content, withCursor = false, imageUrl = null, fileName = null, images = null, files = null) {
             const container = document.getElementById('messagesContainer');
             const now = new Date();
             const dt = parseMessageTime(now) || now;
@@ -5023,22 +5247,38 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 el.dataset.content = String(content == null ? '' : content);
             }
 
+            const bubbleImages = [];
+            if (role === 'user') {
+                if (Array.isArray(images)) {
+                    images.forEach(function (u) { if (u) bubbleImages.push(String(u)); });
+                } else if (imageUrl) {
+                    bubbleImages.push(String(imageUrl));
+                }
+            }
+            const bubbleFiles = [];
+            if (role === 'user') {
+                if (Array.isArray(files)) {
+                    files.forEach(function (n) { if (n) bubbleFiles.push(String(n)); });
+                } else if (fileName) {
+                    bubbleFiles.push(String(fileName));
+                }
+            }
+
             let messageContent = '';
 
-            // 如果是用户消息且有图片，显示图片预览
+            // 用户消息：多图缩略图 + 多文件名（与历史渲染同一套 .message-image / .message-file 样式）
             // T16：src 不做字符串拼接（data URL 里有引号/分号），先占位，插入 DOM 后用属性赋值
-            const hasUserImage = !!(role === 'user' && imageUrl);
-            if (hasUserImage) {
+            bubbleImages.forEach(function () {
                 messageContent += '<div class="message-image"><img alt="发送的图片"></div>';
-            }
-            // 如果是用户消息且有文件名（非图片文件）
-            if (role === 'user' && fileName) {
-                messageContent += `<div class="message-file">${escapeHtml(fileName)}</div>`;
-            }
+            });
+            bubbleFiles.forEach(function (name) {
+                messageContent += `<div class="message-file">${escapeHtml(name)}</div>`;
+            });
 
-            // 添加文本内容（仅上传文件的自动提示语不再重复显示成一段话）
-            const _isAutoFilePrompt = role === 'user' && fileName
-                && String(content || '') === '请查看并处理这个文件：' + fileName;
+            // 添加文本内容（仅上传文件的自动提示语不再重复显示成一段话；
+            // 按 files 列表匹配，单/多文件均适用）
+            const _isAutoFilePrompt = role === 'user'
+                && _isAutoFilePromptContent(content, bubbleFiles);
             if (!_isAutoFilePrompt) {
                 messageContent += (role === 'assistant' ? renderMarkdown(content) : escapeHtml(content));
             }
@@ -5054,11 +5294,18 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 + `<div class="bubble">${messageContent}</div>`
                 + `<div class="msg-time">${escapeHtml(formatHHMM(dt))}</div></div>`;
 
-            if (hasUserImage) {
-                const img = el.querySelector('.message-image img');
-                // 只接受本地上传产生的 data:image / blob: / http(s)，其余不加载
-                if (img && /^(?:data:image\/|blob:|https?:\/\/)/i.test(String(imageUrl))) {
-                    img.src = imageUrl;
+            if (bubbleImages.length) {
+                const imgEls = (el.querySelectorAll ? el.querySelectorAll('.message-image img') : []) || [];
+                const list = imgEls.length ? Array.prototype.slice.call(imgEls) : [];
+                for (let i = 0; i < bubbleImages.length; i++) {
+                    const src = _bubbleImageSrc(bubbleImages[i]);
+                    const img = list[i];
+                    if (img && src) img.src = src;
+                }
+                if (!list.length) {
+                    const img = el.querySelector('.message-image img');
+                    const src = _bubbleImageSrc(bubbleImages[0]);
+                    if (img && src) img.src = src;
                 }
             }
 
@@ -5067,6 +5314,16 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
 
             scrollToBottom();
             return el;
+        }
+
+        // 气泡图片 src：接受 data:image / blob / http(s) 与 VFS 路径（走 /api/file/raw）
+        function _bubbleImageSrc(raw) {
+            const url = String(raw || '');
+            if (/^(?:data:image\/|blob:|https?:\/\/)/i.test(url)) return url;
+            if (/^\/?(workspace\/|api\/)/.test(url)) {
+                return '/api/file/raw?path=' + encodeURIComponent(url.replace(/^\/+/, ''));
+            }
+            return '';
         }
 
         // 更新消息内容
@@ -5172,9 +5429,13 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 sentTurns.delete(oldest);
             }
             sentTurns.set(turn.client_request_id, turn);
-            // 本机轮次索引：只索引无附件的轮次（保留原意图 ID 供回溯）
+            // 刷新后仍要能重新生成：只索引无附件的轮次（payload 才能原样重放，
+            // 否则同 ID 异 payload 会被服务端 409 拒绝）
+            const hasAttachments = (Array.isArray(turn.images) && turn.images.length > 0)
+                || (Array.isArray(turn.files) && turn.files.length > 0)
+                || !!turn.image_url || !!turn.file_path;
             if (DURABLE_RUN && typeof DURABLE_RUN.rememberTurnId === 'function'
-                    && !turn.image_url && !turn.file_path) {
+                    && !hasAttachments) {
                 DURABLE_RUN.rememberTurnId(
                     AGENT_HASH, turn.session_id || currentSessionId,
                     turn.content, turn.client_request_id
@@ -5441,11 +5702,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             el.classList.add('has-actions');
         }
 
-        // U-7：空输入反馈 —— 无文字/图片/文件时发送键置灰；键盘路径给轻提示。
+        // U-7：空输入反馈 —— 无文字/附件时发送键置灰；键盘路径给轻提示。
         function hasComposerContent() {
             const input = document.getElementById('inputField');
             const text = input ? String(input.value || '').trim() : '';
-            return !!(text || selectedImageBase64 || selectedImagePath || selectedFilePath);
+            return !!(text || pendingAttachments.length > 0);
         }
 
         function updateSendButtonState() {

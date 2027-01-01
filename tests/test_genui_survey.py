@@ -167,12 +167,14 @@ class TestSurveyChatService:
     def test_apply_ui_survey_no_verdict(self, picked):
         spec = _normalized_survey()
         svc = _make_chat_service_min()
-        out = svc._apply_ui_to_content(
-            "欢迎语", spec,
+        reminder = svc._ui_reminder_message(
+            spec,
             {"picked": picked, "submitted": True, "correct": None, "at": "x"},
         )
-        assert "欢迎语" in out
-        assert "[卡片状态] 用户选择：高二" in out
+        assert reminder["role"] == "system"
+        out = reminder["content"]
+        assert spec["fallback"] in out
+        assert "用户选择：高二" in out
         assert "正确" not in out
         assert "错误" not in out
 
@@ -187,10 +189,11 @@ class TestSurveyChatService:
         norm["id"] = "u_x"
         norm["fallback"] = fallback_text(norm)
         svc = _make_chat_service_min()
-        out = svc._apply_ui_to_content(
-            "", norm, {"picked": "g2", "submitted": True, "correct": None},
+        reminder = svc._ui_reminder_message(
+            norm, {"picked": "g2", "submitted": True, "correct": None},
         )
-        assert "[卡片状态] 用户选择：高二" in out
+        out = reminder["content"]
+        assert "用户选择：高二" in out
         assert "正确" not in out and "错误" not in out
 
     def test_ui_picked_is_correct_survey_returns_none(self):
@@ -218,10 +221,10 @@ class TestSurveyChatService:
         norm["id"] = "u_ans"
         norm["fallback"] = fallback_text(norm)
         svc = _make_chat_service_min()
-        out = svc._apply_ui_to_content(
-            "", norm, {"picked": "B", "submitted": True, "correct": True},
+        reminder = svc._ui_reminder_message(
+            norm, {"picked": "B", "submitted": True, "correct": True},
         )
-        assert "[卡片状态] 用户选择：B（回答正确）" in out
+        assert "用户选择：B（回答正确）" in reminder["content"]
 
 
 # ──────────────────────────────────────────────────────────────
