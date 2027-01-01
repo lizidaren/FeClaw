@@ -70,7 +70,8 @@ needs_node = pytest.mark.skipif(not shutil.which("node"), reason="需要 node")
 class TestChatTemplateContract:
     def test_template_loads_durable_run_client(self):
         text = _read(TEMPLATE)
-        assert '<script src="/static/js/chat-durable-run.js"></script>' in text
+        import re as _re
+        assert _re.search(r'<script src="/static/js/chat-durable-run\.js(\?v=[^"]+)?"></script>', text)
         # 必须在内联聊天脚本之前加载（DURABLE_RUN 依赖它）
         assert text.index("chat-durable-run.js") < text.index("async function sendMessage()")
 

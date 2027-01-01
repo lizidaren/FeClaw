@@ -161,6 +161,7 @@ global.sessionStorage = fakeStorage;
 const durable = require(modulePath);
 
 const streamRequests = [];
+const regenObservations = [];
 function sseResponse(events) {
     const text = events.map(function (e) {
         return 'event: ' + e.type + '\ndata: ' + JSON.stringify(e.data) + '\n\n';
@@ -213,6 +214,21 @@ function fakeFetch(url, init) {
         // 真正的「重新生成」：带 regenerate=true 的新一轮请求由服务端重新调用
         // 模型（新 run），流式返回新的回答（不再是旧 run 的终态快照）。
         if (body.regenerate === true) {
+            // 记录点击 regenerate 时（新气泡已 append、旧气泡尚未移除）的 DOM 状态
+            const _allMsgs = collectClass(byId.messagesContainer, 'message', []);
+            regenObservations.push({
+                assistantCount: _allMsgs.filter(function (el) { return hasClass(el, 'assistant'); }).length,
+                assistantHtml: _allMsgs.filter(function (el) { return hasClass(el, 'assistant'); })
+                    .map(function (el) { return String(el.innerHTML || ''); })
+            });
+            if (scenario === 'regenerate-fail' || scenario === 'trailing-user-fail') {
+                return Promise.resolve(sseResponse([
+                    { type: 'accepted', data: { run_id: 'run-regenfail', session_id: 'sess-1', state: 'running', client_request_id: body.client_request_id } },
+                    { type: 'token', data: { content: '半截' } },
+                    { type: 'error', data: { code: 'LLM_ERROR', message: '模型调用失败', outcome: 'failed', error_code: 'llm_error', retryable: true, history_persisted: false } },
+                    { type: 'done', data: { session_id: 'sess-1', run_id: 'run-regenfail', outcome: 'failed', error_code: 'llm_error', retryable: true, history_persisted: false, usage: {} } }
+                ]));
+            }
             return Promise.resolve(sseResponse([
                 { type: 'accepted', data: { run_id: 'run-regen9876', session_id: 'sess-1', state: 'running', client_request_id: body.client_request_id } },
                 { type: 'token', data: { content: '重新' } },
@@ -343,10 +359,124 @@ function assert(cond, msg) {
         const assistants = roleEls('assistant');
         result.lastAssistantHtml = assistants.length
             ? String(assistants[assistants.length - 1].innerHTML || '') : '';
+        result.regenObservation = regenObservations.length ? regenObservations[0] : null;
         result.pipelineStepsAfter = collectClass(byId.messagesContainer, 'pipeline-step', []).length;
         const statuses = collectClass(byId.messagesContainer, 'delivery-status', []);
         result.deliveryStatus = statuses.length ? String(statuses[0].textContent || '') : '';
         result.pendingTurn = store['feclaw_pending_turn_v1:testagent'] || null;
+        result.ok = true;
+        console.log(JSON.stringify(result));
+        return;
+    }
+
+    // 重新生成失败：旧答案保留、新的失败气泡移除、showError 提示、可再次重试
+    if (scenario === 'regenerate-fail') {
+        byId.inputField.value = '你好';
+        await ctx.sendMessage();
+        function messageEls() { return collectClass(byId.messagesContainer, 'message', []); }
+        function roleEls(role) {
+            return messageEls().filter(function (el) { return hasClass(el, role); });
+        }
+        result.assistantBubblesBefore = roleEls('assistant').length;
+        result.userBubblesBefore = roleEls('user').length;
+        const oldAssistant = roleEls('assistant')[0];
+        result.oldAssistantHtmlBefore = oldAssistant ? String(oldAssistant.innerHTML || '') : '';
+        const requestsBefore = streamRequests.length;
+        await ctx.regenerateLast();
+        result.regenerateRequests = streamRequests.length - requestsBefore;
+        result.regenObservation = regenObservations.length ? regenObservations[0] : null;
+        result.assistantBubblesAfter = roleEls('assistant').length;
+        result.userBubblesAfter = roleEls('user').length;
+        const assistants = roleEls('assistant');
+        result.lastAssistantHtml = assistants.length
+            ? String(assistants[assistants.length - 1].innerHTML || '') : '';
+        result.errorTexts = collectClass(byId.messagesContainer, 'error-message', []).map(function (el) {
+            return String(el.textContent || '');
+        });
+        // 失败后用户仍可再点一次重新生成
+        await ctx.regenerateLast();
+        result.regenerateRequestsAfterRetry = streamRequests.length - requestsBefore;
+        result.assistantBubblesAfterRetry = roleEls('assistant').length;
+        result.ok = true;
+        console.log(JSON.stringify(result));
+        return;
+    }
+
+    // 最后一条是 user（无 assistant 回复）：出现「重新生成回答」入口，点击可恢复生成
+    if (scenario === 'trailing-user') {
+        const container = byId.messagesContainer;
+        const userEl = document.createElement('div');
+        userEl.className = 'message user';
+        userEl.dataset.content = '历史消息';
+        userEl.textContent = '历史消息';
+        container.appendChild(userEl);
+        ctx._ensureLastUserRegenerateAffordance(container);
+        function affordanceBtns() {
+            return collectClass(container, 'msg-action-btn', []).filter(function (b) {
+                return /重新生成回答/.test(String(b.textContent || ''));
+            });
+        }
+        result.affordanceCount = affordanceBtns().length;
+        // 幂等：重复调用不重复添加
+        ctx._ensureLastUserRegenerateAffordance(container);
+        result.affordanceCountAfterRepeat = affordanceBtns().length;
+        result.affordanceText = affordanceBtns().length ? String(affordanceBtns()[0].textContent || '') : '';
+        // 点击入口 → 调用 regenerateLast 发起真实新一轮
+        const btn = affordanceBtns()[0];
+        const requestsBefore = streamRequests.length;
+        result.clickHandler = !!(btn && btn._listeners && btn._listeners.click && btn._listeners.click[0]);
+        if (btn) await btn._listeners.click[0]();
+        result.regenerateRequests = streamRequests.length - requestsBefore;
+        result.userBubblesAfter = collectClass(container, 'message', []).filter(function (el) {
+            return hasClass(el, 'user');
+        }).length;
+        const assistants = collectClass(container, 'message', []).filter(function (el) {
+            return hasClass(el, 'assistant');
+        });
+        result.assistantBubblesAfter = assistants.length;
+        result.lastAssistantHtml = assistants.length
+            ? String(assistants[assistants.length - 1].innerHTML || '') : '';
+        result.affordanceCountAfterSuccess = affordanceBtns().length;
+        // 已有 assistant 回复时不再出现 user 侧入口
+        ctx._ensureLastUserRegenerateAffordance(container);
+        result.affordanceCountWithAssistant = affordanceBtns().length;
+        result.ok = true;
+        console.log(JSON.stringify(result));
+        return;
+    }
+
+    // 最后一条是 user，点重新生成但失败：新失败气泡移除、user 侧入口恢复、可再次点击
+    if (scenario === 'trailing-user-fail') {
+        const container = byId.messagesContainer;
+        const userEl = document.createElement('div');
+        userEl.className = 'message user';
+        userEl.dataset.content = '历史消息';
+        userEl.textContent = '历史消息';
+        container.appendChild(userEl);
+        function affordanceBtns() {
+            return collectClass(container, 'msg-action-btn', []).filter(function (b) {
+                return /重新生成回答/.test(String(b.textContent || ''));
+            });
+        }
+        const requestsBefore = streamRequests.length;
+        await ctx.regenerateLast();
+        result.regenerateRequests = streamRequests.length - requestsBefore;
+        result.regenObservation = regenObservations.length ? regenObservations[0] : null;
+        result.assistantBubblesAfter = collectClass(container, 'message', []).filter(function (el) {
+            return hasClass(el, 'assistant');
+        }).length;
+        result.userBubblesAfter = collectClass(container, 'message', []).filter(function (el) {
+            return hasClass(el, 'user');
+        }).length;
+        result.affordanceCountAfterFail = affordanceBtns().length;
+        result.affordanceText = affordanceBtns().length ? String(affordanceBtns()[0].textContent || '') : '';
+        result.errorTexts = collectClass(container, 'error-message', []).map(function (el) {
+            return String(el.textContent || '');
+        });
+        // 失败后入口可再次点击重试
+        const btn = affordanceBtns()[0];
+        if (btn) await btn._listeners.click[0]();
+        result.regenerateRequestsAfterRetry = streamRequests.length - requestsBefore;
         result.ok = true;
         console.log(JSON.stringify(result));
         return;

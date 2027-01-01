@@ -14,9 +14,9 @@ E2E recheck（8088 @ f1ee613，真实 Edge）实测的两个前端问题：
 * SSE 终态（done / error / 断流 / 用户停止）清理所有**未完成**的 pipeline 步骤；
   首个 token 到来时先让出「准备生成回答」这一步（与 WS 分支同语义）。已 done
   的搜索步骤是有效产物（带结果弹窗），保留。
-* 「重新生成」复用**原轮的 client_request_id** + 原 payload（无附件时），服务端
-  同 ID 幂等命中已有 run ⇒ 不新增 user 行；前端也不再追加 user 气泡。找不到
-  原始 ID（例如别人发的历史）时明确拒绝，绝不用新 ID 重发把 user 再写一遍。
+* 「重新生成」新 client_request_id + regenerate=true 发起真实新一轮（不新增
+  user 气泡）；点击时不预先移除旧 assistant 气泡，成功后才替换，失败保留旧答案；
+  最后一条是 user（无 assistant 回复）时给出「重新生成回答」可恢复入口。
 
 测试全部是 node 假 DOM（无 jsdom / 无网络 / 不连库）。**真实浏览器未验证**。
 """
@@ -122,9 +122,14 @@ class TestN5Regenerate:
         # 先红：修复前这里会变成 2（sendMessage 又追加了一个 user 气泡）
         assert out["userBubblesAfter"] == 1, out
 
-    def test_regenerate_replaces_old_assistant_bubble(self):
+    def test_regenerate_keeps_old_bubble_while_streaming_then_replaces(self):
         out = _run_harness("regenerate")
-        # 旧的 assistant 气泡被移除，只留新生成的一个
+        # 点击 regenerate 期间：旧气泡仍保留，新气泡追加流式渲染（不预先移除）
+        obs = out["regenObservation"]
+        assert obs is not None, out
+        assert obs["assistantCount"] == out["assistantBubblesBefore"] + 1, out
+        assert any("\u4f60\u597d" in h for h in obs["assistantHtml"]), out
+        # 成功后：旧的 assistant 气泡被移除，只留新生成的一个
         assert out["assistantBubblesAfter"] == out["assistantBubblesBefore"], out
         assert "\u91cd\u65b0\u751f\u6210" in out["lastAssistantHtml"], out
         assert "\u4f60\u597d" not in out["lastAssistantHtml"], out
@@ -138,10 +143,13 @@ class TestN5Regenerate:
         # 绝不能再把正文塞回输入框重发
         assert "sendMessage()" not in block
         assert "inputField').value = text" not in block
-        # 新 ID + regenerate=true 入口；点击时移除旧 assistant 气泡
+        # 新 ID + regenerate=true 入口
         assert "DURABLE_RUN.begin({" in block
         assert "regenerate: true" in block
-        assert "_removeTurnTailAfterUser(" in block
+        # 点击时**不预先移除**旧 assistant 气泡；先记录、成功后才替换
+        assert "_removeTurnTailAfterUser(" not in block
+        assert "_assistantElsAfterUser(" in block
+        assert "oldAssistantEls" in block
         # 不再复用旧 ID
         assert "DURABLE_RUN.reuse(" not in text
         # 轮次只在发送处生成一次 ID（普通发送），重新生成用另一处 begin
@@ -162,6 +170,73 @@ class TestN5Regenerate:
         assert out["regenerateBody"]["content"] == "\u5386\u53f2\u6d88\u606f", out
         assert out["assistantBubblesAfter"] == 1, out
         assert out["userBubblesAfter"] == 1, out
+
+
+# ======================================================================
+# 重新生成失败防丢 + 最后一条是 user 时的可恢复入口
+# ======================================================================
+
+@needs_node
+class TestRegenerateRobustness:
+    def test_failed_regenerate_keeps_old_answer_and_removes_failed_bubble(self):
+        out = _run_harness("regenerate-fail")
+        assert out["ok"] is True, out
+        # 点击期间旧气泡仍在（旧 + 新流式气泡）
+        obs = out["regenObservation"]
+        assert obs is not None, out
+        assert obs["assistantCount"] == out["assistantBubblesBefore"] + 1, out
+        # 失败后：新的失败气泡被移除，旧答案保留
+        assert out["assistantBubblesAfter"] == out["assistantBubblesBefore"], out
+        assert "\u4f60\u597d" in out["lastAssistantHtml"], out
+        assert "\u534a\u622a" not in out["lastAssistantHtml"], out
+        # 明确提示 + 可再次点重新生成
+        assert any("\u91cd\u65b0\u751f\u6210\u5931\u8d25" in t for t in out["errorTexts"]), out
+        assert out["regenerateRequests"] == 1, out
+        assert out["regenerateRequestsAfterRetry"] == 2, out
+        assert out["assistantBubblesAfterRetry"] == out["assistantBubblesBefore"], out
+
+    def test_trailing_user_shows_recoverable_regenerate_affordance(self):
+        out = _run_harness("trailing-user")
+        assert out["ok"] is True, out
+        # 最后一条是 user（无 assistant 回复）→ 出现「重新生成回答」按钮
+        assert out["affordanceCount"] == 1, out
+        # 幂等：重复调用不重复添加
+        assert out["affordanceCountAfterRepeat"] == 1, out
+        assert out["affordanceText"] == "\u91cd\u65b0\u751f\u6210\u56de\u7b54", out
+        # 点击后调用 regenerateLast 发起新一轮并成功替换
+        assert out["clickHandler"] is True, out
+        assert out["regenerateRequests"] == 1, out
+        assert out["userBubblesAfter"] == 1, out
+        assert out["assistantBubblesAfter"] == 1, out
+        assert "\u91cd\u65b0\u751f\u6210" in out["lastAssistantHtml"], out
+        # 已有正常 assistant 回复时不再出现 user 侧入口（不重复两个入口）
+        assert out["affordanceCountAfterSuccess"] == 0, out
+        assert out["affordanceCountWithAssistant"] == 0, out
+
+    def test_trailing_user_failed_regenerate_restores_affordance(self):
+        out = _run_harness("trailing-user-fail")
+        assert out["ok"] is True, out
+        # 失败后新的失败气泡被移除，最后仍是 user → 入口恢复
+        assert out["assistantBubblesAfter"] == 0, out
+        assert out["userBubblesAfter"] == 1, out
+        assert out["affordanceCountAfterFail"] == 1, out
+        assert out["affordanceText"] == "\u91cd\u65b0\u751f\u6210\u56de\u7b54", out
+        assert any("\u91cd\u65b0\u751f\u6210\u5931\u8d25" in t for t in out["errorTexts"]), out
+        # 用户可再次点击重新生成
+        assert out["regenerateRequests"] == 1, out
+        assert out["regenerateRequestsAfterRetry"] == 2, out
+
+    def test_affordance_wired_into_lifecycle_points(self):
+        text = _read(TEMPLATE)
+        assert "function _ensureLastUserRegenerateAffordance(" in text
+        render = _function_block(text, "function renderMessages(messages, fallbackTimestamp)")
+        assert "_ensureLastUserRegenerateAffordance(" in render
+        stream = _function_block(text, "async function streamChatTurn(turn, aiMessageEl)")
+        assert "_ensureLastUserRegenerateAffordance(" in stream
+        regen = _function_block(text, "async function regenerateLast()")
+        assert "_ensureLastUserRegenerateAffordance(" in regen
+        send = _function_block(text, "async function sendMessage()")
+        assert "_ensureLastUserRegenerateAffordance(" in send
 
 
 # ======================================================================

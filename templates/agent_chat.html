@@ -3114,6 +3114,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             const asstMsgs = container.querySelectorAll('.message.assistant');
             const canRegenerate = !!DURABLE_RUN && !!_lastUserMessageEl(container);
             asstMsgs.forEach((el, idx) => finalizeMessage(el, idx === asstMsgs.length - 1 && canRegenerate));
+            // 历史渲染完成后：最后一条是 user（无 assistant 回复）时给出可恢复入口
+            _ensureLastUserRegenerateAffordance(container);
 
             scrollToBottom();
             // 历史里的图片/公式/字体在渲染后才撑高版面：贴底状态下补几次对齐，
@@ -3418,6 +3420,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 renderDeliveryStatus(aiMessageEl, msg, streamIncomplete);
                 removeCursor(aiMessageEl);
                 finalizeMessage(aiMessageEl, true);
+                _ensureLastUserRegenerateAffordance(document.getElementById('messagesContainer'));
                 loadSessions();
                 _clearTurn(wsTurn);
                 cleanup();
@@ -3436,6 +3439,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 removeCursor(aiMessageEl);
                 finalizeMessage(aiMessageEl, true);
                 setStreaming(false);
+                _ensureLastUserRegenerateAffordance(document.getElementById('messagesContainer'));
                 // WS 端点没有 run 可恢复：重放会重复执行，因此直接清理 pending
                 _clearTurn(wsTurn);
             };
@@ -4479,6 +4483,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             if (!terminal && lastError) {
                 console.warn('[sendMessage] 本轮未完成：', lastError.message || lastError);
             }
+            // 终态刷新：消息列表有变化后重算「最后一条 user 可重新生成」入口
+            _ensureLastUserRegenerateAffordance(document.getElementById('messagesContainer'));
             return {
                 doneData: doneData,
                 runId: runId,
@@ -4522,6 +4528,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 currentTurn = null;
                 recoveringTurn = false;
                 if (currentSessionId) loadSessions();
+                _ensureLastUserRegenerateAffordance(document.getElementById('messagesContainer'));
             }
             return true;
         }
@@ -4933,6 +4940,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 setStreaming(false);
                 if (currentTurn === turn) currentTurn = null;
                 loadSessions();
+                _ensureLastUserRegenerateAffordance(document.getElementById('messagesContainer'));
                 // N-1：本轮结束后如果还有断网排队消息且已恢复联网，继续按序补发
                 if (offlineOutbox.length && isOnline()) flushOfflineOutbox();
             }
@@ -5137,8 +5145,114 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             }
         }
 
+        // 记录「最后一条 user 之后」已有的旧 assistant 元素（不预先移除）。
+        function _assistantElsAfterUser(container, userEl) {
+            const out = [];
+            if (!container || !userEl) return out;
+            const all = Array.prototype.slice.call(container.children || []);
+            const idx = all.indexOf(userEl);
+            if (idx < 0) return out;
+            for (let i = idx + 1; i < all.length; i++) {
+                const el = all[i];
+                if (el && el.classList && el.classList.contains('message')
+                        && el.classList.contains('assistant')) {
+                    out.push(el);
+                }
+            }
+            return out;
+        }
+
+        // 从容器/父节点摘除元素（兼容桩 DOM 的 remove() 只处理顶层节点）。
+        function _detachElement(container, el) {
+            if (!el) return;
+            if (container && container.children) {
+                const kids = container.children;
+                const idx = Array.prototype.indexOf.call(kids, el);
+                if (idx >= 0) {
+                    if (typeof kids.splice === 'function') kids.splice(idx, 1);
+                    else if (el.parentNode && typeof el.parentNode.removeChild === 'function') {
+                        el.parentNode.removeChild(el);
+                    }
+                    return;
+                }
+                for (let i = 0; i < kids.length; i++) {
+                    const sub = kids[i] && kids[i].children;
+                    if (!sub || typeof sub.splice !== 'function') continue;
+                    const sidx = Array.prototype.indexOf.call(sub, el);
+                    if (sidx >= 0) { sub.splice(sidx, 1); return; }
+                }
+            }
+            if (typeof el.remove === 'function') {
+                try { el.remove(); } catch (e) {}
+            }
+        }
+
+        // 可恢复入口：聊天区最后一条 message 是 user（最后一条 user 之后没有
+        // 任何 assistant 回复）时，在该 user 气泡上给出「重新生成回答」按钮。
+        // 已有正常 assistant 回复时移除该入口，避免与 assistant 的「重新生成」重复。
+        let _lastUserRegenBar = null;
+        function _removeLastUserRegenAffordance(container) {
+            const root = container || document.getElementById('messagesContainer');
+            if (!root) return;
+            const bars = [];
+            if (typeof root.querySelectorAll === 'function') {
+                const found = root.querySelectorAll('.last-user-regen');
+                for (let i = 0; i < found.length; i++) bars.push(found[i]);
+            }
+            if (_lastUserRegenBar) bars.push(_lastUserRegenBar);
+            bars.forEach(function (bar) {
+                if (!bar) return;
+                try { _detachElement(root, bar); } catch (e) {}
+                if (typeof bar.remove === 'function') {
+                    try { bar.remove(); } catch (e) {}
+                }
+            });
+            _lastUserRegenBar = null;
+        }
+
+        function _ensureLastUserRegenerateAffordance(container) {
+            const root = container || document.getElementById('messagesContainer');
+            if (!root) return;
+            _removeLastUserRegenAffordance(root);
+            if (!DURABLE_RUN) return;
+            const all = root.children || [];
+            let lastMsg = null;
+            for (let i = all.length - 1; i >= 0; i--) {
+                const el = all[i];
+                if (el && el.classList && el.classList.contains('message')) {
+                    lastMsg = el;
+                    break;
+                }
+            }
+            if (!lastMsg || !lastMsg.classList.contains('user')) return;
+            const bar = document.createElement('div');
+            bar.className = 'msg-actions last-user-regen';
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'msg-action-btn';
+            btn.textContent = '重新生成回答';
+            btn.setAttribute('aria-label', '重新生成回答');
+            btn.addEventListener('click', regenerateLast);
+            bar.appendChild(btn);
+            lastMsg.appendChild(bar);
+            _lastUserRegenBar = bar;
+        }
+
+        // 重新生成结果是否成功：streamChatTurn 正常返回、拿到终止 DONE 且无失败
+        // outcome（兼容旧服务端缺字段）。
+        function _regenerateResultSucceeded(result) {
+            if (!result || result.stoppedByUser || result.incomplete) return false;
+            const d = result.doneData;
+            if (!d) return false;
+            const outcome = (typeof d.outcome === 'string') ? d.outcome : null;
+            if (outcome !== null && outcome !== 'succeeded') return false;
+            if (d.history_persisted === false) return false;
+            return true;
+        }
+
         // 重新生成：新 client_request_id + regenerate=true 发起真实新一轮
-        // （不新增 user 气泡；移除旧 assistant 气泡后流式渲染新回答）。
+        // （不新增 user 气泡）。点击时**不移除**旧 assistant 气泡；
+        // 成功后再用新回答替换旧气泡，失败则移除新的失败气泡并保留旧答案。
         async function regenerateLast() {
             if (isStreaming) return;
             const container = document.getElementById('messagesContainer');
@@ -5153,8 +5267,8 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 showError('无法重新生成：找不到这一轮的用户消息内容');
                 return;
             }
-            // 先移除最后一条 user 之后的旧 assistant 气泡，避免重复气泡
-            _removeTurnTailAfterUser(container, userEl);
+            // 记录旧 assistant 气泡（保留在页面上，成功后才替换）
+            const oldAssistantEls = _assistantElsAfterUser(container, userEl);
             const turn = DURABLE_RUN.begin({
                 agentHash: AGENT_HASH,
                 sessionId: currentSessionId,
@@ -5166,19 +5280,31 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             _persistTurn(turn);
             _rememberSentTurn(turn, userEl);
             const aiMessageEl = appendMessage('assistant', '', true);
+            _ensureLastUserRegenerateAffordance(container);
             setStreaming(true);
             currentTurn = turn;
             try {
-                await streamChatTurn(turn, aiMessageEl);
+                const result = await streamChatTurn(turn, aiMessageEl);
+                if (_regenerateResultSucceeded(result)) {
+                    // 成功：新回答替换旧 assistant 气泡（保持新气泡在末尾）
+                    oldAssistantEls.forEach(function (el) {
+                        _detachElement(container, el);
+                    });
+                } else {
+                    // 失败/取消/中断：移除新的失败气泡，旧答案保留
+                    console.warn('重新生成未成功，保留旧回答');
+                    showError('重新生成失败，请重试');
+                    _detachElement(container, aiMessageEl);
+                }
             } catch (error) {
                 console.error('重新生成失败:', error);
                 showError('重新生成失败，请重试');
-                removeCursor(aiMessageEl);
-                finalizeMessage(aiMessageEl, true);
+                _detachElement(container, aiMessageEl);
             } finally {
                 setStreaming(false);
                 if (currentTurn === turn) currentTurn = null;
                 loadSessions();
+                _ensureLastUserRegenerateAffordance(container);
             }
         }
 

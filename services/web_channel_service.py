@@ -589,13 +589,9 @@ class WebChannelService:
                     "重新生成失败：内容与会话最后一条用户消息不一致",
                 )
                 return
-            # 删除「最后一条 user 之后」的所有消息（旧的部分 assistant 回答等）
-            _trimmed = _regen_messages[: _regen_last_user_idx + 1]
-            if len(_trimmed) != len(_regen_messages):
-                session.messages = json.dumps(_trimmed, ensure_ascii=False)
-                session.message_count = len(_trimmed)
-                session.updated_at = datetime.utcnow()
-                self.db.commit()
+            # 防丢：开始 regenerate 时**不删**会话里最后一条 user 之后的旧消息
+            # （旧 assistant 保持 DB 原样），只在**本轮成功**后保存新 assistant
+            # 时才裁掉旧部分；生成失败/取消/中断则旧答案原封不动。
             # 送给 ChatService 的 history 只保留「最后一条 user 之前」的消息
             _regen_history_end = _regen_last_user_idx
 
@@ -1243,6 +1239,26 @@ class WebChannelService:
                         "retryable": bool(_evt_meta.get("retryable", True)),
                     }
 
+        # 统一的唯一终止 DONE：新增字段只追加，不删旧字段（session_id/usage）。
+        # 即便 ChatService 因早期失败（如配额耗尽）未发 DONE，也在这里补一个，
+        # 保证客户端总能收到恰好一个终止 DONE，不会断流。
+        dm = final_done_meta or {}
+        final_outcome = (known_failure["outcome"] if known_failure
+                         else dm.get("outcome", "succeeded"))
+
+        # regenerate 的保存策略（防丢 / 可恢复）：
+        #   * 成功（known_failure 为 None 且最终 outcome == succeeded）：先把
+        #     session.messages 里最后一条 user 之后的旧消息裁掉（旧 assistant 被
+        #     新回答替换），再按普通路径追加新 assistant。
+        #   * 失败/取消/中断：**不动旧消息**，也**不追加**这次失败的 assistant
+        #     （避免半截重复）；DONE 的 history_persisted=false，outcome 保持失败语义。
+        _regen_active = _regen_history_end is not None
+        _regen_succeeded = (
+            _regen_active
+            and known_failure is None
+            and final_outcome == "succeeded"
+        )
+
         # 保存 AI 回复及结构化工具调用，供 session detail 完整恢复。
         # 失败/部分完成时不删除已聚合的 full_response（保留部分回答）。
         #
@@ -1250,44 +1266,59 @@ class WebChannelService:
         # MessageStore / 请求 session 写过（见 chat_service._save_conversation），
         # 这里**绝不再写一次**（否则就是双写、并在权威里留下重复 assistant）。
         if not _ms_active:
-            # WebChat 时间线块（ChatService 本轮按到达顺序收集）；无则保持旧形状
-            _blocks = getattr(chat_service, "last_assistant_blocks", None)
-            if ui_cards:
-                self.add_message(
-                    session,
-                    "assistant",
-                    full_response,
-                    tool_calls=tool_calls or None,
-                    ui=ui_cards[-1].get("spec"),
-                    message_id=getattr(chat_service, "last_assistant_message_id", None),
-                    blocks=_blocks,
-                )
-            else:
-                self.add_message(
-                    session,
-                    "assistant",
-                    full_response,
-                    tool_calls=tool_calls or None,
-                    blocks=_blocks,
-                )
+            _skip_assistant_save = _regen_active and not _regen_succeeded
+            if _regen_succeeded:
+                # 本轮成功才裁掉「最后一条 user 之后」的旧消息（旧 assistant 被替换）。
+                _cur_msgs = self._parse_messages(session.messages)
+                _trim_idx = None
+                for _i in range(len(_cur_msgs) - 1, -1, -1):
+                    _m = _cur_msgs[_i]
+                    if isinstance(_m, dict) and _m.get("role") == "user":
+                        _trim_idx = _i
+                        break
+                if _trim_idx is not None and _trim_idx + 1 != len(_cur_msgs):
+                    _trimmed = _cur_msgs[: _trim_idx + 1]
+                    session.messages = json.dumps(_trimmed, ensure_ascii=False)
+                    session.message_count = len(_trimmed)
+                    session.updated_at = datetime.utcnow()
+                    self.db.commit()
+            if not _skip_assistant_save:
+                # WebChat 时间线块（ChatService 本轮按到达顺序收集）；无则保持旧形状
+                _blocks = getattr(chat_service, "last_assistant_blocks", None)
+                if ui_cards:
+                    self.add_message(
+                        session,
+                        "assistant",
+                        full_response,
+                        tool_calls=tool_calls or None,
+                        ui=ui_cards[-1].get("spec"),
+                        message_id=getattr(chat_service, "last_assistant_message_id", None),
+                        blocks=_blocks,
+                    )
+                else:
+                    self.add_message(
+                        session,
+                        "assistant",
+                        full_response,
+                        tool_calls=tool_calls or None,
+                        blocks=_blocks,
+                    )
 
-        # 统一的唯一终止 DONE：新增字段只追加，不删旧字段（session_id/usage）。
-        # 即便 ChatService 因早期失败（如配额耗尽）未发 DONE，也在这里补一个，
-        # 保证客户端总能收到恰好一个终止 DONE，不会断流。
-        dm = final_done_meta or {}
+        _history_persisted = compose_history_persisted(
+            known_failure=known_failure,
+            done_meta=dm,
+            user_persisted=(getattr(user_result, "history_persisted", None)
+                            if _ms_active else None),
+        )
+        if _regen_active and not _regen_succeeded:
+            _history_persisted = False
         done_payload: Dict[str, Any] = {
             "session_id": session.session_id,
             "usage": usage,
-            "outcome": (known_failure["outcome"] if known_failure
-                        else dm.get("outcome", "succeeded")),
+            "outcome": final_outcome,
             # 已知失败时绝不宣称已保存；否则按真实持久化结果合成：
             # 新路径要求「用户消息批」与「assistant 批」都达契约（覆盖 DONE 边界）。
-            "history_persisted": compose_history_persisted(
-                known_failure=known_failure,
-                done_meta=dm,
-                user_persisted=(getattr(user_result, "history_persisted", None)
-                                if _ms_active else None),
-            ),
+            "history_persisted": _history_persisted,
         }
         _error_code = (known_failure or {}).get("error_code") or dm.get("error_code")
         if _error_code is not None:

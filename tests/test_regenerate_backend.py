@@ -2,7 +2,9 @@
 
 覆盖：
 * regenerate 不新增 user 消息（会话里保留原最后一条 user）；
-* 删除最后一条 user 之后所有旧的 assistant 消息并持久化（message_count 同步）；
+* regenerate 开始时**不删**最后一条 user 之后的旧消息（旧答案不丢）；
+* 成功后裁掉旧 assistant 并追加新 assistant（message_count 同步）；
+* 失败/取消/中断时不改旧消息、不追加失败的 assistant，history_persisted=false；
 * 送给 ChatService 的 history 不含最后一条 user（当前 user 由 ChatInput 传入）；
 * ChatHistory 不再写第二行 user 投影（ChatService.skip_user_history_projection）；
 * message_store 新路径 / 内容不匹配 / 无 user 消息 / group / IM / 缺 session_id
@@ -87,9 +89,16 @@ def env(tmp_path):
 
 
 class _FakeChatService:
-    """按脚本吐 ChatEvent 的假 ChatService，记录收到的 history / input / 标志。"""
+    """按脚本吐 ChatEvent 的假 ChatService，记录收到的 history / input / 标志。
+
+    ``mode`` 控制本轮结果：``success`` / ``failed`` / ``success_ui`` /
+    ``failed_ui``（后两者带 GenUI 卡片，覆盖 ui_cards 保存分支）。
+    ``on_chat`` 在进入 chat() 时回调（用于断言生成期间旧消息未被删）。
+    """
 
     instances = []
+    mode = "success"
+    on_chat = None
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -105,13 +114,48 @@ class _FakeChatService:
         self.chat_calls += 1
         self.seen_history = [dict(m) for m in (self.context.history or [])]
         self.seen_input = getattr(input, "text", None)
-        yield ChatEvent(type=ChatEventType.TEXT, content="新回答")
+        if type(self).on_chat is not None:
+            type(self).on_chat()
+        mode = type(self).mode
+        if mode in ("success_ui", "failed_ui"):
+            yield ChatEvent(
+                type=ChatEventType.TOOL_RESULT,
+                content="ui ok",
+                tool_name="render_ui",
+                tool_result="ui ok",
+                metadata={
+                    "tool_call_id": "tc-ui-1",
+                    "ui": {"ui_id": "ui-1", "spec": {"id": "card-1", "type": "card"}},
+                },
+            )
+        if mode in ("success", "success_ui"):
+            yield ChatEvent(type=ChatEventType.TEXT, content="新回答")
+            yield ChatEvent(
+                type=ChatEventType.DONE, content="新回答",
+                metadata={
+                    "channel": "web", "outcome": "succeeded",
+                    "history_persisted": True,
+                    "input_tokens": 1, "output_tokens": 1,
+                },
+            )
+            return
+        # 失败场景：先吐出半截回答，再 ERROR + failed DONE
+        yield ChatEvent(type=ChatEventType.TEXT, content="半截回答")
         yield ChatEvent(
-            type=ChatEventType.DONE, content="新回答",
+            type=ChatEventType.ERROR,
+            error_message="模型调用失败",
             metadata={
-                "channel": "web", "outcome": "succeeded",
-                "history_persisted": True,
-                "input_tokens": 1, "output_tokens": 1,
+                "outcome": "failed", "error_code": "llm_error",
+                "retryable": True, "history_persisted": False,
+            },
+        )
+        yield ChatEvent(
+            type=ChatEventType.DONE, content="半截回答",
+            metadata={
+                "channel": "web", "outcome": "failed",
+                "error_code": "llm_error", "retryable": True,
+                "history_persisted": False,
+                "input_tokens": 1, "output_tokens": 0,
             },
         )
 
@@ -145,8 +189,11 @@ def _parse_sse(chunks):
     return out
 
 
-def _collect(env, content, *, regenerate=True, message_store_active=False):
+def _collect(env, content, *, regenerate=True, message_store_active=False,
+             mode="success", on_chat=None):
     _FakeChatService.instances = []
+    _FakeChatService.mode = mode
+    _FakeChatService.on_chat = on_chat
     db = env.SessionFactory()
     svc = _make_service(db, message_store_active=message_store_active)
 
@@ -163,6 +210,8 @@ def _collect(env, content, *, regenerate=True, message_store_active=False):
         asyncio.run(_run())
     finally:
         db.close()
+        _FakeChatService.mode = "success"
+        _FakeChatService.on_chat = None
     parsed = _parse_sse(chunks)
     instance = _FakeChatService.instances[-1] if _FakeChatService.instances else None
     return parsed, instance
@@ -180,14 +229,31 @@ def _errors(parsed):
 
 # ── ① 核心语义 ────────────────────────────────────────────────────────────
 
-def test_regenerate_does_not_append_user_message_and_deletes_old_assistant(env):
-    parsed, svc = _collect(env, "第二个问题")
+def test_regenerate_success_keeps_old_until_success_then_replaces_old_assistant(env):
+    during = {}
+
+    def _observe():
+        # 开始 regenerate 时不得删除旧消息（旧部分 assistant 仍在 DB 里）
+        during["messages"] = env.authority_messages()
+        during["count"] = env.authority_count()
+
+    parsed, svc = _collect(env, "第二个问题", on_chat=_observe)
     done = _done(parsed)
     assert done["outcome"] == "succeeded"
     assert done["history_persisted"] is True
 
+    # 生成期间：旧消息保持原样（最后一条 user 之后的两条旧 assistant 仍在）
+    assert [(m["role"], m["content"]) for m in during["messages"]] == [
+        ("user", "第一个问题"),
+        ("assistant", "第一个回答"),
+        ("user", "第二个问题"),
+        ("assistant", "旧的部分回答 1"),
+        ("assistant", "旧的部分回答 2"),
+    ]
+    assert during["count"] == 5
+
+    # 成功后：旧的两条 assistant 被裁掉（替换为新回答），最后一条 user 保留
     msgs = env.authority_messages()
-    # 旧的两条 assistant 被删除，最后一条 user 保留，新 assistant 追加其后
     assert [(m["role"], m["content"]) for m in msgs] == [
         ("user", "第一个问题"),
         ("assistant", "第一个回答"),
@@ -195,6 +261,55 @@ def test_regenerate_does_not_append_user_message_and_deletes_old_assistant(env):
         ("assistant", "新回答"),
     ]
     assert env.authority_count() == 4
+
+
+def test_regenerate_failure_preserves_old_messages_and_skips_failed_assistant(env):
+    before = env.authority_messages()
+    during = {}
+
+    def _observe():
+        during["messages"] = env.authority_messages()
+
+    parsed, svc = _collect(env, "第二个问题", mode="failed", on_chat=_observe)
+    done = _done(parsed)
+    assert done["outcome"] == "failed"
+    assert done["error_code"] == "llm_error"
+    assert done["history_persisted"] is False
+    assert _errors(parsed)
+    assert svc is not None and svc.chat_calls == 1
+
+    # 生成期间也没有删旧消息
+    assert during["messages"] == before
+    # 失败后：旧消息原封不动，不追加这次失败的半截 assistant
+    assert env.authority_messages() == before
+    assert env.authority_count() == 5
+
+
+def test_regenerate_failure_with_ui_cards_also_skips_assistant(env):
+    before = env.authority_messages()
+    parsed, svc = _collect(env, "第二个问题", mode="failed_ui")
+    done = _done(parsed)
+    assert done["outcome"] == "failed"
+    assert done["history_persisted"] is False
+    assert env.authority_messages() == before
+    assert env.authority_count() == 5
+
+
+def test_regenerate_success_with_ui_cards_replaces_old_assistant(env):
+    parsed, svc = _collect(env, "第二个问题", mode="success_ui")
+    done = _done(parsed)
+    assert done["outcome"] == "succeeded"
+    assert done["history_persisted"] is True
+    msgs = env.authority_messages()
+    assert [(m["role"], m["content"]) for m in msgs] == [
+        ("user", "第一个问题"),
+        ("assistant", "第一个回答"),
+        ("user", "第二个问题"),
+        ("assistant", "新回答"),
+    ]
+    assert env.authority_count() == 4
+    # ui_cards 分支同样落盘（ui spec 保留在新 assistant 上）
+    assert msgs[-1].get("ui") == {"id": "card-1", "type": "card"}
 
 
 def test_regenerate_history_excludes_last_user_and_current_input_passed(env):
