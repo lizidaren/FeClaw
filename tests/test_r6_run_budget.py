@@ -523,3 +523,29 @@ class TestBackgroundOwnership:
         dones = [e for e in events if e.type.value == "done"]
         assert dones, "正常路径仍需发出终止 DONE"
         assert dones[0].metadata.get("budget", {}).get("run_id") == "run-r6"
+
+
+def test_spawn_subagent_child_label_uses_initialized_call_id():
+    """回归：child ledger 的 label 不能引用尚未赋值的 call_id（会抛 UnboundLocalError）。"""
+    from services.execution_policy import set_current_budget_ledger, reset_current_budget_ledger
+    from services.tools.ai_tools import AIToolsMixin
+
+    ledger = _ledger()
+    seen = {}
+
+    def _child(**kwargs):
+        seen["label"] = kwargs.get("label")
+        raise RuntimeError("stop-after-label")
+
+    ledger.child = _child  # type: ignore[method-assign]
+    tool = object.__new__(AIToolsMixin)
+    tool.agent_hash = "abcd"
+    token = set_current_budget_ledger(ledger)
+    try:
+        result = tool.spawn_subagent(model="auto", reasoning_effort=None, task="x")
+    finally:
+        reset_current_budget_ledger(token)
+
+    assert "call_id" not in result
+    assert "stop-after-label" in result
+    assert seen["label"].startswith("subagent:") and seen["label"].endswith("_abcd")

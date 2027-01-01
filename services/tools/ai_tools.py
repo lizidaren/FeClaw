@@ -324,6 +324,8 @@ class AIToolsMixin(AgentToolsServiceBase):
             reasoning_effort = None
 
         actual_timeout = timeout_seconds if timeout_seconds else 600
+        # call_id 需在预算派生之前就绪（child ledger 的 label 会用到它）
+        call_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{self.agent_hash}"
 
         # T07：子助手必须继承父 run 的预算与 deadline（child 只能缩小，不能放大）。
         # 父账本经 contextvar 从 AgentExecutor.execute_tool 传入；没有父账本时
@@ -358,7 +360,6 @@ class AIToolsMixin(AgentToolsServiceBase):
                 return f"Error: 子助手预算无法派生（{exc}），已拒绝启动"
 
         start_time = time.time()
-        call_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{self.agent_hash}"
 
         logger.info(f"[spawn_subagent] START - call_id={call_id}, model={model}, timeout={actual_timeout}s")
         logger.info(f"[spawn_subagent] START - model={model}, reasoning_effort={reasoning_effort}")
