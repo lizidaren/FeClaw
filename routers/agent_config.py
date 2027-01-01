@@ -443,25 +443,13 @@ async def save_agent_config(
     user: User = Depends(get_current_user),
     _csrf: None = Depends(csrf_protect),
 ):
-    """保存 Agent 配置（soul / identity / user / bootstrap + persona merge）"""
+    """保存 Agent 配置（soul / identity / user + persona merge）"""
     agent = _verify_agent_ownership(agent_hash, user, db)
 
     body = await request.json()
     soul = body.get("soul", "").strip()
     identity = body.get("identity", "").strip()
     user_content = body.get("user", "").strip()
-
-    # Default BOOTSTRAP content (not user-editable)
-    default_bootstrap = """# BOOTSTRAP.md
-
-你刚刚被创建，正在与用户进行初次交流。请按以下步骤进行初始化：
-
-1. 明确你的身份和人格（读取 soul.md 和 identity.md 了解你自己）
-2. 了解用户（读取 user.md 了解用户偏好和背景）
-3. 和用户进行友好交流，让用户熟悉你的能力
-4. 当用户对你的表现感到满意后，删除本文件（bootstrap.md）
-
-祝你与用户相处愉快！"""
 
     # Build merged persona with section markers
     persona_parts = []
@@ -471,7 +459,6 @@ async def save_agent_config(
         persona_parts.append(f"===IDENTITY===\n{identity}")
     if user_content:
         persona_parts.append(f"===USER===\n{user_content}")
-    persona_parts.append(f"===BOOTSTRAP===\n{default_bootstrap}")
     persona = "\n\n".join(persona_parts)
 
     # Write VFS files (权威源——Agent 运行时从此读取)
@@ -485,7 +472,6 @@ async def save_agent_config(
         storage.put_object(f"{prefix}soul.md", soul.encode("utf-8"))
         storage.put_object(f"{prefix}identity.md", identity.encode("utf-8"))
         storage.put_object(f"{prefix}user.md", user_content.encode("utf-8"))
-        storage.put_object(f"{prefix}BOOTSTRAP.md", default_bootstrap.encode("utf-8"))
     except Exception as write_err:
         logger.error(f"VFS write failed for agent {agent_hash}: {write_err}")
         raise HTTPException(status_code=502, detail=f"文件写入失败: {str(write_err)}")

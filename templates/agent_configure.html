@@ -325,14 +325,6 @@
             border-color: var(--accent-blue);
             box-shadow: 0 0 0 2px rgba(0, 217, 255, 0.15);
         }
-        .form-textarea.hidden-bootstrap {
-            position: absolute;
-            width: 1px; height: 1px;
-            padding: 0; margin: -1px;
-            overflow: hidden;
-            clip: rect(0,0,0,0);
-            border: 0;
-        }
         .form-textarea.soul { min-height: 180px; }
         .form-textarea.identity { min-height: 140px; }
         .form-textarea.user { min-height: 120px; }
@@ -676,9 +668,6 @@
                             </div>
                             <textarea class="form-textarea user initial-height" id="userInput" placeholder="用户的偏好、背景、期望..." aria-label="user.md 用户画像" oninput="saveEditorContent();updateCounts();autoGrow(this)"></textarea>
                         </div>
-
-                        <!-- BOOTSTRAP.md (hidden — written by backend during save) -->
-                        <textarea class="form-textarea hidden-bootstrap" id="bootstrapInput" readonly aria-label="BOOTSTRAP.md 引导内容"></textarea>
 
                         <!-- 底部按钮 -->
                         <div class="btn-group-bar">
