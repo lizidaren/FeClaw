@@ -53,9 +53,9 @@ logger = logging.getLogger(__name__)
 
 
 def is_web_show_tool_calls_enabled(agent_hash: Optional[str]) -> bool:
-    """读 channels/web/show_tool_calls（effective config，含默认 False）。
+    """读 channels/web/show_tool_calls（effective config，含默认 True）。
 
-    读失败 → False + log warning（不能因配置读取失败阻断对话）。
+    读失败 → False + log warning（fail-closed，不能因配置读取失败阻断对话）。
     """
     if not agent_hash:
         return False

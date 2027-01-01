@@ -200,6 +200,8 @@ class TestTemplateContract:
         html = self._html()
         assert "const SHOW_TOOL_CALLS" in html
         assert "show_tool_calls" in html
+        # 默认开启：模板侧 default 是 true（与 DEFAULT_CONFIG 双保险）
+        assert "(show_tool_calls|default(true))" in html
 
     def test_streaming_branches_build_timeline_blocks(self):
         html = self._html()
@@ -212,9 +214,12 @@ class TestTemplateContract:
         assert "_timelinePushToolResult(aiMessageEl, data)" in result_slice
         # 显示开关在时间线渲染层生效
         assert "showTools: SHOW_TOOL_CALLS" in html
-        # pipeline branch 跳过带 tool_call_id 的事件（避免重复）
+        # pipeline branch 一律跳过带 tool_call_id 的事件：工具输出不再裸露成 pipeline-step，
+        # 工具调用展示只由 SHOW_TOOL_CALLS 在时间线渲染层决定
         pipe_slice = html[pipeline_idx:html.index("if (eventType === 'search_progress')")]
-        assert "data.tool_call_id && SHOW_TOOL_CALLS" in pipe_slice
+        assert "data.tool_call_id" in pipe_slice
+        assert "if (data.tool_call_id) {" in pipe_slice
+        assert "data.tool_call_id && SHOW_TOOL_CALLS" not in pipe_slice
 
     def test_ws_branches_feed_timeline(self):
         html = self._html()
@@ -222,6 +227,13 @@ class TestTemplateContract:
         assert "_timelinePushToolCall(aiMessageEl, msg || {})" in html[on_tool:on_tool + 400]
         on_result = html.index("ConnectionManager.onToolResult = (msg) => {")
         assert "_timelinePushToolResult(aiMessageEl, msg || {})" in html[on_result:on_result + 400]
+        # WS pipeline 同样跳过 tool_call_id 事件（不再依赖 SHOW_TOOL_CALLS）
+        on_pipeline = html.index("ConnectionManager.onPipeline = (msg) => {")
+        assert "if (msg.tool_call_id) return;" in html[on_pipeline:on_pipeline + 500]
+
+    def test_default_config_show_tool_calls_is_true(self):
+        from services.tools.base import DEFAULT_CONFIG
+        assert DEFAULT_CONFIG["show_tool_calls"] is True
 
     def test_message_html_renders_timeline_and_legacy_tool_calls(self):
         html = self._html()

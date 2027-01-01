@@ -67,6 +67,18 @@
 
     var MATH_RE = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^$\n]+?)\$/g;
 
+    // \(...\) / \[...\] 占位符：marked（CommonMark）会把 \( \[ 的反斜杠当转义符吃掉，
+    // 导致后续 MATH_RE 匹配不到。因此在 marked.parse 之前把这两类数学片段换成
+    // 不会被 marked / DOMPurify 改写的文本占位符（私用区字符 + 序号），消毒后
+    // 再在 DOM 文本节点层面还原成原始数学文本（绝不拼接 HTML 字符串，避免把
+    // 数学里的 a<b 当标签或引入 XSS）。还原发生在 hasKatex()/needMath 判定之前，
+    // 所以没有 KaTeX 时也能看到原始 \(...\) 而不是占位符。
+    var MATH_PLACEHOLDER_PREFIX = '\uE000FCM';
+    var MATH_PLACEHOLDER_SUFFIX = '\uE001';
+    var MATH_PLACEHOLDER_RE = /\uE000FCM(\d+)\uE001/g;
+    var FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
+    var FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/;
+
     // 文本遍历时跳过的容器（代码/公式内部不做公式与提及替换）
     var SKIP_TEXT_TAGS = {
         pre: 1, code: 1, kbd: 1, samp: 1, script: 1, style: 1, textarea: 1, option: 1
@@ -276,12 +288,166 @@
         }
     }
 
-    function postProcess(safeHtml, opts) {
+    // ---------------------------------------------------------------- 数学占位符
+
+    /** 在非围栏片段里扫描 backtick 行内代码，跳过其中的 \( \[；其余交给 replaceMathTokens。 */
+    function scanChunkWithInlineCode(chunk, stash, outRef) {
+        var out = '';
+        var textStart = 0;
+        var i = 0;
+        var n = chunk.length;
+        while (i < n) {
+            if (chunk.charAt(i) !== '`') { i++; continue; }
+            var run = 0;
+            while (i + run < n && chunk.charAt(i + run) === '`') run++;
+            // CommonMark：找长度完全相同的下一条 backtick 串作为闭合
+            var search = i + run;
+            var close = -1;
+            while (search < n) {
+                if (chunk.charAt(search) === '`') {
+                    var r2 = 0;
+                    while (search + r2 < n && chunk.charAt(search + r2) === '`') r2++;
+                    if (r2 === run) { close = search; break; }
+                    search += r2;
+                } else {
+                    search++;
+                }
+            }
+            if (close === -1) {
+                // 未闭合的 backtick 串是字面量（不是代码），继续向后扫描
+                i += run;
+                continue;
+            }
+            // 行内代码之前的部分做数学占位符替换；行内代码整体原样保留
+            out += replaceMathTokens(chunk.slice(textStart, i), stash);
+            out += chunk.slice(i, close + run);
+            i = close + run;
+            textStart = i;
+        }
+        out += replaceMathTokens(chunk.slice(textStart), stash);
+        outRef.text += out;
+    }
+
+    function replaceMathTokens(text, stash) {
+        var out = '';
+        var i = 0;
+        var n = text.length;
+        while (i < n) {
+            if (text.charAt(i) === '\\' && i + 1 < n) {
+                var next = text.charAt(i + 1);
+                if (next === '(' || next === '[') {
+                    var closer = next === '(' ? '\\)' : '\\]';
+                    var close = text.indexOf(closer, i + 2);
+                    if (close !== -1) {
+                        var token = MATH_PLACEHOLDER_PREFIX + stash.length + MATH_PLACEHOLDER_SUFFIX;
+                        stash.push(text.slice(i, close + 2));
+                        out += token;
+                        i = close + 2;
+                        continue;
+                    }
+                }
+            }
+            out += text.charAt(i);
+            i++;
+        }
+        return out;
+    }
+
+    /**
+     * 把源码中（代码块/行内代码之外）的 \(...\) 和 \[...\] 替换成文本占位符。
+     * @returns {{text: string, stash: string[]}}
+     */
+    function protectBracketMath(source) {
+        var stash = [];
+        if (source.indexOf('\\(') === -1 && source.indexOf('\\[') === -1) {
+            return { text: source, stash: stash };
+        }
+        var out = '';
+        var buffer = '';
+        var fenceChar = '';
+        var fenceLen = 0;
+        var i = 0;
+        var n = source.length;
+        var flush = function () {
+            if (!buffer) return;
+            var ref = { text: '' };
+            scanChunkWithInlineCode(buffer, stash, ref);
+            out += ref.text;
+            buffer = '';
+        };
+        while (i < n) {
+            var nl = source.indexOf('\n', i);
+            var lineEnd = (nl === -1) ? n : nl + 1;
+            var line = source.slice(i, lineEnd);
+            var lineNoEol = line.replace(/\r?\n$/, '');
+            if (fenceChar) {
+                // 围栏代码块内部原样保留
+                out += line;
+                var mClose = FENCE_CLOSE_RE.exec(lineNoEol);
+                if (mClose && mClose[1].charAt(0) === fenceChar && mClose[1].length >= fenceLen) {
+                    fenceChar = '';
+                    fenceLen = 0;
+                }
+            } else {
+                var mOpen = FENCE_OPEN_RE.exec(lineNoEol);
+                if (mOpen) {
+                    // 新开围栏：先冲刷之前的普通文本
+                    flush();
+                    fenceChar = mOpen[1].charAt(0);
+                    fenceLen = mOpen[1].length;
+                    out += line;
+                } else {
+                    buffer += line;
+                }
+            }
+            i = lineEnd;
+        }
+        flush();
+        return { text: out, stash: stash };
+    }
+
+    /**
+     * 在 DOM 文本节点层面把占位符还原成原始数学文本。
+     * 只改 nodeValue（不会被解析成 HTML），DOMPurify 消毒边界保持不变。
+     */
+    function restoreMathPlaceholders(root, stash) {
+        if (!stash || !stash.length || !root) return;
+        var nodes = collectAllTextNodes(root);
+        for (var i = 0; i < nodes.length; i++) {
+            var node = nodes[i];
+            var value = node.nodeValue;
+            if (!value || value.indexOf(MATH_PLACEHOLDER_PREFIX) === -1) continue;
+            var changed = false;
+            MATH_PLACEHOLDER_RE.lastIndex = 0;
+            var restored = value.replace(MATH_PLACEHOLDER_RE, function (whole, idx) {
+                var original = stash[Number(idx)];
+                if (original === undefined) return whole;
+                changed = true;
+                return original;
+            });
+            if (changed) node.nodeValue = restored;
+        }
+    }
+
+    function collectAllTextNodes(root) {
+        var out = [];
+        if (!root) return out;
+        var walker = global.document.createTreeWalker(root, 4 /* SHOW_TEXT */, null, false);
+        var n;
+        while ((n = walker.nextNode())) out.push(n);
+        return out;
+    }
+
+    function postProcess(safeHtml, opts, mathStash) {
         var needMath = opts.math !== false && hasKatex();
         var needTransform = typeof opts.transformText === 'function';
-        if (!needMath && !needTransform) return safeHtml;
+        var hasPlaceholders = !!(mathStash && mathStash.length);
+        if (!needMath && !needTransform && !hasPlaceholders) return safeHtml;
         var tpl = global.document.createElement('template');
         tpl.innerHTML = safeHtml;
+        // 占位符还原优先于一切判定：没有 KaTeX / math:false 时也必须还原，
+        // 不能让用户看到占位符。
+        if (hasPlaceholders) restoreMathPlaceholders(tpl.content, mathStash);
         if (needMath) renderMathIn(tpl.content);
         if (needTransform) applyTextTransform(tpl.content, opts.transformText);
         return tpl.innerHTML;
@@ -334,9 +500,12 @@
             return textToHtml(source);
         }
 
+        // 先把 \(...\) / \[...\] 换成占位符，避免 marked 吃掉反斜杠
+        var protectedMath = protectBracketMath(source);
+
         var raw = null;
         try {
-            raw = markedLib.parse(source, {
+            raw = markedLib.parse(protectedMath.text, {
                 gfm: true,
                 breaks: opts.breaks !== false,
                 async: false
@@ -352,7 +521,7 @@
         } catch (e) {
             return textToHtml(source);
         }
-        return postProcess(safe, opts);
+        return postProcess(safe, opts, protectedMath.stash);
     }
 
     /** 纯文本写入：优先 textContent，绝不 innerHTML */

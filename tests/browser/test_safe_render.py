@@ -421,6 +421,70 @@ def test_math_inside_code_fence_stays_literal(session):
     assert session.page.locator("#stage .katex").count() == 1, "行内公式没有渲染"
 
 
+def test_bracket_delimiters_render_as_katex(session):
+    r"""\(...\) / \[...\] / $...$ / $$...$$ 四种定界符都能被 KaTeX 渲染。"""
+    text = "\n\n".join([
+        r"行内 A \(\vec p=m\vec v\) 结束",
+        r"行内 B $a^2+b^2=c^2$ 结束",
+        r"\[E=mc^2\]",
+        r"$$F=ma$$",
+    ])
+    html = session.render(text)
+    session.mount(html)
+    assert not session.errors, "数学渲染报错：%s" % session.errors
+    # 四个公式都渲染出 .katex 节点（允许 display 版本额外包一层）
+    katex_count = session.page.locator("#stage .katex").count()
+    assert katex_count >= 4, "四种定界符应全部渲染成 KaTeX，实际 .katex 节点数=%d" % katex_count
+    # 不应有占位符残留，也不应把反斜杠定界符显示成 ( ... ) / [ ... ]
+    body_text = session.page.locator("#stage").inner_text()
+    assert "FCM" not in body_text, "占位符泄漏到页面：%r" % body_text
+    assert r"\(" not in body_text and r"\[" not in body_text, "数学未渲染：%r" % body_text
+    assert "(\\vec" not in body_text, "marked 吃掉了反斜杠：%r" % body_text
+
+
+def test_bracket_math_inside_code_stays_literal(session):
+    r"""围栏代码块与行内代码里的 \( 不能被当成数学。"""
+    text = (
+        "```\n"
+        r"\(x^2\)" + "\n"
+        r"\[y^2\]" + "\n"
+        "```\n\n"
+        r"行内代码 `\(z^2\)` 不是数学" + "\n\n"
+        r"正文公式 \(w^2\)"
+    )
+    html = session.render(text)
+    session.mount(html)
+    assert not session.errors, "渲染报错：%s" % session.errors
+    pre_text = session.page.locator("#stage pre").first.inner_text()
+    assert r"\(x^2\)" in pre_text, "围栏代码块里的 \\( 被篡改：%r" % pre_text
+    assert r"\[y^2\]" in pre_text, "围栏代码块里的 \\[ 被篡改：%r" % pre_text
+    assert session.page.locator("#stage pre .katex").count() == 0, "代码块内被错误渲染成公式"
+    code_text = session.page.locator("#stage p code").first.inner_text()
+    assert r"\(z^2\)" in code_text, "行内代码里的 \\( 被篡改：%r" % code_text
+    # 只有正文里的 w^2 被渲染
+    assert session.page.locator("#stage .katex").count() == 1, "只有正文公式应渲染成 KaTeX"
+
+
+def test_bracket_math_restored_without_katex(session):
+    """没有 KaTeX 时占位符也必须还原成原始数学文本，不能显示占位符。"""
+    html = session.page.evaluate(
+        """() => {
+            var saved = window.katex;
+            window.katex = undefined;
+            try {
+                return window.FeClawSafeRender.renderMarkdownSafe('公式 \\\\(a<b\\\\) 结束');
+            } finally {
+                window.katex = saved;
+            }
+        }"""
+    )
+    session.mount(html)
+    body_text = session.page.locator("#stage").inner_text()
+    assert "FCM" not in body_text, "占位符泄漏：%r" % body_text
+    assert r"\(a<b\)" in body_text, "无 KaTeX 时应还原为原始数学文本：%r" % body_text
+    assert session.page.locator("#stage b").count() == 0, "还原的 a<b 被当成标签解析"
+
+
 def test_render_text_escapes_markup(browser, harness_dir):
     """纯文本入口只做转义，不解释标签。"""
     page = browser.new_page()

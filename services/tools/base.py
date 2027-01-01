@@ -61,7 +61,7 @@ DEFAULT_CONFIG = {
     'session.auto_load': True,
     'session.summary_trigger_count': 50,
     'streaming': True,
-    'show_tool_calls': False,
+    'show_tool_calls': True,
     'deep_thinking': False,
     'reasoning_effort': 'off',
 }
