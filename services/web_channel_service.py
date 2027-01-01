@@ -747,8 +747,8 @@ class WebChannelService:
                                 
                                 # 读取到临时文件
                                 data = zf.read(info.filename)
-                                # 上传到 VFS: uploads/{zipname}/{original_path}
-                                vfs_target = f"uploads/{zip_name_no_ext}/{safe_path}"
+                                # 上传到 VFS: workspace/uploads/{zipname}/{original_path}（必须在 /workspace 下，AGSX 沙箱只挂载 /workspace）
+                                vfs_target = f"workspace/uploads/{zip_name_no_ext}/{safe_path}"
                                 vfs_key = f"feclaw/agents/{agent_hash}/{vfs_target}"
                                 storage.upload_file(data, vfs_key)
                                 extracted_files.append({
@@ -762,7 +762,7 @@ class WebChannelService:
                         zip_os.rmdir(extract_dir)
                         
                         # 构建文件列表上下文
-                        file_lines = [f"解压到目录: /uploads/{zip_name_no_ext}/", "包含以下文件:"]
+                        file_lines = [f"解压到目录: /workspace/uploads/{zip_name_no_ext}/", "包含以下文件:"]
                         for ef in sorted(extracted_files, key=lambda x: x['name']):
                             sz = ef['size']
                             sz_str = f"{sz/1024:.0f} KB" if sz < 1024*1024 else f"{sz/1024/1024:.1f} MB"

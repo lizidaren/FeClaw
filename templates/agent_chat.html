@@ -1890,7 +1890,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         }
 
         async function uploadFileToVFS(file) {
-            const path = 'uploads/' + file.name;
+            const path = 'workspace/uploads/' + file.name;
             try {
                 // 1) 获取预签名 PUT URL
                 const signedResp = await fetch('/api/file/signed-url?agent_hash=' + encodeURIComponent(AGENT_HASH), {
