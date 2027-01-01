@@ -112,7 +112,7 @@ class TestToolResultBudget:
         )
 
         assert re.fullmatch(
-            r"\.logs/tools/\d{4}-\d{2}-\d{2}/web_search/call_id_123\.log",
+            r"/workspace/\.logs/tools/\d{4}-\d{2}-\d{2}/web_search/call_id_123\.log",
             path,
         )
         service._vfs.write_tool_log.assert_called_once_with(path, "完整结果")
@@ -123,7 +123,7 @@ class TestToolResultBudget:
         path = await service._log_tool_result("test_tool", "result")
 
         assert re.fullmatch(
-            r"\.logs/tools/\d{4}-\d{2}-\d{2}/test_tool/[0-9a-f]{32}\.log",
+            r"/workspace/\.logs/tools/\d{4}-\d{2}-\d{2}/test_tool/[0-9a-f]{32}\.log",
             path,
         )
 

@@ -11,7 +11,7 @@ VFS Media Service - 附件存储服务（含 SHA256 哈希去重）
 
     media = VFSMediaService()
     vfs_path = await media.save_attachment(agent_hash, raw_data, "image/png")
-    # vfs_path: vfs:///uploads/dedup/abc123.png
+    # vfs_path: vfs:///workspace/uploads/dedup/abc123.png
 """
 
 import hashlib
@@ -54,10 +54,10 @@ class VFSMediaService:
     """附件存储服务（含 SHA256 哈希去重）
 
     在 VFSImageDeduplicationService 基础上封装，提供通用的附件保存接口。
-    去重目录 /uploads/dedup/ 受保护，Agent 工具不可直接操作。
+    去重目录 /workspace/uploads/dedup/ 受保护，Agent 工具不可直接操作。
     """
 
-    DEDUP_DIR = "/uploads/dedup/"
+    DEDUP_DIR = "/workspace/uploads/dedup/"
 
     def __init__(self, storage_service=None):
         self._storage = storage_service
@@ -110,7 +110,7 @@ class VFSMediaService:
             original_filename: 原始文件名（可选）
 
         Returns:
-            VFS 路径，格式如 vfs:///uploads/dedup/{hash}.{ext}
+            VFS 路径，格式如 vfs:///workspace/uploads/dedup/{hash}.{ext}
         """
         if not raw_data:
             raise ValueError("raw_data must not be empty")
@@ -128,7 +128,7 @@ class VFSMediaService:
             return existing
 
         # 新文件：上传到 COS
-        relative_path = f"uploads/dedup/{file_hash}{ext}"
+        relative_path = f"workspace/uploads/dedup/{file_hash}{ext}"
         cos_key = self._cos_key(agent_hash, relative_path)
 
         self.storage.put_object(cos_key, raw_data)

@@ -273,11 +273,11 @@ def test_agent_hash_case_is_normalized():
     assert resource.storage_key == f"feclaw/agents/{AGENT}/workspace/x.md"
 
 
-def test_agent_root_relative_paths_keep_their_root():
+def test_agent_root_relative_paths_default_into_workspace():
     logs = normalize_resource_path("/.logs/tools/2025-01-01/a.log", agent_hash=AGENT)
-    assert logs.canonical_path == f"/agents/{AGENT}/.logs/tools/2025-01-01/a.log"
+    assert logs.canonical_path == f"/agents/{AGENT}/workspace/.logs/tools/2025-01-01/a.log"
     config = normalize_resource_path("agent/config.md", agent_hash=AGENT)
-    assert config.canonical_path == f"/agents/{AGENT}/agent/config.md"
+    assert config.canonical_path == f"/agents/{AGENT}/workspace/agent/config.md"
 
 
 def test_file_names_keep_case_but_path_identity_is_stable():
@@ -557,7 +557,7 @@ def test_sensitive_files_are_not_writable(db, path):
 
 def test_tool_logs_are_not_writable(db):
     add_agent(db)
-    resource = _resource(db, f"/agents/{AGENT}/.logs/tools/2025-01-01/run.log")
+    resource = _resource(db, f"/agents/{AGENT}/workspace/.logs/tools/2025-01-01/run.log")
     assert can_read(resource, _ctx()) is True
     assert can_write(resource, _ctx()) is False
 

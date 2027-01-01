@@ -14,9 +14,14 @@ from services.virtual_filesystem import VirtualFileSystem
 
 
 def test_tool_log_path_detection_accepts_canonical_and_workspace_alias():
-    assert is_tool_log_vfs_path(".logs/tools/2026-07-19/bash/a.log")
     assert is_tool_log_vfs_path("/workspace/.logs/tools/2026-07-19/bash/a.log")
+    assert is_tool_log_vfs_path("workspace/.logs/tools/2026-07-19/bash/a.log")
+    # 旧 Agent 根 .logs 写法仍归一化到 workspace/.logs（读取兼容）
+    assert is_tool_log_vfs_path(".logs/tools/2026-07-19/bash/a.log")
     assert is_tool_log_cos_key(
+        "feclaw/agents/abcd/workspace/.logs/tools/2026-07-19/bash/a.log"
+    )
+    assert not is_tool_log_cos_key(
         "feclaw/agents/abcd/.logs/tools/2026-07-19/bash/a.log"
     )
     assert not is_tool_log_vfs_path("workspace/notes.log")
@@ -50,8 +55,9 @@ def test_vfs_internal_write_is_readable_but_agent_mutations_are_blocked(tmp_path
     assert vfs.write_tool_log(path, "完整结果").startswith("OK")
     assert vfs.cat(path) == "完整结果"
     assert vfs.cat(f"/workspace/{path}") == "完整结果"
+    assert vfs.cat("/workspace/.logs/tools/2026-07-19/bash/call-1.log") == "完整结果"
     assert ".logs" not in vfs.ls("/")
-    assert ".logs" not in vfs.ls("/workspace")
+    assert ".logs" in vfs.ls("/workspace", show_all=True)
 
     assert "read-only" in vfs.echo("篡改", path)
     assert "read-only" in vfs.echo("追加", f"/workspace/{path}", append=True)
@@ -64,7 +70,7 @@ def test_vfs_internal_write_is_readable_but_agent_mutations_are_blocked(tmp_path
 
 def test_cleanup_tool_logs_deletes_only_dates_older_than_retention():
     storage = MagicMock()
-    prefix = "feclaw/agents/abcd/.logs/tools/"
+    prefix = "feclaw/agents/abcd/workspace/.logs/tools/"
     storage.list_objects.return_value = [
         {"Key": f"{prefix}2026-07-11/bash/old.log"},
         {"Key": f"{prefix}2026-07-12/bash/boundary.log"},

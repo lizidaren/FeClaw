@@ -41,8 +41,8 @@ BUILTIN_TEMPLATES = [
 ## 使用规范
 
 - 文件操作限制在 workspace 目录内
-- 不能直接操作 agent/ 目录
-- 重要信息应保存到 agent/memory/ 目录
+- /workspace/agent/ 目录由系统管理，请勿随意修改
+- 重要信息应保存到 /workspace/agent/memory.md
 - 使用 create_share_link 分享文件
 
 ## 记忆分层
@@ -51,8 +51,8 @@ BUILTIN_TEMPLATES = [
 
 1. **L1 工作记忆**（当前对话）：不需要主动保存，上下文在对话中自然流动
 2. **L2 对话历史**（已保存会话）：自动保存，查询 list_conversations 可回溯
-3. **L3 持久记忆**（agent/memory.md 文件）：当前对话可能被压缩，**跨对话保留的信息必须主动写入 agent/memory.md 文件**
-4. **L4 核心记忆**（角色设定/长期规划）：写入 agent/memory.md 或通过系统提示词维护
+3. **L3 持久记忆**（/workspace/agent/memory.md 文件）：当前对话可能被压缩，**跨对话保留的信息必须主动写入 /workspace/agent/memory.md 文件**
+4. **L4 核心记忆**（角色设定/长期规划）：写入 /workspace/agent/memory.md 或通过系统提示词维护
 
 ## 工作模式
 

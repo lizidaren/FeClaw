@@ -585,7 +585,7 @@ class WebToolsMixin(AgentToolsServiceBase):
     @tool(
         description=(
             "网页搜索，支持四级搜索: raw(原始数据~1s) / quick(快速验证~2s) / balanced(均衡推荐~4s) / deep(深度研究~15s) / auto(自动选择)。\n"
-            "balanced 级别（含 auto 解析为 balanced）下，设置 allow_images=True 会同时调用图片搜索（最多 5 张），自动下载到 VFS 的 images/fetched/ 目录并返回路径。其他级别忽略 allow_images。"
+            "balanced 级别（含 auto 解析为 balanced）下，设置 allow_images=True 会同时调用图片搜索（最多 5 张），自动下载到 VFS 的 /workspace/images/fetched/ 目录并返回路径。其他级别忽略 allow_images。"
         ),
         category="web"
     )
@@ -852,7 +852,7 @@ class WebToolsMixin(AgentToolsServiceBase):
         下载单张图片并上传到 VFS（通过 COS put_object 直传二进制）
         失败返回 None；成功返回最终 VFS 路径（含扩展名）
 
-        base_vfs_path: 不含扩展名的 VFS 路径，如 'images/fetched/xxx_1'
+        base_vfs_path: 不含扩展名的 VFS 路径（相对 Agent 根），如 'workspace/images/fetched/xxx_1'
 
         FIX-B/N4：SSRF 防护 —— 逐跳 URL 校验 + follow_redirects=False，
         并把响应 content-type 限定为图片（拒绝把 HTML 错误页/内网回读内容写进 VFS）。
@@ -940,7 +940,7 @@ class WebToolsMixin(AgentToolsServiceBase):
             url = img.get("url", "")
             if not url:
                 return None
-            base_path = f"images/fetched/{slug}_{idx}"
+            base_path = f"workspace/images/fetched/{slug}_{idx}"
             return await self._download_image_to_vfs(url, base_path)
 
         tasks = [_one(i + 1, img) for i, img in enumerate(images)]

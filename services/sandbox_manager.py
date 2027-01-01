@@ -1413,7 +1413,7 @@ class SandboxManager:
 
         if mode == "upload" and "content" in data:
             if is_tool_log_cos_key(cos_key):
-                return {"error": "/.logs/ is a read-only system directory"}
+                return {"error": "/workspace/.logs/ is a read-only system directory"}
             # Q20/H20：内部 VFS 写接口必须与 virtual_filesystem 一样尊重 /public 只读
             if getattr(self.vfs, "_is_public_path", lambda _k: False)(cos_key):
                 return {"error": "/public/ is a read-only directory"}
@@ -1486,7 +1486,7 @@ class SandboxManager:
         if err:
             return {"error": err}
         if is_tool_log_cos_key(cos_key):
-            return {"error": "/.logs/ is a read-only system directory"}
+            return {"error": "/workspace/.logs/ is a read-only system directory"}
         if getattr(self.vfs, "_is_public_path", lambda _k: False)(cos_key):
             return {"error": "/public/ is a read-only directory"}
 
@@ -1517,7 +1517,7 @@ class SandboxManager:
         if err:
             return {"error": err}
         if is_tool_log_cos_key(cos_key):
-            return {"error": "/.logs/ is a read-only system directory"}
+            return {"error": "/workspace/.logs/ is a read-only system directory"}
         # Q20/H20：内部 VFS 删目录接口同样尊重 /public 只读
         if getattr(self.vfs, "_is_public_path", lambda _k: False)(cos_key):
             return {"error": "/public/ is a read-only directory"}
@@ -1541,7 +1541,7 @@ class SandboxManager:
         if err:
             return {"error": err}
         if is_tool_log_cos_key(src_key) or is_tool_log_cos_key(dst_key):
-            return {"error": "/.logs/ is a read-only system directory"}
+            return {"error": "/workspace/.logs/ is a read-only system directory"}
         # Q20/H20：禁止把内容 rename 进 /public 只读空间
         if getattr(self.vfs, "_is_public_path", lambda _k: False)(dst_key):
             return {"error": "/public/ is a read-only directory"}

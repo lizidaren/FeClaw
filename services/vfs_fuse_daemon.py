@@ -206,12 +206,10 @@ class VFSFuseDaemon(_FUSE_BASE):  # type: ignore[valid-type,misc]
         if vpath == "/" or vpath == "":
             return self.cos_prefix
         clean = vpath.strip("/")
-        # sandbox 模式：/workspace/.logs 是 Agent 根目录 .logs 的只读别名
+        # sandbox 模式：/workspace/... 直接映射到 agents/{hash}/workspace/...
+        # （.logs 迁移后就是 workspace 内真实目录，不再重写到 Agent 根）
         if self.agent_hash:
-            if clean == "workspace/.logs" or clean.startswith("workspace/.logs/"):
-                suffix = clean[len("workspace/"):]
-                clean = f"agents/{self.agent_hash}/{suffix}"
-            elif clean == "workspace" or clean.startswith("workspace/"):
+            if clean == "workspace" or clean.startswith("workspace/"):
                 clean = f"agents/{self.agent_hash}/{clean}"
         return f"{self.cos_prefix}{clean}/"
 
@@ -220,12 +218,10 @@ class VFSFuseDaemon(_FUSE_BASE):  # type: ignore[valid-type,misc]
         if vpath == "/":
             return self.cos_prefix.rstrip("/")
         clean = vpath.strip("/")
-        # sandbox 模式：/workspace/.logs 是 Agent 根目录 .logs 的只读别名
+        # sandbox 模式：/workspace/... 直接映射到 agents/{hash}/workspace/...
+        # （.logs 迁移后就是 workspace 内真实目录，不再重写到 Agent 根）
         if self.agent_hash:
-            if clean == "workspace/.logs" or clean.startswith("workspace/.logs/"):
-                suffix = clean[len("workspace/"):]
-                clean = f"agents/{self.agent_hash}/{suffix}"
-            elif clean == "workspace" or clean.startswith("workspace/"):
+            if clean == "workspace" or clean.startswith("workspace/"):
                 clean = f"agents/{self.agent_hash}/{clean}"
         return f"{self.cos_prefix}{clean}"
 
@@ -518,25 +514,6 @@ class VFSFuseDaemon(_FUSE_BASE):  # type: ignore[valid-type,misc]
                     return (child_path, entry)
             return None
 
-        if parent_path == "/workspace" and name == ".logs" and self.agent_hash:
-            log_prefix = self._cos_prefix_for(child_path)
-            if self._cos_list_objects(log_prefix):
-                from services.virtual_filesystem import VirtualDirEntry
-                return (
-                    child_path,
-                    VirtualDirEntry(
-                        name=".logs",
-                        path=".logs",
-                        type="directory",
-                        size=4096,
-                        mtime=0,
-                        mode="dr-xr-xr-x",
-                        inode=self.vfs._gen_inode(log_prefix),
-                        is_hidden=True,
-                        nlink=2,
-                    ),
-                )
-
         # /config/ 下的文件或目录：从树结构查询
         if parent_path == "/config":
             entries = self._get_config_dir_entries("")
@@ -588,24 +565,6 @@ class VFSFuseDaemon(_FUSE_BASE):  # type: ignore[valid-type,misc]
             except Exception as e:
                 logger.warning(f"FUSE _get_dir_entries error: {e}")
                 entries = []
-
-        if parent_path == "/workspace" and self.agent_hash:
-            log_path = "/workspace/.logs"
-            log_prefix = self._cos_prefix_for(log_path)
-            if self._cos_list_objects(log_prefix) and not any(
-                entry.name == ".logs" for entry in entries
-            ):
-                entries.append(VirtualDirEntry(
-                    name=".logs",
-                    path=".logs",
-                    type="directory",
-                    size=4096,
-                    mtime=0,
-                    mode="dr-xr-xr-x",
-                    inode=self.vfs._gen_inode(log_prefix),
-                    is_hidden=True,
-                    nlink=2,
-                ))
 
         # 过滤 VFS 内部标记文件 .directory
         entries = [e for e in entries if e.name != ".directory"]

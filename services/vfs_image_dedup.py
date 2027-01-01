@@ -62,9 +62,9 @@ class VFSImageDeduplicationService:
     ```
     """
 
-    # Manifest 存储路径前缀
-    MANIFEST_PREFIX = ".vfs_images_dedup"
-    MANIFEST_NAME = "_manifest.json"
+    # Manifest 存储在 Agent 工作区内（不散落在 bucket 根目录）
+    MANIFEST_RELATIVE_DIR = "workspace/.system"
+    MANIFEST_NAME = "image_dedup.json"
 
     def __init__(self, user_id: str = None, agent_hash: str = None, storage_service=None):
         self.user_id = str(user_id) if user_id else None
@@ -84,8 +84,13 @@ class VFSImageDeduplicationService:
         return self._storage
 
     def _manifest_key(self) -> str:
-        """获取 manifest 文件的 COS key"""
-        return f"{self.MANIFEST_PREFIX}/{self.agent_hash or self.user_id}/{self.MANIFEST_NAME}"
+        """获取 manifest 文件的 COS key（存放在对应工作区 .system 目录下）"""
+        prefix = getattr(settings, "STORAGE_PREFIX", "feclaw/") or ""
+        if self.agent_hash:
+            base = f"{prefix}agents/{self.agent_hash}/{self.MANIFEST_RELATIVE_DIR}"
+        else:
+            base = f"{prefix}users/{self.user_id or 'unknown'}/{self.MANIFEST_RELATIVE_DIR}"
+        return f"{base}/{self.MANIFEST_NAME}"
 
     def get_manifest(self) -> Dict:
         """Public accessor for the dedup manifest."""

@@ -641,11 +641,11 @@ class AgentInitService:
         tools_exists = self._config_exists(agent_hash, "tools")
         config_exists = self._config_exists(agent_hash, "config")
 
-        # 检查 VFS 目录
+        # 检查 VFS 目录（agent/.logs 等已迁入 workspace，仅 workspace 为合法顶层目录）
         vfs_base = self._get_vfs_base_path(agent.user_id, agent_hash)
         vfs_dirs = []
         if self.storage:
-            for dir_name in ["workspace", "public", "memory"]:
+            for dir_name in ["workspace"]:
                 dir_key = f"{vfs_base}{dir_name}/.directory"
                 try:
                     content = self.storage.get_file_content(dir_key)

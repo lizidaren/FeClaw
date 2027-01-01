@@ -321,7 +321,7 @@ async def vfs_file_delete(path: str, request: Request):
     if err:
         return {"error": err}
     if manager.vfs._is_tool_log_path(cos_key):
-        return {"error": "/.logs/ is a read-only system directory"}
+        return {"error": "/workspace/.logs/ is a read-only system directory"}
     # FIX-B/N3：DELETE 直达 storage.delete_file_by_key —— 必须补 /public 只读检查，
     # 否则可删除共享公共文件（此前只有 tool-log 检查，漏了 public）
     if manager.vfs._is_public_path(cos_key):

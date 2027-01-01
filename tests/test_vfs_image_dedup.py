@@ -64,9 +64,20 @@ class TestVFSImageDedupService(unittest.TestCase):
         self.assertEqual(key, "abc123_1000")
     
     def test_manifest_key_path(self):
-        """测试 manifest 路径"""
+        """测试 manifest 路径（工作区内部 .system 目录）"""
         key = self.dedup._manifest_key()
-        self.assertEqual(key, ".vfs_images_dedup/test_user/_manifest.json")
+        self.assertEqual(key, "feclaw/users/test_user/workspace/.system/image_dedup.json")
+
+    def test_manifest_key_path_agent(self):
+        """有 agent_hash 时 manifest 位于 Agent 工作区内"""
+        dedup = VFSImageDeduplicationService(
+            agent_hash="abcd1234",
+            storage_service=self.mock_storage,
+        )
+        self.assertEqual(
+            dedup._manifest_key(),
+            "feclaw/agents/abcd1234/workspace/.system/image_dedup.json",
+        )
     
     def test_get_manifest_empty(self):
         """测试空 manifest 创建"""

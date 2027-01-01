@@ -11,8 +11,8 @@ Provides:
 - fe unpublish <tag>               unpublish app
 
 Storage layout in COS:
-  agents/{hash}/.fehub/commits/{timestamp}.json   — commit records
-  agents/{hash}/.fehub/releases/{tag}/             — published snapshots
+  agents/{hash}/workspace/.fehub/commits/{timestamp}.json   — commit records
+  agents/{hash}/workspace/.fehub/releases/{tag}/             — published snapshots
 """
 
 import asyncio
@@ -46,9 +46,11 @@ def _get_storage():
 class FeHubService:
     """VCS + Publish operations backed by COS."""
 
+    # VFS/VCS 元数据目录位于 workspace 内（AGSX 只挂载 agents/<hash>/workspace）
     FEHUB_DIR = ".fehub"
-    COMMITS_DIR = f"{FEHUB_DIR}/commits"
-    RELEASES_DIR = f"{FEHUB_DIR}/releases"
+    FEHUB_ROOT = f"workspace/{FEHUB_DIR}"
+    COMMITS_DIR = f"{FEHUB_ROOT}/commits"
+    RELEASES_DIR = f"{FEHUB_ROOT}/releases"
 
     def __init__(self, agent_hash: str):
         self.agent_hash = agent_hash
@@ -80,7 +82,7 @@ class FeHubService:
         # Check if target directory is empty or new
         existing = await self._list_workspace_files(target)
         if existing:
-            # Allow re-init if .fehub doesn't exist yet
+            # Allow re-init if workspace/.fehub (or target/.fehub) doesn't exist yet
             fehub_exists = await self._path_exists(f"{target}/{self.FEHUB_DIR}")
             if fehub_exists:
                 return f"Error: 目标目录非空且已包含 .fehub，请先备份或切换目录"
@@ -103,7 +105,7 @@ class FeHubService:
                 await self.vfs.async_write(fpath, content)
             init_msg = f"✓ 已生成最小化项目骨架: {target}"
 
-        # Create .fehub/ dir and write initial commit record
+        # Create workspace/.fehub/ dir and write initial commit record
         await self._ensure_fehub_dirs()
         commit_record = {
             "type": "init",
@@ -113,7 +115,7 @@ class FeHubService:
         }
         await self._write_commit_record(commit_record)
 
-        return f"{init_msg}\n✓ 已初始化 VCS（.fehub/ 目录）"
+        return f"{init_msg}\n✓ 已初始化 VCS（workspace/.fehub/ 目录）"
 
     def _generate_skeleton(self, app_name: str) -> Dict[str, str]:
         """Generate minimal manifest.json + index.html skeleton."""
@@ -165,7 +167,7 @@ class FeHubService:
         """
         fe vcs commit <message>
 
-        Write a commit record to .fehub/commits/{timestamp}.json
+        Write a commit record to workspace/.fehub/commits/{timestamp}.json
         """
         if not message or not message.strip():
             return "Error: 请提供提交消息: fe vcs commit <message>"
@@ -179,7 +181,7 @@ class FeHubService:
         if not files:
             return "Error: 工作区为空，无文件可提交"
 
-        # Filter out .fehub dir
+        # Filter out workspace/.fehub dir (files are workspace-relative, e.g. ".fehub/...")
         files = [f for f in files if not f.startswith(f"{self.FEHUB_DIR}/")]
 
         commit_record = {
@@ -193,7 +195,7 @@ class FeHubService:
         return f"✓ 已提交 {len(files)} 个文件:\n  {message.strip()}\n  committed at {commit_record['timestamp']}"
 
     async def _write_commit_record(self, record: Dict) -> None:
-        """Write a commit record JSON to .fehub/commits/."""
+        """Write a commit record JSON to workspace/.fehub/commits/."""
         timestamp = datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
         commit_key = f"{self.base_path}{self.COMMITS_DIR}/{timestamp}.json"
         storage = _get_storage()
@@ -340,7 +342,7 @@ class FeHubService:
             if not publish:
                 return None
 
-            # snapshot_path is like agents/{hash}/.fehub/releases/{tag}/
+            # snapshot_path is like agents/{hash}/workspace/.fehub/releases/{tag}/
             # file_path is like workspace/index.html
             # We need to construct the COS key for the file
             snapshot_base = publish.snapshot_path.rstrip("/")
@@ -403,7 +405,7 @@ class FeHubService:
         fe publish <tag> [--public]
 
         1. Validate manifest.json
-        2. Snapshot workspace/* → .fehub/releases/{tag}/
+        2. Snapshot workspace/* → workspace/.fehub/releases/{tag}/
         3. Register with apps_service
         4. Save FePublish record
         """
@@ -425,7 +427,7 @@ class FeHubService:
         app_name = manifest.get("name", tag)
         routes = manifest.get("routes", [])
 
-        # Snapshot workspace to .fehub/releases/{tag}/
+        # Snapshot workspace to workspace/.fehub/releases/{tag}/
         snapshot_path = f"{self.base_path}{self.RELEASES_DIR}/{tag}/"
         snapshot_result = await self._snapshot_workspace(path, snapshot_path)
         if snapshot_result.startswith("Error"):
@@ -489,7 +491,7 @@ class FeHubService:
     async def _snapshot_workspace(self, workspace_path: str, dest_prefix: str) -> str:
         """
         Recursively copy all files from workspace_path to dest_prefix in COS.
-        dest_prefix is a COS key like: fecLaw/agents/{hash}/.fehub/releases/{tag}/
+        dest_prefix is a COS key like: feclaw/agents/{hash}/workspace/.fehub/releases/{tag}/
         """
         storage = _get_storage()
         workspace_vfs = workspace_path.rstrip("/")
@@ -501,7 +503,7 @@ class FeHubService:
         if not files:
             return "Error: 工作区为空，无文件可发布"
 
-        # Filter out .fehub from snapshot
+        # Filter out workspace/.fehub from snapshot (paths are workspace-relative)
         files = [f for f in files if not f.startswith(f"{self.FEHUB_DIR}/")]
 
         copied = 0
@@ -515,7 +517,7 @@ class FeHubService:
                 continue
 
             # Write to snapshot location
-            # dest_prefix already includes agent hash: fecLaw/agents/{hash}/.fehub/releases/{tag}/
+            # dest_prefix already includes agent hash: feclaw/agents/{hash}/workspace/.fehub/releases/{tag}/
             # vfs_file_path is relative to workspace root (e.g., "index.html" or "css/style.css")
             dest_key = f"{dest_prefix}{vfs_file_path}"
             storage.put_object(dest_key, content.encode("utf-8"))
@@ -665,7 +667,7 @@ class FeHubService:
         return files
 
     async def _ensure_fehub_dirs(self) -> None:
-        """Ensure .fehub/commits/ and .fehub/releases/ directory markers exist."""
+        """Ensure workspace/.fehub/commits/ and workspace/.fehub/releases/ directory markers exist."""
         storage = _get_storage()
         for subdir in [self.COMMITS_DIR, self.RELEASES_DIR]:
             dir_key = f"{self.base_path}{subdir}/.directory"

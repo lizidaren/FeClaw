@@ -124,9 +124,9 @@ _GROUP_MOUNT_TAIL = "group"
 _GROUPS_ROOT = "groups"
 _PUBLIC_ROOT = "public"
 _WORKSPACE_DIR = "workspace"
-# Agent 根目录下已知的顶层目录：相对路径以它们开头时按“Agent 根相对”解释，
-# 否则按“工作区相对”解释（与 share_service.mapping_workspace_relpath 口径一致）。
-_AGENT_ROOT_DIRS: FrozenSet[str] = frozenset({"workspace", "agent", ".logs"})
+# Agent 根目录下仅 workspace 为合法顶层目录（agent/.logs 等已迁入 workspace）；
+# bare 相对路径一律按“工作区相对”解释（与 share_service.mapping_workspace_relpath 口径一致）。
+_AGENT_ROOT_DIRS: FrozenSet[str] = frozenset({"workspace"})
 
 # agent hash：老 4 位 / 新 8 位 hex（与 utils.agent_access.HASH_MIN_LEN/HASH_MAX_LEN 一致）
 _AGENT_HASH_RE = re.compile(r"^[0-9a-f]{4,8}$")

@@ -241,7 +241,8 @@ class VirtualFileSystem:
 
         path = path.strip()
 
-        # 工具日志位于 Agent 根目录；同时支持 /workspace/.logs/ 作为只读别名。
+        # 工具日志规范路径为 /workspace/.logs/（旧 Agent 根 /.logs/ 由
+        # canonicalize_tool_log_path 归一化，保留读取兼容）。
         tool_log_path = is_tool_log_vfs_path(path)
         if tool_log_path:
             path = canonicalize_tool_log_path(path)
@@ -272,7 +273,7 @@ class VirtualFileSystem:
                 cos_key = self._get_public_base_path() + subpath
                 return (cos_key, None)
         elif self._cwd and not tool_log_path:
-            # 相对路径：加上当前目录（.logs 始终相对于 Agent 根目录）
+            # 相对路径：加上当前目录（.logs 由 canonicalize 归一化为 workspace/.logs，不再拼 cwd）
             path = f"{self._cwd}/{path}"
 
         # 处理 . 和 ..
@@ -1254,7 +1255,7 @@ class VirtualFileSystem:
         if self._is_public_path(cos_key):
             return f"Error: /public/ is a read-only system directory"
         if is_tool_log_cos_key(cos_key):
-            return "Error: /.logs/ is a read-only system directory"
+            return "Error: /workspace/.logs/ is a read-only system directory"
         # P3: 群共享空间（.share/.ref/.attach）由 file_ops 层和 request_permission 工具管理。
         # VFS 层只兜底：任何经 VFS 写入群共享文件的尝试一律拒绝，
         # 包括 bash 的 echo > / 重定向、touch、mv 等。
@@ -1621,7 +1622,7 @@ class VirtualFileSystem:
         if err:
             return err
         if is_tool_log_cos_key(cos_key):
-            return "Error: /.logs/ is a read-only system directory"
+            return "Error: /workspace/.logs/ is a read-only system directory"
         # P3: 群共享空间只读
         if self._is_group_shared_path(cos_key):
             return (
@@ -1665,7 +1666,7 @@ class VirtualFileSystem:
         if normalized == "public" or normalized.startswith("public/"):
             return f"Error: /public/ is a read-only system directory"
         if is_tool_log_vfs_path(path):
-            return "Error: /.logs/ is a read-only system directory"
+            return "Error: /workspace/.logs/ is a read-only system directory"
         
         # 验证目录名
         import os
@@ -1748,7 +1749,7 @@ class VirtualFileSystem:
         if self._is_public_path(cos_key):
             return f"Error: /public/ is a read-only system directory"
         if is_tool_log_cos_key(cos_key):
-            return "Error: /.logs/ is a read-only system directory"
+            return "Error: /workspace/.logs/ is a read-only system directory"
         # P3: 群共享空间只读
         if self._is_group_shared_path(cos_key):
             return (
@@ -1813,7 +1814,7 @@ class VirtualFileSystem:
         if self._is_public_path(cos_key):
             return f"Error: /public/ is a read-only system directory"
         if is_tool_log_cos_key(cos_key):
-            return "Error: /.logs/ is a read-only system directory"
+            return "Error: /workspace/.logs/ is a read-only system directory"
 
         cos_prefix = cos_key.rstrip("/") + "/"
         entries = self._parse_dir_contents(cos_prefix)
@@ -1861,7 +1862,7 @@ class VirtualFileSystem:
         if self._is_public_path(dst_key):
             return f"Error: /public/ is a read-only system directory"
         if is_tool_log_cos_key(dst_key):
-            return "Error: /.logs/ is a read-only system directory"
+            return "Error: /workspace/.logs/ is a read-only system directory"
 
         # 禁止从 /public/ 移出
         if self._is_public_path(src_key):
@@ -1954,7 +1955,7 @@ class VirtualFileSystem:
         if self._is_public_path(dst_key):
             return f"Error: /public/ is a read-only system directory"
         if is_tool_log_cos_key(dst_key):
-            return "Error: /.logs/ is a read-only system directory"
+            return "Error: /workspace/.logs/ is a read-only system directory"
         # P3: 群共享空间只读（dst 不能是群共享）
         if self._is_group_shared_path(dst_key):
             return (
@@ -1969,7 +1970,7 @@ class VirtualFileSystem:
         if self._is_public_path(src_key):
             return f"Error: /public/ files cannot be moved"
         if is_tool_log_cos_key(src_key):
-            return "Error: /.logs/ is a read-only system directory"
+            return "Error: /workspace/.logs/ is a read-only system directory"
         # P3: 群共享空间只读（src 也不能从群共享移出）
         if self._is_group_shared_path(src_key):
             return (

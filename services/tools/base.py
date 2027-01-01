@@ -32,7 +32,11 @@ from services.tool_registry import tool
 from models.database import SessionLocal, AgentProfile
 from services.virtual_filesystem import VirtualFileSystem
 from services.permission_service import PermissionService, Permission
-from services.tool_log_service import TOOL_LOG_ROOT, cleanup_tool_logs
+from services.tool_log_service import (
+    TOOL_LOG_ROOT,
+    canonicalize_tool_log_path,
+    cleanup_tool_logs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +237,7 @@ class AgentToolsServiceBase:
         result: str,
         call_id: str = None,
     ) -> str:
-        """将完整工具结果写入系统管理的只读 VFS 日志并返回相对路径。"""
+        """将完整工具结果写入系统管理的只读 VFS 日志并返回绝对路径。"""
         now = datetime.now()
         safe_tool = re.sub(r"[^A-Za-z0-9_.-]+", "_", tool_name or "unknown")
         safe_tool = safe_tool.strip("._-")[:80] or "unknown"
@@ -241,7 +245,7 @@ class AgentToolsServiceBase:
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(raw_id))
         safe_id = safe_id.strip("._-")[:128] or uuid.uuid4().hex
         log_path = (
-            f"{TOOL_LOG_ROOT}/{now.strftime('%Y-%m-%d')}/"
+            f"/{TOOL_LOG_ROOT.lstrip('/')}/{now.strftime('%Y-%m-%d')}/"
             f"{safe_tool}/{safe_id}.log"
         )
 
@@ -303,7 +307,7 @@ class AgentToolsServiceBase:
             preview = preview[:-1]
 
         if log_path:
-            display_path = "/workspace/" + log_path.lstrip("/")
+            display_path = "/" + canonicalize_tool_log_path(log_path).lstrip("/")
             hint = (
                 f"\n\n---\n[结果超过 50KB（{result_bytes} bytes）。完整内容已存成文件："
                 f"`{display_path}`（用 file_read 读取该路径即可查看全文）。"

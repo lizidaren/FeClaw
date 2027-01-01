@@ -186,7 +186,7 @@ class TestSubagentSummary:
             service = AgentToolsService(agent_hash="test")
             service.file_read = AsyncMock(return_value="# 日志内容\n测试日志...")
 
-            new_path = ".logs/tools/2026-07-19/subagent/call_123.log"
+            new_path = "/workspace/.logs/tools/2026-07-19/subagent/call_123.log"
             result = await service.read_subagent_log(new_path)
             assert result == "# 日志内容\n测试日志..."
             service.file_read.assert_awaited_with(new_path)

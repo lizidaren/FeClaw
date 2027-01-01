@@ -204,7 +204,7 @@ class TestFePublishModel:
             agent_hash="abcd",
             app_name="TestApp",
             tag="v1",
-            snapshot_path="feclaw/agents/abcd/.fehub/releases/v1/",
+            snapshot_path="feclaw/agents/abcd/workspace/.fehub/releases/v1/",
             manifest={"name": "TestApp", "routes": []},
             is_public=False,
             is_active=True,

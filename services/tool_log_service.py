@@ -10,32 +10,34 @@ from services.file_storage import FileStorage, create_file_storage
 
 logger = logging.getLogger(__name__)
 
-TOOL_LOG_ROOT = ".logs/tools"
+TOOL_LOG_ROOT = "workspace/.logs/tools"
 TOOL_LOG_RETENTION_DAYS = 7
 _TOOL_LOG_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _AGENT_HASH_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def canonicalize_tool_log_path(path: str) -> str:
-    """将工具日志的 VFS 路径标准化为 Agent 根目录下的 ``.logs`` 路径。"""
+    """将工具日志的 VFS 路径标准化为 Agent 工作区下的 ``workspace/.logs`` 路径。
+
+    旧形式 ``.logs/...``（Agent 根目录）与 ``/.logs/...`` 也会归一化为
+    ``workspace/.logs/...``，以保留读取兼容。
+    """
     normalized = (path or "").strip().replace("\\", "/").lstrip("/")
-    if normalized == "workspace/.logs":
-        return ".logs"
-    if normalized.startswith("workspace/.logs/"):
-        return normalized[len("workspace/"):]
+    if normalized == ".logs" or normalized.startswith(".logs/"):
+        return f"workspace/{normalized}"
     return normalized
 
 
 def is_tool_log_vfs_path(path: str) -> bool:
-    """判断 VFS 路径是否属于只读工具日志目录。"""
+    """判断 VFS 路径是否属于只读工具日志目录（规范路径 ``workspace/.logs``）。"""
     normalized = canonicalize_tool_log_path(path).rstrip("/")
-    return normalized == ".logs" or normalized.startswith(".logs/")
+    return normalized == "workspace/.logs" or normalized.startswith("workspace/.logs/")
 
 
 def is_tool_log_cos_key(key: str) -> bool:
-    """判断存储 key 是否属于任一 Agent 的只读 ``.logs`` 目录。"""
+    """判断存储 key 是否属于任一 Agent 的只读 ``workspace/.logs`` 目录。"""
     normalized = (key or "").replace("\\", "/").strip("/")
-    return bool(re.search(r"(?:^|/)agents/[^/]+/\.logs(?:/|$)", normalized))
+    return bool(re.search(r"(?:^|/)agents/[^/]+/workspace/\.logs(?:/|$)", normalized))
 
 
 def cleanup_tool_logs(
