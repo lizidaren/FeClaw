@@ -1831,6 +1831,12 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                     alert('文件大小不能超过 50MB');
                     return;
                 }
+                // 先给出「上传中」的可见反馈（上传完成前不显示任何东西，用户会以为没反应）
+                document.getElementById('imagePreview').style.display = 'none';
+                const fn = document.getElementById('filePreviewName');
+                fn.textContent = file.name + '（上传中…）';
+                fn.style.display = 'block';
+                document.getElementById('imagePreviewArea').style.display = 'block';
                 uploadFileToVFS(file);
             }
         }
@@ -1864,9 +1870,11 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
         function _applySelectedFile(file, path) {
             selectedFileName = file.name;
             selectedFilePath = path;
-            // 显示文件名称在预览区
+            // 显示文件名称在预览区（filePreviewName 初始是 display:none，必须显式打开）
             document.getElementById('imagePreview').style.display = 'none';
-            document.getElementById('filePreviewName').textContent = file.name;
+            const fn = document.getElementById('filePreviewName');
+            fn.textContent = file.name;
+            fn.style.display = 'block';
             document.getElementById('imagePreviewArea').style.display = 'block';
             updateSendButtonState();
         }
@@ -1916,11 +1924,13 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
                 if (!resp.ok) {
                     const err = await resp.text();
                     alert('上传失败: ' + err);
+                    clearSelectedImage();
                     return;
                 }
                 _applySelectedFile(file, path);
             } catch (e) {
                 alert('上传失败: ' + e.message);
+                clearSelectedImage();
             }
         }
 
@@ -1936,6 +1946,7 @@ let selectedFilePath = null;     // 上传后的 VFS 路径
             document.getElementById('imagePreview').src = '';
             document.getElementById('imagePreview').style.display = 'block';
             document.getElementById('filePreviewName').textContent = '';
+            document.getElementById('filePreviewName').style.display = 'none';
             updateSendButtonState();
         }
 
