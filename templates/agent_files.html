@@ -45,7 +45,7 @@
     <!-- T16：自托管 DOMPurify（锁定 3.2.4，禁止改回 CDN） -->
     <script src="/static/vendor/dompurify.min.js"></script>
     <!-- T16：唯一安全渲染边界 marked → DOMPurify（加载顺序不可调换） -->
-    <script src="/static/js/safe-render.js"></script>
+    <script src="/static/js/safe-render.js?v=20270101b"></script>
     <!-- S6：不再加载 COS SDK —— 直传改由服务端签发的预签名 URL，
          删除走服务端 DELETE /api/file，前端不持有任何对象存储凭证。 -->
     <!-- 2026-12 统一深色：token + 公共基础规则 -->
