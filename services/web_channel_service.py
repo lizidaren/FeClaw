@@ -762,11 +762,11 @@ class WebChannelService:
                         zip_os.rmdir(extract_dir)
                         
                         # 构建文件列表上下文
-                        file_lines = [f"解压到目录: uploads/{zip_name_no_ext}/", "包含以下文件:"]
+                        file_lines = [f"解压到目录: /uploads/{zip_name_no_ext}/", "包含以下文件:"]
                         for ef in sorted(extracted_files, key=lambda x: x['name']):
                             sz = ef['size']
                             sz_str = f"{sz/1024:.0f} KB" if sz < 1024*1024 else f"{sz/1024/1024:.1f} MB"
-                            file_lines.append(f"  📄 {ef['name']}  ({sz_str})")
+                            file_lines.append(f"  📄 /{ef['vfs_path']}  ({sz_str})")
                         file_lines.append("提示：Agent 可使用 VFS 或 parse_file 工具处理各文件。")
                         
                         zip_prefix = "\n".join([zip_prefix] + file_lines) + "\n"
@@ -787,9 +787,10 @@ class WebChannelService:
             else:
                 # 非 zip 文件：自动提取文档内容（类似图片预识别）
                 file_suffix = f"（{file_name}）" if file_name else ""
+                _abs_file_path = file_path if str(file_path).startswith('/') else '/' + str(file_path).lstrip('/')
                 file_prefix_parts = [
                     f"\n【用户上传文件{file_suffix}】",
-                    f"文件路径: {file_path}",
+                    f"文件路径: {_abs_file_path}",
                 ]
                 
                 # 自动提取文档内容
@@ -891,7 +892,7 @@ class WebChannelService:
                                 if _vlm_text and len(_vlm_text) > 100:
                                     file_prefix_parts = [
                                         f"\n【用户上传文件{file_suffix}】",
-                                        f"文件路径: {file_path}",
+                                        f"文件路径: {_abs_file_path}",
                                         f"【文档 OCR 识别结果】\n{_vlm_text[:6000]}",
                                         "（以上为自动识别结果）",
                                     ]

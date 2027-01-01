@@ -57,7 +57,7 @@ class PptxToolsMixin(AgentToolsServiceBase):
 
     @tool(description=(
         "将 VFS 中的 HTML 幻灯片转换为可编辑的 PowerPoint 文件（.pptx）。"
-        "用法：先把 HTML 写到一个 VFS 文件（如 workspace/slides/deck.html），"
+        "用法：先把 HTML 写到一个 VFS 文件（如 /workspace/slides/deck.html），"
         "然后调用此工具传入 vfs_path。"
         "HTML 格式详见 /public/feclaw/tools/create_pptx.md。\n\n"
         "要点：每张幻灯片必须是 <section class=\"deck-slide\">，1280x720px，样式写在 <style> 中。"

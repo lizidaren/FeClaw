@@ -645,7 +645,7 @@ class MessageCompactor:
 
 **使用方式**：
 ```
-file_write(path="workspace/context_backup.md", content="要保存的内容")
+file_write(path="/workspace/context_backup.md", content="要保存的内容")
 ```
 
 可以追加写入保存不同类别的内容。保存完成后回复"已保存"。"""
