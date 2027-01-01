@@ -4,6 +4,7 @@ Agent 执行层
 """
 
 import json
+import base64
 import time
 import logging
 import asyncio
@@ -1372,6 +1373,9 @@ class AgentExecutor:
                 )
 
             # 执行每个工具调用，添加工具结果
+            # file_read 读取图片的哨兵会在这里收集，待本轮全部 tool 消息
+            # append 完成后再统一注入 user 图片消息（保持消息顺序合法）。
+            _pending_image_messages = []
             for tc in tool_calls:
                 func_name = tc["function"]["name"]
                 args_str = tc["function"]["arguments"]
@@ -1584,6 +1588,14 @@ class AgentExecutor:
                     if path_hint:
                         enhanced_result = tool_result + path_hint
                         logger.info(f"[AgentExecutor] Path hint injected for {func_name}: {args.get('path', args.get('image_path', ''))}")
+                # file_read 图片哨兵：真正把图片读进上下文（vision→image block；否则文字描述）
+                if isinstance(enhanced_result, str) and enhanced_result.startswith("__FECLAW_VFS_IMAGE__:"):
+                    _img_path = enhanced_result[len("__FECLAW_VFS_IMAGE__:"):].strip()
+                    enhanced_result, _img_user_msg = await self._load_vfs_image_for_context(
+                        _img_path, actual_model
+                    )
+                    if _img_user_msg is not None:
+                        _pending_image_messages.append(_img_user_msg)
                 working_messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
@@ -1636,9 +1648,13 @@ class AgentExecutor:
                             f"[系统通知] 处理过程中收到了来自 {_ts} 的新消息：{_tc[:200]}"
                         )
                     _inject_msg = "\n\n".join(_inject_parts)
-                    working_messages[-1]["content"] = (
-                        (working_messages[-1].get("content") or "") + "\n\n" + _inject_msg
-                    )
+                    _last_content = working_messages[-1].get("content")
+                    if isinstance(_last_content, list):
+                        _last_content.append({"type": "text", "text": _inject_msg})
+                    else:
+                        working_messages[-1]["content"] = (
+                            (_last_content or "") + "\n\n" + _inject_msg
+                        )
                     logger.info(
                         f"[AgentExecutor] TOCTOU 注入 {len(_pending)} 条新消息 "
                         f"agent={self.agent_hash}"
@@ -1646,11 +1662,90 @@ class AgentExecutor:
             except Exception as _inject_e:
                 logger.warning(f"[AgentExecutor] TOCTOU 注入失败: {_inject_e}")
 
+            # file_read 图片：本轮 tool 消息全部 append 完毕后，按顺序追加 user 图片消息
+            for _img_user_msg in _pending_image_messages:
+                working_messages.append(_img_user_msg)
+
         # 超过最大轮次（预算耗尽）→ 明确 partial 终态，不再普通 final
         yield _make_terminal_step(
             "partial", "max_tool_rounds",
             "抱歉，工具调用次数过多，请简化请求。",
         )
+
+    async def _load_vfs_image_for_context(self, path: str, actual_model: str):
+        """处理 file_read 图片哨兵：读取 bytes 并放入模型上下文。
+
+        Returns:
+            (tool_message_content, pending_user_message_or_None)
+            - vision 模型：tool 消息为友好文字，另返回一条待注入的 user image 消息
+            - 非 vision 模型：tool 消息为图片文字描述，不注入图片
+            - 读取失败：tool 消息为 Error
+        """
+        # 1. 解析存储 key 并读取 bytes
+        try:
+            cos_key, err = self.tools._resolve_path(path)
+            if err or not cos_key:
+                raise RuntimeError(err or "无法解析存储路径")
+            image_bytes = await self.tools.storage.get_file_content_async(cos_key)
+            if not image_bytes:
+                raise RuntimeError("文件不存在或内容为空")
+        except Exception as e:
+            logger.warning(f"[AgentExecutor] VFS 图片读取失败 {path}: {e}")
+            return f"Error: 无法读取图片 {path}: {e}", None
+
+        # 2. 按本轮有效模型判断是否支持视觉
+        try:
+            from services.model_registry import model_supports_vision
+            _vision_ok = model_supports_vision(actual_model)
+        except Exception as e:
+            logger.warning(f"[AgentExecutor] model_supports_vision 失败: {e}")
+            _vision_ok = False
+
+        if _vision_ok:
+            try:
+                from services.image_describer import _detect_image_format
+                _mime = f"image/{_detect_image_format(image_bytes)}"
+                _data_url = (
+                    f"data:{_mime};base64,"
+                    f"{base64.b64encode(image_bytes).decode('utf-8')}"
+                )
+            except Exception as e:
+                logger.warning(f"[AgentExecutor] 构建图片 data URL 失败 {path}: {e}")
+                return f"Error: 无法读取图片 {path}: {e}", None
+            tool_content = f"（图片已加载到上下文：{path}）"
+            user_msg = {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"图片 {path} 已通过 file_read 读取，请查看这张图片：",
+                    },
+                    {"type": "image_url", "image_url": {"url": _data_url}},
+                ],
+            }
+            return tool_content, user_msg
+
+        # 3. 非 vision 模型：回退到文字描述（3D → 4D）
+        _desc = None
+        try:
+            from services.image_describer import describe_image_3d, describe_image_4d
+            try:
+                _desc = await describe_image_3d(image_bytes, timeout=20.0)
+            except Exception as e:
+                logger.warning(f"[AgentExecutor] describe_image_3d 失败 {path}: {e}")
+                _desc = None
+            if not _desc:
+                try:
+                    _desc = await describe_image_4d(image_bytes, timeout=20.0)
+                except Exception as e:
+                    logger.warning(f"[AgentExecutor] describe_image_4d 失败 {path}: {e}")
+                    _desc = None
+        except Exception as e:
+            logger.warning(f"[AgentExecutor] 图片描述模块不可用: {e}")
+            _desc = None
+        if not _desc:
+            return f"Error: 无法读取图片 {path}: 无法生成图片文字描述", None
+        return f"（图片文字描述 {path}）\n{_desc}", None
 
     async def execute_tool(
         self,

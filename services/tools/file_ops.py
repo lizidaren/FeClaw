@@ -206,15 +206,33 @@ class FileOpsMixin(AgentToolsServiceBase):
 
     # ========== 文件工具 ==========
 
-    @tool(description="读取文件。path 用绝对路径（以 / 开头），如 /workspace/soul.md 或 /mnt/group/{group_id}/shared.md。⚠️ 必须使用用户消息中「图片路径:」标注的路径，禁止自己构造路径。", category="file")
+    @tool(description="读取文件。path 用绝对路径（以 / 开头），如 /workspace/soul.md 或 /mnt/group/{group_id}/shared.md。读取图片（.png/.jpg/.jpeg/.webp/.gif/.bmp/.heic/.ico）会把图片内容加入上下文（多模态模型直接看图；非多模态模型返回文字描述）。⚠️ 必须使用用户消息中「图片路径:」标注的路径，禁止自己构造路径。", category="file")
     async def file_read(self, path: str) -> str:
         """从 COS 读取文件"""
-        # 图片：绝不按文本解码（否则数百 KB 二进制会污染上下文，并撑爆子 Agent 请求）
+        # 图片：不按文本解码（避免数百 KB 二进制污染上下文），改走权限/路径校验后
+        # 返回哨兵；执行器侧再真正读取 bytes 并放入模型上下文。
         if (path or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".ico")):
-            return (
-                f"这是图片文件（{path}），其内容已作为图片附件直接提供给你，"
-                f"无需也不应读取为文本。请直接根据图片内容回答。"
-            )
+            # 与普通文件相同的权限/群访问检查
+            if not self._is_group_path(path):
+                if not self._check_read(path):
+                    current_perm = self._perm_service.get_permission(path)
+                    return f"Error: 无读权限 (当前权限: {current_perm}): {path}"
+            else:
+                parts = path.strip("/").split("/")
+                if len(parts) >= 3:
+                    access_err = self._check_group_access(parts[2])
+                    if access_err:
+                        return access_err
+            # 校验文件存在（能解析出存储 key 即可；不要求解码文本）
+            cos_key, err = self._resolve_path(path)
+            if err == ORG_NOT_BOUND:
+                return f"Error: 群未绑定组织，_organization/ 不可见: {path}"
+            if err:
+                return err
+            if not cos_key:
+                return f"Error: 文件不存在或无法读取: {path}"
+            # 轻量哨兵（不含 base64，避免污染历史/SSE）
+            return f"__FECLAW_VFS_IMAGE__:{path}"
         # 群共享空间：跳过 agent 权限检查（group 内共享）
         if not self._is_group_path(path):
             if not self._check_read(path):
